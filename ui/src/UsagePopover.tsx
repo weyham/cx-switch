@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import QuotaMeter, {
@@ -36,6 +36,7 @@ export default function UsagePopover() {
   const [usageDisplay, setUsageDisplay] = useState<UsageDisplay>("used");
   const [refreshing, setRefreshing] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const lastAutoRefreshRef = useRef(0);
 
   const loadSnapshot = useCallback(async () => {
     setNowMs(Date.now());
@@ -56,7 +57,17 @@ export default function UsagePopover() {
 
   useEffect(() => {
     void loadSnapshot();
-    const unlistenOpen = listen("usage-popover-opened", () => void loadSnapshot());
+    const unlistenOpen = listen("usage-popover-opened", () => {
+      // 先立即展示本地缓存（零白屏/零闪烁），再按 15s 节流触发一次后台刷新。
+      void loadSnapshot();
+      const now = Date.now();
+      if (now - lastAutoRefreshRef.current >= 15_000) {
+        lastAutoRefreshRef.current = now;
+        void invoke("refresh_balances").catch(() => {
+          /* 忽略瞬时错误 */
+        });
+      }
+    });
     const unlistenBal = listen("balance-updated", () => void loadSnapshot());
     const unlistenDisp = listen<{ mode?: string }>("usage-display-changed", ({ payload }) => {
       if (payload?.mode === "used" || payload?.mode === "left") {

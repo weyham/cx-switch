@@ -8,6 +8,8 @@ const react = require('react');
 const jsx = require('react/jsx-runtime');
 const ssr = require('react-dom/server').renderToStaticMarkup;
 const slots = [];
+const fiberSlots = new Map();
+let activeSlots = slots;
 const effects = [];
 const events = {};
 const calls = [];
@@ -28,28 +30,32 @@ const records = [
 const mocks = {
     react: {
         useState(initial) {
+            const cur = activeSlots;
             const index = hookIndex++;
-            if (!(index in slots)) slots[index] = initial;
+            if (!(index in cur)) cur[index] = typeof initial === 'function' ? initial() : initial;
             const setState = (value) => {
-                slots[index] = typeof value === 'function' ? value(slots[index]) : value;
+                cur[index] = typeof value === 'function' ? value(cur[index]) : value;
             };
-            return [slots[index], setState];
+            return [cur[index], setState];
         },
         useRef(initial) {
+            const cur = activeSlots;
             const index = hookIndex++;
-            return slots[index] ??= { current: initial };
+            return cur[index] ??= { current: initial };
         },
         useCallback(fn, deps) {
+            const cur = activeSlots;
             const index = hookIndex++;
-            if (!slots[index] || deps.some((value, i) => value !== slots[index].deps[i])) {
-                slots[index] = { fn, deps };
+            if (!cur[index] || deps.some((value, i) => value !== cur[index].deps[i])) {
+                cur[index] = { fn, deps };
             }
-            return slots[index].fn;
+            return cur[index].fn;
         },
         useEffect(fn, deps) {
+            const cur = activeSlots;
             const index = hookIndex++;
-            if (!slots[index] || deps.some((value, i) => value !== slots[index][i])) effects.push(fn);
-            slots[index] = deps;
+            if (!cur[index] || deps.some((value, i) => value !== cur[index][i])) effects.push(fn);
+            cur[index] = deps;
         },
     },
     '@tauri-apps/api/core': { invoke: async (cmd, args) => {
@@ -121,17 +127,32 @@ function loadTsModule(filePath) {
 }
 const out = loadTsModule(path.join(__dirname, 'App.tsx'));
 function render() {
+    activeSlots = slots;
     hookIndex = 0;
     nodes = [];
-    const traverse = e => {
+    const traverse = (e, pathKey = 'root') => {
         if (Array.isArray(e))
-            return react.Children.map(e, traverse);
+            return react.Children.map(e, (child, i) => traverse(child, `${pathKey}.${i}`));
         if (!react.isValidElement(e))
             return e;
-        if (typeof e.type === 'function')
-            return traverse(e.type(e.props));
+        if (typeof e.type === 'function') {
+            const key = `${pathKey}:${e.type.name || 'anon'}:${e.key ?? ''}`;
+            const prevSlots = activeSlots;
+            const prevIndex = hookIndex;
+            let compSlots = fiberSlots.get(key);
+            if (!compSlots) {
+                compSlots = [];
+                fiberSlots.set(key, compSlots);
+            }
+            activeSlots = compSlots;
+            hookIndex = 0;
+            const rendered = e.type(e.props);
+            activeSlots = prevSlots;
+            hookIndex = prevIndex;
+            return traverse(rendered, key);
+        }
         nodes.push(e);
-        return react.cloneElement(e, {}, traverse(e.props.children));
+        return react.cloneElement(e, {}, traverse(e.props.children, pathKey));
     };
     html = ssr(traverse(out.default()));
     effects.splice(0).forEach(fn => fn());
@@ -148,7 +169,7 @@ async function tick() {
     render();
 }
 async function scan() {
-    await button('扫描全部任务').onClick();
+    await button('深度诊断').onClick();
     await tick();
 }
 function toggle(id) {
@@ -203,7 +224,7 @@ test('供应商迁移确认、队列、预检和历史', async (context) => {
     await tick();
     assert.deepEqual(enqueued(), [{ threadIds: ['same', 'roots'], migrationTarget: null, migrationIds: [] }]);
     context.diagnostic('default selection protects migration and legacy conflicts; ordinary IPC passes null');
-    toggle();
+    toggle('全选');
     assert.equal(box('migrate').checked, true);
     assert.equal(box('mixed').checked, true);
     assert.equal(box('blocked').checked, false);
@@ -237,7 +258,7 @@ test('供应商迁移确认、队列、预检和历史', async (context) => {
     context.diagnostic('select all, disclosures, cancellation and stale confirmation guards');
     await setQueue([], false);
     await scan();
-    toggle();
+    toggle('全选');
     openConfirmation();
     let release;
     hold = new Promise(r => { release = r; });

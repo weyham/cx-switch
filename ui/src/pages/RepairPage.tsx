@@ -49,19 +49,41 @@ function formatRelativeTime(ts: number | null): string {
   return new Date(ms).toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" });
 }
 
-function hasAnyTaskIssue(t: TaskSummary): boolean {
-  return (
-    t.modelMismatch != null ||
-    t.providerMismatch != null ||
-    t.staleRootsCount > 0 ||
-    t.lineageBreaksCount > 0 ||
-    t.oversizedImages > 0
-  );
-}
-
 type BackupModeChoice = "keep" | "older" | "all";
 type TaskViewTab = "active" | "archived" | "all";
 type TaskStatusFilter = "all" | "healthy" | "needs_repair" | "provider_conflict" | "complex";
+
+interface UnifiedListRow {
+  threadId: string;
+  title: string | null;
+  project: string | null;
+  modelProvider: string | null;
+  model: string | null;
+  shardFormat: string | null;
+  totalBytes: number | null;
+  updatedAt: number | null;
+  archived: boolean;
+  hasComplexCheckpoint: boolean;
+  isParentOfOthers: boolean;
+  providerMismatch: string | null;
+  modelMismatch: string | null;
+  staleRootsCount: number;
+  lineageBreaksCount: number;
+  oversizedImages: number;
+  fromInventory: boolean;
+  diag: UnifiedTask | null;
+  inv: TaskSummary | null;
+}
+
+function rowHasIssue(r: UnifiedListRow): boolean {
+  return (
+    r.modelMismatch != null ||
+    r.providerMismatch != null ||
+    r.staleRootsCount > 0 ||
+    r.lineageBreaksCount > 0 ||
+    r.oversizedImages > 0
+  );
+}
 
 function buildPolicy(mode: BackupModeChoice, keepCount: number, olderDays: number): CleanupPolicy {
   if (mode === "all") return { mode: "keepLatestPerFile", keep: 0 };
@@ -241,7 +263,7 @@ function AutoRepairSection({
         </button>
       </div>
       <p className="hint">
-        切换模型或供应商时不再自动扫描或入队。请在下方手动扫描并勾选任务入队；
+        切换模型或供应商时不再自动扫描或入队。请在下方任务列表中运行「深度诊断」并勾选入队；
         排队任务会在 Codex 完全退出后执行，执行前可取消。
         {queue?.targetModel ? ` 当前目标模型：${queue.targetModel}` : ""}
       </p>
@@ -363,7 +385,7 @@ function MigrationDetails({ result }: { result: MigrationPreview }) {
           <dd className={result.staleRoots > 0 ? "status-err" : undefined}>{result.staleRoots} 个</dd>
         </dl>
         {result.providerConflict && (
-          <div className="msg status-queue">当前供应商与目标不同。可在下方扫描迁移资格。</div>
+          <div className="msg status-queue">当前供应商与目标不同。可在任务列表中查看迁移资格。</div>
         )}
       </div>
       <div className="card">
@@ -421,7 +443,7 @@ export default function RepairPage({
   defaultModel,
   defaultProvider,
   onScan,
-  includeArchived,
+  includeArchived: _includeArchived,
   setIncludeArchived,
   onToggle,
   onToggleAll,
@@ -485,7 +507,7 @@ export default function RepairPage({
   const queuedIds = new Set(queueItems.filter((i) => i.status === "pending").map((i) => i.threadId));
   const pendingCount = queuedIds.size;
 
-  // ---------- 任务中心盘点状态 ----------
+  // ---------- 统一任务中心状态 ----------
   const [viewTab, setViewTab] = useState<TaskViewTab>("active");
   const [showGuardian, setShowGuardian] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -538,8 +560,9 @@ export default function RepairPage({
   }, []);
 
   useEffect(() => {
+    setIncludeArchived(viewTab !== "active");
     void loadInventory();
-  }, [loadInventory]);
+  }, [loadInventory, setIncludeArchived, viewTab]);
 
   useEffect(() => {
     void loadTargetOptions();
@@ -637,24 +660,84 @@ export default function RepairPage({
     }
   };
 
-  // ---------- 过滤与按项目分组 ----------
+  // ---------- 合并盘点清单与深度诊断结果（单一事实源列表） ----------
+  const diagMap = new Map<string, UnifiedTask>();
+  for (const d of tasks ?? []) {
+    diagMap.set(d.threadId, d);
+  }
+  const mergedRows: UnifiedListRow[] = [];
+  const seenIds = new Set<string>();
+  for (const inv of inventory ?? []) {
+    const diag = diagMap.get(inv.threadId) ?? null;
+    seenIds.add(inv.threadId);
+    mergedRows.push({
+      threadId: inv.threadId,
+      title: inv.title ?? diag?.title ?? null,
+      project: inv.project ?? diag?.project ?? null,
+      modelProvider: inv.modelProvider,
+      model: inv.model,
+      shardFormat: inv.shardFormat,
+      totalBytes: inv.totalBytes,
+      updatedAt: inv.updatedAt,
+      archived: inv.archived || diag?.archived === true,
+      hasComplexCheckpoint: inv.hasComplexCheckpoint,
+      isParentOfOthers: inv.isParentOfOthers,
+      providerMismatch: diag?.providerMismatch ?? inv.providerMismatch,
+      modelMismatch: diag?.modelMismatch ?? inv.modelMismatch,
+      staleRootsCount: diag ? diag.staleRoots.length : inv.staleRootsCount,
+      lineageBreaksCount: diag ? diag.lineageBreaks.length : inv.lineageBreaksCount,
+      oversizedImages: diag ? diag.oversizedImages : inv.oversizedImages,
+      fromInventory: true,
+      diag,
+      inv,
+    });
+  }
+  // 深度诊断结果中若有未出现在盘点列表里的项，直接并入同一列表（绝不渲染第二张冗余表）
+  for (const diag of tasks ?? []) {
+    if (seenIds.has(diag.threadId)) continue;
+    mergedRows.push({
+      threadId: diag.threadId,
+      title: diag.title ?? null,
+      project: diag.project ?? null,
+      modelProvider: null,
+      model: null,
+      shardFormat: null,
+      totalBytes: null,
+      updatedAt: null,
+      archived: diag.archived === true,
+      hasComplexCheckpoint: false,
+      isParentOfOthers: false,
+      providerMismatch: diag.providerMismatch ?? null,
+      modelMismatch: diag.modelMismatch ?? null,
+      staleRootsCount: diag.staleRoots.length,
+      lineageBreaksCount: diag.lineageBreaks.length,
+      oversizedImages: diag.oversizedImages,
+      fromInventory: false,
+      diag,
+      inv: null,
+    });
+  }
+
   const providerSet = new Set<string>();
-  for (const t of inventory ?? []) {
-    if (t.modelProvider) providerSet.add(t.modelProvider);
+  for (const r of mergedRows) {
+    if (r.modelProvider) providerSet.add(r.modelProvider);
+    if (r.providerMismatch) providerSet.add(r.providerMismatch);
   }
   const providers = [...providerSet].sort();
 
-  const filteredInventory = (inventory ?? []).filter((t) => {
-    if (viewTab === "active" && t.archived) return false;
-    if (viewTab === "archived" && !t.archived) return false;
-    if (providerFilter !== "all" && t.modelProvider !== providerFilter) return false;
-    if (statusFilter === "healthy" && (hasAnyTaskIssue(t) || t.hasComplexCheckpoint)) return false;
-    if (statusFilter === "needs_repair" && !hasAnyTaskIssue(t)) return false;
-    if (statusFilter === "provider_conflict" && !t.providerMismatch) return false;
-    if (statusFilter === "complex" && !t.hasComplexCheckpoint) return false;
+  const filteredRows = mergedRows.filter((r) => {
+    if (viewTab === "active" && r.archived) return false;
+    if (viewTab === "archived" && !r.archived) return false;
+    if (providerFilter !== "all" && r.modelProvider !== providerFilter && r.providerMismatch !== providerFilter) {
+      return false;
+    }
+    if (statusFilter === "healthy" && (rowHasIssue(r) || r.hasComplexCheckpoint)) return false;
+    if (statusFilter === "needs_repair" && !rowHasIssue(r)) return false;
+    if (statusFilter === "provider_conflict" && !r.providerMismatch) return false;
+    if (statusFilter === "complex" && !r.hasComplexCheckpoint) return false;
     const q = searchQuery.trim().toLowerCase();
     if (q) {
-      const hay = [t.threadId, t.title, t.project, t.cwd, t.model, t.modelProvider]
+      const hay = [r.threadId, r.title, r.project, r.inv?.cwd, r.model, r.modelProvider]
         .filter(Boolean)
         .join(" ")
         .toLowerCase();
@@ -663,44 +746,61 @@ export default function RepairPage({
     return true;
   });
 
-  const invGroups: { project: string; rows: TaskSummary[] }[] = [];
-  for (const t of filteredInventory) {
-    const key = t.project ?? "（无项目）";
-    const found = invGroups.find((g) => g.project === key);
-    if (found) found.rows.push(t);
-    else invGroups.push({ project: key, rows: [t] });
+  const groups: { project: string; rows: UnifiedListRow[] }[] = [];
+  for (const r of filteredRows) {
+    const key = r.project ?? "（无项目）";
+    const found = groups.find((g) => g.project === key);
+    if (found) found.rows.push(r);
+    else groups.push({ project: key, rows: [r] });
   }
 
-  const invSelectedSet = new Set(invSelected.filter((id) => filteredInventory.some((t) => t.threadId === id)));
-  const selectedTasks = filteredInventory.filter((t) => invSelectedSet.has(t.threadId));
+  const isRowChecked = (r: UnifiedListRow) =>
+    selectableIds.has(r.threadId) ? selected.has(r.threadId) : invSelected.includes(r.threadId);
+
+  const toggleRow = (r: UnifiedListRow) => {
+    if (selectableIds.has(r.threadId)) {
+      onToggle(r.threadId);
+    } else {
+      setInvSelected((prev) =>
+        prev.includes(r.threadId) ? prev.filter((x) => x !== r.threadId) : [...prev, r.threadId],
+      );
+    }
+  };
+
+  const toggleGroup = (rows: UnifiedListRow[]) => {
+    const hasSelectable = rows.some((r) => selectableIds.has(r.threadId));
+    const allCheckedInGroup = rows.every(isRowChecked);
+    if (hasSelectable) {
+      const targetChecked = !allCheckedInGroup;
+      for (const r of rows) {
+        if (selectableIds.has(r.threadId) && selected.has(r.threadId) !== targetChecked) {
+          onToggle(r.threadId);
+        }
+      }
+    }
+    const mgmtIds = rows.filter((r) => r.fromInventory && !selectableIds.has(r.threadId)).map((r) => r.threadId);
+    if (mgmtIds.length > 0) {
+      if (allCheckedInGroup) {
+        setInvSelected((prev) => prev.filter((id) => !mgmtIds.includes(id)));
+      } else {
+        setInvSelected((prev) => [...new Set([...prev, ...mgmtIds])]);
+      }
+    }
+  };
+
+  const allChecked =
+    filteredRows.length > 0 && filteredRows.every(isRowChecked);
+  const allRepairableChecked = selectableIds.size > 0 && selected.size === selectableIds.size;
+
+  const manageSelectedIds = [
+    ...new Set(
+      filteredRows
+        .filter((r) => r.fromInventory && isRowChecked(r))
+        .map((r) => r.threadId),
+    ),
+  ];
+  const anyCheckedCount = filteredRows.filter(isRowChecked).length;
   const deleteTargets = (inventory ?? []).filter((t) => deleteTargetIds?.includes(t.threadId));
-
-  const toggleInvTask = (id: string) => {
-    setInvSelected((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
-  };
-
-  const toggleInvGroup = (rows: TaskSummary[]) => {
-    const ids = rows.map((r) => r.threadId);
-    const allIn = ids.every((id) => invSelectedSet.has(id));
-    if (allIn) {
-      setInvSelected((prev) => prev.filter((id) => !ids.includes(id)));
-    } else {
-      setInvSelected((prev) => [...new Set([...prev, ...ids])]);
-    }
-  };
-
-  // ---------- 统一扫描结果分组 ----------
-  const groups = (tasks ?? []).reduce<{ project: string; rows: UnifiedTask[] }[]>((acc, t) => {
-    const key = t.project ?? "（无项目）";
-    const found = acc.find((g) => g.project === key);
-    if (found) {
-      found.rows.push(t);
-    } else {
-      acc.push({ project: key, rows: [t] });
-    }
-    return acc;
-  }, []);
-  const allChecked = selectableIds.size > 0 && selected.size === selectableIds.size;
   const previewing = preview === "loading";
   const codexDisabledTitle = codexRunning ? "Codex 运行中，请先完全退出 Codex" : undefined;
 
@@ -709,7 +809,7 @@ export default function RepairPage({
       <div className="page-head">
         <div>
           <h2>任务中心</h2>
-          <p className="page-subtitle">只读盘点本地任务，通过官方 app-server 管理归档 / 重命名 / 删除，并执行按需修复与迁移</p>
+          <p className="page-subtitle">统一只读盘点本地任务，合并深度诊断、队列修复迁移与官方 app-server 管理</p>
         </div>
         <div className="tc-top-aux">
           <button
@@ -750,7 +850,7 @@ export default function RepairPage({
       {scanning && (
         <div className="modal-overlay">
           <div className="modal-card">
-            <div className="modal-title">正在扫描任务…</div>
+            <div className="modal-title">正在深度诊断任务…</div>
             <div className="progress-track">
               <div className="progress-bar indeterminate" />
             </div>
@@ -802,7 +902,7 @@ export default function RepairPage({
 
       {showBackupPanel && <BackupCleanupCard disabled={Boolean(autoQueue?.executing)} />}
 
-      {/* ---------- 任务中心只读盘点与官方管理 ---------- */}
+      {/* ---------- 唯一统一的任务中心列表（盘点 + 深度诊断 + 批量修复/迁移/管理） ---------- */}
       <section className="card tc-card">
         <div className="tc-toolbar-top">
           <div className="segmented" role="tablist" aria-label="任务视图">
@@ -836,6 +936,13 @@ export default function RepairPage({
           <div className="tc-toolbar-right">
             <button disabled={invLoading} onClick={() => void loadInventory()}>
               {invLoading ? "读取中…" : "刷新列表"}
+            </button>
+            <button
+              className="primary"
+              disabled={busy || previewing}
+              onClick={() => onScan(false)}
+            >
+              {busy ? "诊断中…" : "深度诊断"}
             </button>
             <button onClick={() => void handleExportReport("json")}>导出 JSON</button>
             <button onClick={() => void handleExportReport("csv")}>导出 CSV</button>
@@ -872,51 +979,125 @@ export default function RepairPage({
           </select>
         </div>
 
-        {invSelectedSet.size > 0 && (
+        <div className="tc-deeplink-row">
+          <input
+            className="grow"
+            value={input}
+            placeholder="单任务定位：粘贴 codex://threads/… 或任务 ID"
+            onChange={(e) => setInput(e.target.value)}
+          />
+          <button
+            className="secondary-subtle"
+            disabled={busy || previewing || !input.trim()}
+            onClick={() => void openDetail(input.trim())}
+          >
+            定位详情
+          </button>
+          <button
+            className="secondary-subtle"
+            disabled={busy || previewing || autoQueue?.executing || !!repairProgress || !input.trim()}
+            onClick={onPreview}
+            aria-haspopup="dialog"
+          >
+            {previewing ? "预检中…" : "迁移预检"}
+          </button>
+        </div>
+
+        {(tasks !== null || scannedAt) && (
+          <div className="hint">
+            {scannedAt ? `上次深度诊断 ${scannedAt} · ` : ""}
+            {tasks && tasks.length === 0
+              ? "未发现待修复问题"
+              : tasks
+                ? `诊断出 ${tasks.length} 个存在问题/冲突的任务（已合并至下方列表）`
+                : ""}
+            {defaultModel ? ` · 默认目标模型 ${defaultModel}` : ""}
+          </div>
+        )}
+
+        {(anyCheckedCount > 0 || selectableIds.size > 0 || (tasks !== null && tasks.length > 0)) && (
           <div className="tc-batch-bar">
-            <span>已选 <strong>{invSelectedSet.size}</strong> 项</span>
-            <div className="tc-batch-actions">
-              <button onClick={() => void handleExportReport("json")}>导出报告</button>
-              <button
-                disabled={actionBusy || codexRunning}
-                title={codexDisabledTitle}
-                onClick={() => void runManageAction("archive", [...invSelectedSet])}
-              >
-                批量归档
-              </button>
-              <button
-                disabled={actionBusy || codexRunning}
-                title={codexDisabledTitle}
-                onClick={() => void runManageAction("unarchive", [...invSelectedSet])}
-              >
-                批量取消归档
-              </button>
-              <button
-                className="danger-outline"
-                disabled={actionBusy || codexRunning}
-                title={codexDisabledTitle}
-                onClick={() => {
-                  setBackupBeforeDelete(false);
-                  setDeleteTargetIds([...invSelectedSet]);
+            <label className="repair-check">
+              <input
+                type="checkbox"
+                aria-label="全选"
+                checked={selectableIds.size > 0 ? allRepairableChecked : allChecked}
+                disabled={busy}
+                onChange={() => {
+                  if (selectableIds.size > 0) onToggleAll();
+                  else {
+                    const mgmtIds = filteredRows.filter((r) => r.fromInventory).map((r) => r.threadId);
+                    setInvSelected(allChecked ? [] : mgmtIds);
+                  }
                 }}
-              >
-                批量删除
-              </button>
+              />
+              <span>
+                全选
+                {selected.size > 0 && ` · 可修复已选 ${selected.size} / ${selectableIds.size}`}
+                {manageSelectedIds.length > 0 && selected.size === 0 && ` · 已选 ${manageSelectedIds.length} 项`}
+              </span>
+            </label>
+            <div className="tc-batch-actions">
+              {(selectableIds.size > 0 || (tasks !== null && tasks.length > 0)) && (
+                <button
+                  className="primary"
+                  disabled={repairUnavailable || selected.size === 0}
+                  aria-haspopup={migrationCount > 0 ? "dialog" : undefined}
+                  onClick={onRepair}
+                >
+                  {migrationCount > 0
+                    ? `提交所选（含 ${migrationCount} 个迁移）`
+                    : codexRunning
+                      ? `排队修复所选 (${selected.size})`
+                      : `修复所选 (${selected.size})`}
+                </button>
+              )}
+              {manageSelectedIds.length > 0 && (
+                <>
+                  <button onClick={() => void handleExportReport("json")}>导出报告</button>
+                  <button
+                    disabled={actionBusy || codexRunning}
+                    title={codexDisabledTitle}
+                    onClick={() => void runManageAction("archive", manageSelectedIds)}
+                  >
+                    批量归档
+                  </button>
+                  <button
+                    disabled={actionBusy || codexRunning}
+                    title={codexDisabledTitle}
+                    onClick={() => void runManageAction("unarchive", manageSelectedIds)}
+                  >
+                    批量取消归档
+                  </button>
+                  <button
+                    className="danger-outline"
+                    disabled={actionBusy || codexRunning}
+                    title={codexDisabledTitle}
+                    onClick={() => {
+                      setBackupBeforeDelete(false);
+                      setDeleteTargetIds(manageSelectedIds);
+                    }}
+                  >
+                    批量删除
+                  </button>
+                </>
+              )}
             </div>
           </div>
         )}
 
+        {error && <div className="msg err">{error}</div>}
         {batchMessage && <div className={`msg ${batchMessage.kind}`}>{batchMessage.text}</div>}
         {invError && <div className="msg err">{invError}</div>}
 
-        {inventory !== null && filteredInventory.length === 0 ? (
+        {inventory !== null && filteredRows.length === 0 ? (
           <p className="hint tc-empty">当前筛选条件下没有匹配的任务。</p>
         ) : (
           <div className="tc-groups">
-            {invGroups.map((g) => {
+            {groups.map((g) => {
               const collapsed = Boolean(collapsedGroups[g.project]);
-              const groupIssueCount = g.rows.filter(hasAnyTaskIssue).length;
-              const allInGroup = g.rows.every((r) => invSelectedSet.has(r.threadId));
+              const groupIssueCount = g.rows.filter(rowHasIssue).length;
+              const allInGroup = g.rows.every(isRowChecked);
               return (
                 <div className="tc-group" key={g.project}>
                   <div className="tc-group-head">
@@ -924,7 +1105,7 @@ export default function RepairPage({
                       type="checkbox"
                       aria-label={`全选项目 ${g.project}`}
                       checked={allInGroup}
-                      onChange={() => toggleInvGroup(g.rows)}
+                      onChange={() => toggleGroup(g.rows)}
                     />
                     <button
                       className="tc-group-toggle"
@@ -942,53 +1123,88 @@ export default function RepairPage({
                   </div>
                   {!collapsed && (
                     <div className="tc-group-rows">
-                      {g.rows.map((t) => {
-                        const queued = queuedIds.has(t.threadId);
+                      {g.rows.map((r) => {
+                        const conflict = r.providerMismatch != null;
+                        const migratable = r.diag ? canMigrateTask(r.diag, defaultProvider) : r.inv?.canMigrate === true;
+                        const diagnosticOnly = r.diag
+                          ? conflict && !migratable && !hasIndependentRepair(r.diag)
+                          : false;
+                        const queued = !diagnosticOnly && queuedIds.has(r.threadId);
+                        const canCheck = selectableIds.has(r.threadId) || r.fromInventory;
+                        const checkboxDisabled =
+                          busy || (!selectableIds.has(r.threadId) && !r.fromInventory);
                         return (
-                          <div className="tc-row" key={t.threadId}>
-                            <input
-                              type="checkbox"
-                              aria-label={`选择任务 ${t.title ?? shortThreadId(t.threadId)}`}
-                              checked={invSelectedSet.has(t.threadId)}
-                              onChange={() => toggleInvTask(t.threadId)}
-                            />
-                            <div className="tc-row-main" onClick={() => void openDetail(t.threadId)}>
+                          <div className="tc-row" key={r.threadId}>
+                            {!queued && (
+                              <input
+                                type="checkbox"
+                                aria-label={r.title ?? shortThreadId(r.threadId)}
+                                checked={isRowChecked(r)}
+                                disabled={checkboxDisabled || !canCheck}
+                                onChange={() => toggleRow(r)}
+                              />
+                            )}
+                            <div
+                              className="tc-row-main"
+                              onClick={() => {
+                                if (r.fromInventory) void openDetail(r.threadId);
+                              }}
+                            >
                               <div className="tc-row-title-line">
-                                <span className="repair-task-name">{t.title ?? shortThreadId(t.threadId)}</span>
-                                {t.modelProvider && <span className="pill">{t.modelProvider}</span>}
-                                {t.model && <code className="tc-model">{t.model}</code>}
+                                <span className="repair-task-name">{r.title ?? shortThreadId(r.threadId)}</span>
+                                {r.modelProvider && <span className="pill">{r.modelProvider}</span>}
+                                {r.model && <code className="tc-model">{r.model}</code>}
                               </div>
                               <div className="tc-row-meta">
-                                <span>{t.shardFormat}</span>
-                                <span>{formatSize(t.totalBytes)}</span>
-                                <span>{formatRelativeTime(t.updatedAt)}</span>
-                                {t.archived && <span className="chip">已归档</span>}
-                                {t.providerMismatch && (
-                                  <span className="chip provider-conflict">供应商冲突</span>
+                                {r.shardFormat && <span>{r.shardFormat}</span>}
+                                {r.totalBytes != null && <span>{formatSize(r.totalBytes)}</span>}
+                                {r.updatedAt != null && <span>{formatRelativeTime(r.updatedAt)}</span>}
+                                {r.archived && <span className="chip">已归档（只读）</span>}
+                                {conflict && (
+                                  <span className="chip provider-conflict">
+                                    供应商冲突：{r.providerMismatch || "未知"} → {defaultProvider || "未知"}
+                                  </span>
                                 )}
-                                {t.modelMismatch && <span className="chip">模型不匹配</span>}
-                                {t.hasComplexCheckpoint && (
+                                {r.modelMismatch != null && <span className="chip">模型不匹配</span>}
+                                {r.staleRootsCount > 0 && <span className="chip">目录失效</span>}
+                                {r.lineageBreaksCount > 0 && (
+                                  <span className="chip">血缘断链 ×{r.lineageBreaksCount}</span>
+                                )}
+                                {r.oversizedImages > 0 && (
+                                  <span className="chip">图片瘦身 ×{r.oversizedImages}</span>
+                                )}
+                                {r.hasComplexCheckpoint && (
                                   <span className="chip provider-conflict">复杂检查点</span>
                                 )}
-                                {t.isParentOfOthers && (
+                                {r.isParentOfOthers && (
                                   <span className="chip provider-conflict">被其他任务引用</span>
                                 )}
-                                {queued && <span className="status-queue">排队中</span>}
+                                {queued && <span className="status-queue">已排队 · 退出后自动执行</span>}
                               </div>
+                              {conflict && r.diag && (
+                                <div className="hint">
+                                  {migratable
+                                    ? "可迁移供应商，手动提交前需确认。"
+                                    : "此任务的供应商冲突无法通过迁移处理。"}
+                                  {!migratable && !diagnosticOnly && "仅修复其他问题，模型保持不变。"}
+                                </div>
+                              )}
                             </div>
                             <div className="tc-row-actions">
-                              <button className="usage-mini-btn" onClick={() => void openDetail(t.threadId)}>
-                                详情
-                              </button>
+                              {r.fromInventory && (
+                                <button className="usage-mini-btn" onClick={() => void openDetail(r.threadId)}>
+                                  详情
+                                </button>
+                              )}
                               <button
                                 className="usage-mini-btn secondary-subtle"
                                 disabled={busy || previewing}
                                 onClick={() => {
-                                  setInput(t.threadId);
+                                  setInput(r.threadId);
                                   onScan(true);
                                 }}
                               >
-                                扫描
+                                诊断
                               </button>
                             </div>
                           </div>
@@ -1003,185 +1219,15 @@ export default function RepairPage({
         )}
       </section>
 
-      {/* ---------- 原有深度扫描与入队修复 ---------- */}
-      <div className="card">
-        <div className="card-title">扫描范围</div>
-        <div className="repair-row repair-single">
-          <input
-            className="grow"
-            value={input}
-            placeholder="粘贴任务深链 codex://threads/… 或任务 ID"
-            onChange={(e) => setInput(e.target.value)}
-          />
-          <button disabled={busy || previewing || !input.trim()} onClick={() => onScan(true)}>
-            扫描此任务
-          </button>
-          <button
-            disabled={busy || previewing || autoQueue?.executing || !!repairProgress || !input.trim()}
-            onClick={onPreview}
-            aria-haspopup="dialog"
-          >
-            {previewing ? "预检中…" : "迁移预检"}
-          </button>
-        </div>
-        {preview && preview !== "loading" && (
-          <MigrationDialog title="迁移预检" titleId="migration-title" onClose={onClosePreview}>
-            <p className="hint">仅在本地只读检查，未向供应商发送请求，也未迁移任务。</p>
-            {preview === "error" ? (
-              <div className="msg err" role="alert">无法完成预检。请检查任务 ID 或深链，确认本地任务可用后重试。</div>
-            ) : (
-              <MigrationDetails result={preview} />
-            )}
-          </MigrationDialog>
-        )}
-        <div className="repair-divider">
-          <span>或</span>
-        </div>
-        <div className="repair-row">
-          <button disabled={busy || previewing} onClick={() => onScan(false)}>
-            {busy ? "处理中…" : "扫描全部任务"}
-          </button>
-          <label className="inline-check">
-            <input
-              type="checkbox"
-              aria-label="包含已归档任务"
-              checked={includeArchived}
-              disabled={busy || previewing}
-              onChange={(e) => setIncludeArchived(e.target.checked)}
-            />
-            <span>包含已归档任务（只读诊断）</span>
-          </label>
-        </div>
-      </div>
-
-      {error && <div className="msg err">{error}</div>}
-
-      {tasks !== null && tasks.length === 0 && (
-        <div className="card">
-          <div className="msg ok">没有待修复的问题{scannedAt ? `（上次扫描 ${scannedAt}）` : ""}</div>
-        </div>
-      )}
-
-      {tasks !== null && tasks.length > 0 && (
-        <div className="card">
-          <div className="repair-row">
-            <label className="repair-check">
-              <input
-                type="checkbox"
-                checked={allChecked}
-                disabled={busy || selectableIds.size === 0}
-                onChange={onToggleAll}
-              /> 全选
-            </label>
-            <span className="hint grow">
-              已选 {selected.size} / {selectableIds.size} 个可修复任务
-              {defaultModel && tasks.some((t) => t.modelMismatch != null && t.providerMismatch == null)
-                ? ` · 目标模型 ${defaultModel}` : ""}
-            </span>
-            <button
-              className="primary"
-              disabled={repairUnavailable || selected.size === 0}
-              aria-haspopup={migrationCount > 0 ? "dialog" : undefined}
-              onClick={onRepair}
-            >
-              {migrationCount > 0 ? `提交所选（含 ${migrationCount} 个迁移）`
-                : codexRunning ? `排队修复所选 (${selected.size})` : `修复所选 (${selected.size})`}
-            </button>
-          </div>
-          <div className="hint">
-            {scannedAt ? `上次扫描 ${scannedAt} · ` : ""}共 {tasks.length} 个任务存在问题
-          </div>
-          {groups.map((g) => (
-            <div key={g.project}>
-              <div className="repair-group">
-                {g.project}
-                <span className="repair-group-count">
-                  {g.rows.filter((r) => selectableIds.has(r.threadId)).length} 个可修复
-                </span>
-              </div>
-              {g.rows.map((t) => {
-                const conflict = t.providerMismatch != null;
-                const migratable = canMigrateTask(t, defaultProvider);
-                const diagnosticOnly = conflict && !migratable && !hasIndependentRepair(t);
-                const queued = !diagnosticOnly && queuedIds.has(t.threadId);
-                return (
-                  <div className="repair-file" key={t.threadId}>
-                    <div className="repair-row">
-                      <span className="repair-check">
-                        {!queued && (
-                          <input
-                            type="checkbox"
-                            aria-label={t.title ?? shortThreadId(t.threadId)}
-                            checked={selected.has(t.threadId)}
-                            disabled={busy || !selectableIds.has(t.threadId)}
-                            onChange={() => onToggle(t.threadId)}
-                          />
-                        )}
-                      </span>
-                      <div className="grow">
-                        <div className="repair-task-name">{t.title ?? shortThreadId(t.threadId)}</div>
-                        <div className="repair-chips">
-                          {t.archived && (
-                            <span className="chip">
-                              <span className="chip-dot" />
-                              已归档（只读）
-                            </span>
-                          )}
-                          {conflict && (
-                            <span className="chip provider-conflict">
-                              <span className="chip-dot bad" />
-                              供应商冲突：{t.providerMismatch || "未知"} → {defaultProvider || "未知"}
-                            </span>
-                          )}
-                          {t.modelMismatch != null && (
-                            <span className="chip">
-                              <span className="chip-dot model" />
-                              模型不匹配
-                            </span>
-                          )}
-                          {t.staleRoots.length > 0 && (
-                            <span className="chip">
-                              <span className="chip-dot cwd" />
-                              目录失效
-                            </span>
-                          )}
-                          {t.lineageBreaks.length > 0 && (
-                            <span className="chip">
-                              <span className="chip-dot lineage" />
-                              血缘断链 ×{t.lineageBreaks.length}
-                            </span>
-                          )}
-                          {t.oversizedImages > 0 && (
-                            <span className="chip">
-                              <span className="chip-dot lineage" />
-                              图片瘦身 ×{t.oversizedImages}
-                            </span>
-                          )}
-                        </div>
-                        {conflict && (
-                          <div className="hint">
-                            {migratable
-                              ? "可迁移供应商，手动提交前需确认。"
-                              : "此任务的供应商冲突无法通过迁移处理。"}
-                            {!migratable && !diagnosticOnly && "仅修复其他问题，模型保持不变。"}
-                          </div>
-                        )}
-                      </div>
-                      <div className="repair-status">
-                        {queued && <span className="status-queue">已排队 · 退出后自动执行</span>}
-                        {!queued && (
-                          <span className="status-idle">
-                            {t.archived ? "已归档（只读）" : migratable ? "可迁移" : diagnosticOnly ? "仅诊断" : "待修复"}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          ))}
-        </div>
+      {preview && preview !== "loading" && (
+        <MigrationDialog title="迁移预检" titleId="migration-title" onClose={onClosePreview}>
+          <p className="hint">仅在本地只读检查，未向供应商发送请求，也未迁移任务。</p>
+          {preview === "error" ? (
+            <div className="msg err" role="alert">无法完成预检。请检查任务 ID 或深链，确认本地任务可用后重试。</div>
+          ) : (
+            <MigrationDetails result={preview} />
+          )}
+        </MigrationDialog>
       )}
 
       {migrationConfirmation && (
@@ -1212,20 +1258,17 @@ export default function RepairPage({
         >
           <p className="hint">将通过官方 app-server 的 thread/delete 接口删除以下任务（不直接改写 state_5.sqlite）。</p>
           <div className="tc-delete-list">
-            {deleteTargets.map((t) => {
-              const parentWarn = t.isParentOfOthers;
-              return (
-                <div className="tc-delete-item" key={t.threadId}>
-                  <div>
-                    <strong>{t.title ?? shortThreadId(t.threadId)}</strong>
-                    <span className="hint"> · {t.project ?? "（无项目）"} · {t.shardCount} 分片 · {formatSize(t.totalBytes)}</span>
-                  </div>
-                  {parentWarn && (
-                    <span className="chip provider-conflict">被其他任务引用</span>
-                  )}
+            {deleteTargets.map((t) => (
+              <div className="tc-delete-item" key={t.threadId}>
+                <div>
+                  <strong>{t.title ?? shortThreadId(t.threadId)}</strong>
+                  <span className="hint"> · {t.project ?? "（无项目）"} · {t.shardCount} 分片 · {formatSize(t.totalBytes)}</span>
                 </div>
-              );
-            })}
+                {t.isParentOfOthers && (
+                  <span className="chip provider-conflict">被其他任务引用</span>
+                )}
+              </div>
+            ))}
           </div>
           <label className="inline-check">
             <input
@@ -1236,7 +1279,7 @@ export default function RepairPage({
             />
             <span>删前备份分片到 deleted-backups/（逐文件校验 SHA-256，备份失败将中止删除）</span>
           </label>
-          {selectedTasks.some((t) => t.isParentOfOthers) && (
+          {deleteTargets.some((t) => t.isParentOfOthers) && (
             <p className="msg err">注意：所选任务中存在被其他任务引用的父分片，删除后可能影响子任务回放。</p>
           )}
           <div className="dialog-actions">

@@ -770,9 +770,103 @@ pub fn builtin_spec(provider: Provider) -> CustomSpec {
     }
 }
 
-/// 按内置供应商模板解析响应（= 内置 spec 走统一引擎）。
+/// 按已解析的查询对象执行解析：内置 Kimi 走双形态去重补缺逻辑，其余统一走声明式引擎。
+pub fn parse_resolved(query: &ResolvedQuery, body: &Value) -> Result<Vec<QuotaRow>, String> {
+    if query.provider == Provider::Kimi {
+        parse_kimi(body)
+    } else {
+        parse_custom(&query.spec, body)
+    }
+}
+
+/// 按内置供应商模板解析响应。
 pub fn parse(provider: Provider, body: &Value) -> Result<Vec<QuotaRow>, String> {
-    parse_custom(&builtin_spec(provider), body)
+    if provider == Provider::Kimi {
+        parse_kimi(body)
+    } else {
+        parse_custom(&builtin_spec(provider), body)
+    }
+}
+
+fn kimi_count_row(label: &str, obj: &Value, window_secs: u64) -> Option<QuotaRow> {
+    let limit = num(obj.get("limit"))?;
+    if !limit.is_finite() || limit <= 0.0 {
+        return None;
+    }
+    let remaining = num(obj.get("remaining"));
+    let used = num(obj.get("used")).or_else(|| remaining.map(|r| (limit - r).max(0.0)))?;
+    let pct = Some(((used / limit) * 100.0).round() as i64);
+    let (reset, reset_at_ms) = reset_parts(obj.get("resetTime").or_else(|| obj.get("reset_time")));
+    let detail = Some(format!("{}/{}", fmt_num(used), fmt_num(limit)));
+    Some(QuotaRow {
+        label: label.to_string(),
+        pct,
+        reset,
+        reset_at_ms,
+        window_secs: Some(window_secs),
+        detail,
+    })
+}
+
+fn kimi_usage_sort_rank(label: &str) -> usize {
+    match label {
+        "5h 额度" => 0,
+        "周额度" => 1,
+        "月总额度" => 2,
+        "月编程额度" => 3,
+        l if l.contains("月") => 4,
+        _ => 5,
+    }
+}
+
+/// Kimi `/usages` 双形态合并解析（与真实接口两套字段对齐）：
+/// 1. 优先读取旧根级计数字段：`limits[0].detail`（`5h 额度`）与根级 `usage`（`周额度`）；
+/// 2. 再用 `usages`（`limit_5h` / `limit_7d` / `limit_month_total` / `limit_month_code` 等）
+///    仅补齐缺失档位，按归一化标签去重，避免旧套餐 `used_ratio=0` 覆盖真实周额度。
+fn parse_kimi(body: &Value) -> Result<Vec<QuotaRow>, String> {
+    let mut rows: Vec<QuotaRow> = Vec::new();
+    let mut push_unique = |row: QuotaRow| {
+        if !rows.iter().any(|existing| existing.label == row.label) {
+            rows.push(row);
+        }
+    };
+
+    // 1) 根级 limits[].detail -> 5h 额度
+    if let Some(limits) = body.get("limits").and_then(Value::as_array) {
+        for item in limits {
+            if let Some(detail) = item.get("detail") {
+                if let Some(row) = kimi_count_row("5h 额度", detail, 18_000) {
+                    push_unique(row);
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2) 根级 usage -> 周额度
+    if let Some(usage) = body.get("usage").filter(|v| v.is_object()) {
+        if let Some(row) = kimi_count_row("周额度", usage, 604_800) {
+            push_unique(row);
+        }
+    }
+
+    // 3) 嵌套 usages -> 仅补缺（复用 builtin_spec 映射与详情规则）
+    if let Ok(nested) = parse_custom(&builtin_spec(Provider::Kimi), body) {
+        for row in nested {
+            push_unique(row);
+        }
+    }
+
+    if rows.is_empty() {
+        let keys = body
+            .as_object()
+            .map(|o| o.keys().map(String::as_str).collect::<Vec<_>>().join(","))
+            .unwrap_or_default();
+        return Err(format!("规则未提取到任何档位行（响应顶层键：{keys}）"));
+    }
+
+    rows.sort_by_key(|r| kimi_usage_sort_rank(&r.label));
+    Ok(rows)
 }
 
 /// 按原始响应键名与解析后档位标签推断窗口时长（秒）。

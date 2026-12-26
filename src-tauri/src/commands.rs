@@ -609,7 +609,7 @@ pub fn test_balance_query(
         Err(e) => Ok(json!({ "url": query.url, "status": format!("查询失败：{e}") })),
         Ok(body) => {
             let raw = serde_json::to_string_pretty(&body).ok();
-            match halcyon_core::balance::parse_custom(&query.spec, &body) {
+            match halcyon_core::balance::parse_resolved(&query, &body) {
                 Ok(rows) => Ok(json!({
                     "url": query.url,
                     "status": "ok",

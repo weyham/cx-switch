@@ -593,6 +593,52 @@ fn kimi_four_tier_order_and_window_secs() {
 }
 
 #[test]
+fn kimi_root_only_and_mixed_shapes_preserve_real_weekly_without_duplicates() {
+    // 形态 1：仅根级 limits + usage（无 usages）
+    let root_only = json!({
+        "limits": [
+            {"detail": {"limit": "100", "remaining": "75", "resetTime": "2026-09-20T22:11:53Z"}}
+        ],
+        "usage": {"limit": "200", "remaining": "140", "resetTime": "2026-09-26T15:11:53Z"}
+    });
+    let rows1 = parse(Provider::Kimi, &root_only).unwrap();
+    assert_eq!(rows1.len(), 2, "{rows1:?}");
+    assert_eq!(rows1[0].label, "5h 额度");
+    assert_eq!(rows1[0].pct, Some(25));
+    assert_eq!(rows1[0].detail.as_deref(), Some("25/100"));
+    assert_eq!(rows1[0].window_secs, Some(18_000));
+    assert_eq!(rows1[1].label, "周额度");
+    assert_eq!(rows1[1].pct, Some(30));
+    assert_eq!(rows1[1].detail.as_deref(), Some("60/200"));
+    assert_eq!(rows1[1].window_secs, Some(604_800));
+
+    // 形态 3：混合返回（根级 usage 真实 42% + usages.limit_7d=0 + usages.limit_month_*）
+    let mixed = json!({
+        "limits": [
+            {"detail": {"limit": "100", "remaining": "80", "resetTime": "2026-09-20T22:11:53Z"}}
+        ],
+        "usage": {"limit": "100", "remaining": "58", "resetTime": "2026-09-26T15:11:53Z"},
+        "usages": {
+            "limit_5h": {"reset_time": "2026-09-20T22:11:53Z", "used_ratio": 0.0},
+            "limit_7d": {"reset_time": "2026-09-26T15:11:53Z", "used_ratio": 0.0},
+            "limit_month_total": {"reset_time": "2026-10-01T00:00:00Z", "used_ratio": 0.55},
+            "limit_month_code": {"reset_time": "2026-10-01T00:00:00Z", "used_ratio": 0.33}
+        }
+    });
+    let rows3 = parse(Provider::Kimi, &mixed).unwrap();
+    let labels: Vec<&str> = rows3.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(labels, vec!["5h 额度", "周额度", "月总额度", "月编程额度"]);
+    assert_eq!(rows3[0].pct, Some(20), "应保留根级 5h 真实计数");
+    assert_eq!(
+        rows3[1].pct,
+        Some(42),
+        "应保留根级周真实计数，不被 ratio=0 覆盖"
+    );
+    assert_eq!(rows3[2].pct, Some(55));
+    assert_eq!(rows3[3].pct, Some(33));
+}
+
+#[test]
 fn route_balance_kind_distinguishes_balance_and_plan() {
     let ds = route("https://api.deepseek.com/v1");
     assert_eq!(route_balance_kind(&ds, &[]), "balance");

@@ -65,7 +65,7 @@ pub fn poll_entry(app: &AppHandle, entry_key: &str) -> Option<RouteBalance> {
                 Some(auth) => match balance::fetch_json(&query.url, &auth) {
                     Ok(body) => {
                         let raw = serde_json::to_string_pretty(&body).ok();
-                        match balance::parse_custom(&query.spec, &body) {
+                        match balance::parse_resolved(&query, &body) {
                             Ok(rows) => RouteBalance {
                                 rows,
                                 status: "ok".to_string(),
