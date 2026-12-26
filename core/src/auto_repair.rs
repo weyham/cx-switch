@@ -97,6 +97,12 @@ pub struct QueueItem {
     pub status: QueueStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migration_from: Option<String>,
+    /// 独立「修改提供商」入队时的显式目标提供商（优先于队列全局 target_provider）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_provider: Option<String>,
+    /// 独立「修改提供商」入队时的显式目标模型（优先于队列全局 target_model）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_model: Option<String>,
     #[serde(default)]
     pub automatic: bool,
     #[serde(default)]
@@ -104,6 +110,23 @@ pub struct QueueItem {
     /// 该项要执行的修复类型；旧队列文件无此字段时按「仅模型」兼容。
     #[serde(default = "RepairKinds::model_only")]
     pub kinds: RepairKinds,
+}
+
+/// 独立「修改提供商」入队跳过项说明。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderChangeSkip {
+    pub thread_id: String,
+    pub title: Option<String>,
+    pub reason: String,
+}
+
+/// 独立「修改提供商」入队结果汇总。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderChangeReport {
+    pub enqueued: usize,
+    pub skipped: Vec<ProviderChangeSkip>,
 }
 
 /// 一次修复要执行的类型集合（「一次修复执行所有适用类型」）。
@@ -352,7 +375,9 @@ impl AutoRepair {
 
     fn has_pending_model_or_migration(&self) -> bool {
         self.queue.items.iter().any(|item| {
-            item.status == QueueStatus::Pending && (item.kinds.model || item.kinds.migration)
+            item.status == QueueStatus::Pending
+                && item.target_provider.is_none()
+                && (item.kinds.model || item.kinds.migration)
         })
     }
 
@@ -360,7 +385,7 @@ impl AutoRepair {
         self.queue.retry_after_ms = 0;
         let mut cleared = 0;
         self.queue.items.retain_mut(|item| {
-            if item.status == QueueStatus::Pending {
+            if item.status == QueueStatus::Pending && item.target_provider.is_none() {
                 let touched =
                     item.kinds.model || item.kinds.migration || item.migration_from.is_some();
                 item.kinds.model = false;
@@ -376,6 +401,161 @@ impl AutoRepair {
             }
         });
         cleared
+    }
+
+    /// 独立「修改提供商」入队：支持将任务切换到 Codex 已登记的任意目标提供商
+    /// （目标可不同于 `config.toml` 当前全局活跃提供商），逐项持久化目标并保留全部安全护栏。
+    pub fn enqueue_provider_change(
+        &mut self,
+        codex_home: &Path,
+        thread_ids: &[String],
+        target_provider: &str,
+        target_model: &str,
+    ) -> Result<ProviderChangeReport, String> {
+        let tp = target_provider.trim();
+        let tm = target_model.trim();
+        if tp.is_empty() || tm.is_empty() {
+            return Err("目标提供商与目标模型不能为空".to_string());
+        }
+        let (_, _, registered) = crate::migration::list_registered_providers(codex_home);
+        if !registered.iter().any(|p| p.id == tp) {
+            return Err(format!("目标提供商未在 Codex 配置中登记：{tp}"));
+        }
+        if !crate::config::is_provider_model_compatible(tp, tm) {
+            return Err(format!("目标模型 {tm} 与目标提供商 {tp} 不兼容"));
+        }
+
+        let explicit_info = ModelInfo {
+            default_provider: tp.to_string(),
+            default_model: tm.to_string(),
+            available_models: [tm.to_string()].into_iter().collect(),
+        };
+        let inventory = crate::task_center::list_tasks(
+            codex_home,
+            None,
+            &crate::task_center::TaskFilter {
+                include_archived: true,
+                include_guardian_review: true,
+                ..Default::default()
+            },
+        );
+        let by_id: std::collections::HashMap<&str, &crate::task_center::TaskSummary> = inventory
+            .iter()
+            .map(|t| (t.thread_id.as_str(), t))
+            .collect();
+
+        let mut seen = std::collections::HashSet::new();
+        let mut enqueued = 0usize;
+        let mut skipped = Vec::new();
+        for raw_id in thread_ids {
+            let tid = raw_id.trim();
+            if tid.is_empty() || !seen.insert(tid.to_string()) {
+                continue;
+            }
+            if self.queue.items.iter().any(|item| {
+                item.thread_id == tid
+                    && item.status == QueueStatus::Pending
+                    && item.kinds.migration
+                    && item.target_provider.as_deref() == Some(tp)
+                    && item.target_model.as_deref() == Some(tm)
+            }) {
+                skipped.push(ProviderChangeSkip {
+                    thread_id: tid.to_string(),
+                    title: by_id.get(tid).and_then(|t| t.title.clone()),
+                    reason: "已在待执行队列中".to_string(),
+                });
+                continue;
+            }
+            let Some(task) = by_id.get(tid) else {
+                skipped.push(ProviderChangeSkip {
+                    thread_id: tid.to_string(),
+                    title: None,
+                    reason: "未找到该任务".to_string(),
+                });
+                continue;
+            };
+            if task.archived {
+                skipped.push(ProviderChangeSkip {
+                    thread_id: tid.to_string(),
+                    title: task.title.clone(),
+                    reason: "已归档任务不可修改提供商，请先取消归档".to_string(),
+                });
+                continue;
+            }
+            if task.source == "guardian_review" {
+                skipped.push(ProviderChangeSkip {
+                    thread_id: tid.to_string(),
+                    title: task.title.clone(),
+                    reason: "自动审查任务不支持修改提供商".to_string(),
+                });
+                continue;
+            }
+            let Some(src) = task
+                .model_provider
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            else {
+                skipped.push(ProviderChangeSkip {
+                    thread_id: tid.to_string(),
+                    title: task.title.clone(),
+                    reason: "无法识别任务当前提供商".to_string(),
+                });
+                continue;
+            };
+            if src == tp {
+                skipped.push(ProviderChangeSkip {
+                    thread_id: tid.to_string(),
+                    title: task.title.clone(),
+                    reason: "已是目标提供商，无需修改".to_string(),
+                });
+                continue;
+            }
+            if task.has_complex_checkpoint {
+                skipped.push(ProviderChangeSkip {
+                    thread_id: tid.to_string(),
+                    title: task.title.clone(),
+                    reason: "包含复杂检查点，暂不支持修改提供商".to_string(),
+                });
+                continue;
+            }
+            if let Err(reason) =
+                crate::migration::validate_plan_for_target(codex_home, tid, src, &explicit_info)
+            {
+                skipped.push(ProviderChangeSkip {
+                    thread_id: tid.to_string(),
+                    title: task.title.clone(),
+                    reason,
+                });
+                continue;
+            }
+            // 同任务若已有 Pending 项，替换为最新的显式目标提供商变更。
+            self.queue.items.retain(|item| {
+                !(item.thread_id == tid
+                    && item.status == QueueStatus::Pending
+                    && item.kinds.migration)
+            });
+            self.queue.items.push(QueueItem {
+                thread_id: tid.to_string(),
+                title: task.title.clone(),
+                project: task.project.clone(),
+                status: QueueStatus::Pending,
+                migration_from: Some(src.to_string()),
+                target_provider: Some(tp.to_string()),
+                target_model: Some(tm.to_string()),
+                automatic: false,
+                retry_after_ms: 0,
+                kinds: RepairKinds {
+                    model: false,
+                    migration: true,
+                    roots: false,
+                    lineage: false,
+                    images: false,
+                },
+            });
+            enqueued += 1;
+        }
+        self.save();
+        Ok(ProviderChangeReport { enqueued, skipped })
     }
 
     /// 修复页手动修复：按统一扫描结果入队（全类型）。
@@ -451,6 +631,8 @@ impl AutoRepair {
                     project: task.project.clone(),
                     status: QueueStatus::Pending,
                     migration_from: task.provider_mismatch.clone().filter(|_| migrate),
+                    target_provider: None,
+                    target_model: None,
                     automatic: false,
                     retry_after_ms: 0,
                     kinds,
@@ -565,45 +747,82 @@ impl AutoRepair {
                 }
             }
             if kinds.migration {
-                let guard = || {
-                    !running(&[])
-                        && ModelInfo::load(codex_home).is_some_and(|info| {
-                            self.queue.matches_target(&info)
+                let explicit_target = self.queue.items[i]
+                    .target_provider
+                    .clone()
+                    .zip(self.queue.items[i].target_model.clone());
+                let source = self.queue.items[i].migration_from.as_deref();
+                if let (Some(source), Some((tp, tm))) = (source, explicit_target) {
+                    let explicit_info = ModelInfo {
+                        default_provider: tp.clone(),
+                        default_model: tm.clone(),
+                        available_models: [tm.clone()].into_iter().collect(),
+                    };
+                    let guard = || {
+                        if running(&[]) || !crate::config::is_provider_model_compatible(&tp, &tm) {
+                            return false;
+                        }
+                        let (_, _, registered) =
+                            crate::migration::list_registered_providers(codex_home);
+                        registered.iter().any(|p| p.id == tp)
+                    };
+                    match crate::migration::migrate_with_snapshot(
+                        codex_home,
+                        &thread_id,
+                        source,
+                        &explicit_info,
+                        &guard,
+                        batch_snapshot.as_ref(),
+                    ) {
+                        Ok(messages) => details.extend(messages),
+                        Err(_)
+                            if !guard() && !crate::migration::has_pending_migration(codex_home) =>
+                        {
+                            self.prune_and_save();
+                            return counts;
+                        }
+                        Err(e) => errors.push(format!("修改提供商失败：{e}")),
+                    }
+                } else {
+                    let guard = || {
+                        !running(&[])
+                            && ModelInfo::load(codex_home).is_some_and(|info| {
+                                self.queue.matches_target(&info)
+                                    && crate::config::is_provider_model_compatible(
+                                        &info.default_provider,
+                                        &info.default_model,
+                                    )
+                            })
+                    };
+                    match (source, ModelInfo::load(codex_home)) {
+                        (Some(source), Some(info))
+                            if self.queue.matches_target(&info)
                                 && crate::config::is_provider_model_compatible(
                                     &info.default_provider,
                                     &info.default_model,
-                                )
-                        })
-                };
-                let source = self.queue.items[i].migration_from.as_deref();
-                match (source, ModelInfo::load(codex_home)) {
-                    (Some(source), Some(info))
-                        if self.queue.matches_target(&info)
-                            && crate::config::is_provider_model_compatible(
-                                &info.default_provider,
-                                &info.default_model,
-                            ) =>
-                    {
-                        match crate::migration::migrate_with_snapshot(
-                            codex_home,
-                            &thread_id,
-                            source,
-                            &info,
-                            &guard,
-                            batch_snapshot.as_ref(),
-                        ) {
-                            Ok(messages) => details.extend(messages),
-                            Err(_)
-                                if !guard()
-                                    && !crate::migration::has_pending_migration(codex_home) =>
-                            {
-                                self.prune_and_save();
-                                return counts;
+                                ) =>
+                        {
+                            match crate::migration::migrate_with_snapshot(
+                                codex_home,
+                                &thread_id,
+                                source,
+                                &info,
+                                &guard,
+                                batch_snapshot.as_ref(),
+                            ) {
+                                Ok(messages) => details.extend(messages),
+                                Err(_)
+                                    if !guard()
+                                        && !crate::migration::has_pending_migration(codex_home) =>
+                                {
+                                    self.prune_and_save();
+                                    return counts;
+                                }
+                                Err(e) => errors.push(format!("迁移失败：{e}")),
                             }
-                            Err(e) => errors.push(format!("迁移失败：{e}")),
                         }
+                        _ => errors.push("提供商或目标模型已变化，请重新扫描".to_string()),
                     }
-                    _ => errors.push("提供商或目标模型已变化，请重新扫描".to_string()),
                 }
             }
             if kinds.roots && errors.is_empty() && kinds.migration && running(&[]) {
@@ -1016,6 +1235,8 @@ mod tests {
                 project: None,
                 status: QueueStatus::Pending,
                 migration_from: None,
+                target_provider: None,
+                target_model: None,
                 automatic: true,
                 retry_after_ms: 0,
                 kinds: RepairKinds::model_only(),
@@ -1026,6 +1247,8 @@ mod tests {
                 project: None,
                 status: QueueStatus::Pending,
                 migration_from: Some("custom".to_string()),
+                target_provider: None,
+                target_model: None,
                 automatic: true,
                 retry_after_ms: 0,
                 kinds: RepairKinds {

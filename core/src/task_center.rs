@@ -621,7 +621,11 @@ fn build_one_task(
 
     let provider_mismatch =
         info.and_then(|i| conflicting_provider(model_provider.as_deref(), &i.default_provider));
+    // 仅当任务绑定在当前活跃提供商时检查模型不匹配，避免跨提供商误报假问题。
     let model_mismatch = info.and_then(|i| {
+        if provider_mismatch.is_some() {
+            return None;
+        }
         model
             .as_deref()
             .filter(|m| model_mismatches(m, i))

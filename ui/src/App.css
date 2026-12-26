@@ -900,3 +900,27 @@ button.danger-btn:hover:not(:disabled) { background: #e04a3a; border-color: #e04
 .drawer-shard-item { display: flex; flex-direction: column; gap: 2px; font-size: 11px; padding: 5px 8px; background: #1a1b20; border-radius: 5px; }
 .drawer-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .drawer-actions button { padding: 5px 10px; font-size: 12px; }
+
+/* 修改提供商弹窗 */
+.change-provider-modal { width: 520px; }
+.cp-legacy-note { margin-bottom: 10px; padding: 6px 10px; border-radius: 6px; background: #23242c; border: 1px solid #353742; }
+.cp-section { margin-bottom: 12px; }
+.cp-label { font-size: 12px; font-weight: 600; color: #dcdce6; margin-bottom: 6px; }
+.cp-provider-list { display: flex; flex-direction: column; gap: 6px; }
+.cp-provider-item {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #1a1b20;
+  border: 1px solid #32343e;
+  cursor: pointer;
+  color: #e6e6ea;
+}
+.cp-provider-item.active { border-color: #4f8cff; background: rgba(47, 111, 221, 0.14); }
+.cp-provider-item input[type="radio"] { margin: 0; accent-color: #2f6fdd; }
+.cp-provider-name { font-size: 13px; font-weight: 600; }
+.cp-provider-id { font-family: Consolas, monospace; font-size: 11px; color: #9a9aa5; margin-right: auto; }
+.cp-model-input { width: 100%; }

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { MigrationTargetOptions, TaskDetail } from "../types";
+import type { TaskDetail } from "../types";
 
 function formatBytes(bytes: number): string {
   if (bytes <= 0) return "0 B";
@@ -34,11 +34,10 @@ export default function TaskDetailDrawer({
   error,
   codexRunning,
   actionBusy,
-  targetOptions,
   onClose,
   onScanSingle,
   onPreviewSingle,
-  onMigrateSingle,
+  onOpenChangeProvider,
   onRename,
   onArchiveToggle,
   onOpenFolder,
@@ -49,11 +48,10 @@ export default function TaskDetailDrawer({
   error: string | null;
   codexRunning: boolean;
   actionBusy: boolean;
-  targetOptions: MigrationTargetOptions | null;
   onClose: () => void;
   onScanSingle: (threadId: string) => void;
   onPreviewSingle: (threadId: string) => void;
-  onMigrateSingle: (threadId: string, selectedModel: string | null) => void;
+  onOpenChangeProvider: (threadId: string) => void;
   onRename: (threadId: string, newName: string) => Promise<void>;
   onArchiveToggle: (threadId: string, archive: boolean) => Promise<void>;
   onOpenFolder: (threadId: string) => Promise<void>;
@@ -62,16 +60,11 @@ export default function TaskDetailDrawer({
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameValue, setRenameValue] = useState("");
-  const [selectedModel, setSelectedModel] = useState<string>("");
 
   useEffect(() => {
     setRenameOpen(false);
     setRenameValue(detail?.summary.title ?? "");
   }, [detail?.summary.threadId, detail?.summary.title]);
-
-  useEffect(() => {
-    setSelectedModel(targetOptions?.defaultModel ?? targetOptions?.candidateModels[0] ?? "");
-  }, [targetOptions?.defaultModel, targetOptions?.targetProvider]);
 
   const copyText = async (field: string, value: string) => {
     try {
@@ -146,7 +139,7 @@ export default function TaskDetailDrawer({
                 <div className="drawer-sec-title">模型与分片</div>
                 <dl className="drawer-dl">
                   <dt>提供商</dt>
-                  <dd>{s.modelProvider || "未知"}</dd>
+                  <dd><span className="pill">{s.modelProvider || s.providerMismatch || "未记录"}</span></dd>
                   <dt>模型</dt>
                   <dd className="mono">{s.model || "未知"}</dd>
                   <dt>推理强度</dt>
@@ -155,7 +148,7 @@ export default function TaskDetailDrawer({
                   <dd>
                     {s.shardFormat} · {s.shardCount} 个分片 · {formatBytes(s.totalBytes)}
                   </dd>
-                  <dt>状态</dt>
+                  <dt>标记</dt>
                   <dd className="drawer-chips">
                     {s.archived && <span className="chip">已归档</span>}
                     {s.hasComplexCheckpoint && (
@@ -164,16 +157,12 @@ export default function TaskDetailDrawer({
                     {s.isParentOfOthers && (
                       <span className="chip provider-conflict">被其他任务引用</span>
                     )}
-                    {s.providerMismatch && (
-                      <span className="chip provider-conflict">提供商冲突</span>
-                    )}
                     {s.modelMismatch && <span className="chip">模型不匹配</span>}
-                    {s.canMigrate && <span className="pill pill-ok">可迁移</span>}
+                    {!s.archived && !s.hasComplexCheckpoint && !s.isParentOfOthers && !s.modelMismatch && (
+                      <span className="hint">—</span>
+                    )}
                   </dd>
                 </dl>
-                {s.migrateBlockReason && (
-                  <p className="hint">迁移说明：{s.migrateBlockReason}</p>
-                )}
                 {detail && detail.replayError && (
                   <div className="msg err">回放校验：{detail.replayError}</div>
                 )}
@@ -211,46 +200,6 @@ export default function TaskDetailDrawer({
                 </div>
               )}
 
-              {targetOptions && (
-                <div className="drawer-section">
-                  <div className="drawer-sec-title">迁入当前提供商（{targetOptions.targetProvider}）</div>
-                  <p className="hint">{targetOptions.sourceNote}</p>
-                  {targetOptions.missingKeyWarning && (
-                    <div className="msg err">{targetOptions.missingKeyWarning}</div>
-                  )}
-                  <div className="repair-row">
-                    {targetOptions.candidateModels.length > 0 ? (
-                      <select
-                        className="grow"
-                        aria-label="目标模型"
-                        value={selectedModel}
-                        onChange={(e) => setSelectedModel(e.target.value)}
-                      >
-                        {targetOptions.candidateModels.map((m) => (
-                          <option key={m} value={m}>{m}</option>
-                        ))}
-                      </select>
-                    ) : (
-                      <input
-                        className="grow"
-                        aria-label="目标模型"
-                        placeholder="输入兼容的目标模型名"
-                        value={selectedModel}
-                        onChange={(e) => setSelectedModel(e.target.value)}
-                      />
-                    )}
-                    <button
-                      className="primary"
-                      disabled={!s.canMigrate || actionBusy}
-                      title={!s.canMigrate ? (s.migrateBlockReason ?? "不可迁移") : undefined}
-                      onClick={() => onMigrateSingle(s.threadId, selectedModel || null)}
-                    >
-                      迁入当前提供商
-                    </button>
-                  </div>
-                </div>
-              )}
-
               {renameOpen && (
                 <div className="drawer-section">
                   <div className="drawer-sec-title">重命名任务</div>
@@ -278,8 +227,16 @@ export default function TaskDetailDrawer({
               )}
 
               <div className="drawer-actions">
+                <button
+                  className="primary"
+                  disabled={actionBusy || s.archived || s.source === "guardian_review"}
+                  title={s.archived ? "已归档任务请先取消归档" : undefined}
+                  onClick={() => onOpenChangeProvider(s.threadId)}
+                >
+                  修改提供商
+                </button>
                 <button disabled={actionBusy} onClick={() => onScanSingle(s.threadId)}>
-                  扫描此任务
+                  诊断此任务
                 </button>
                 <button disabled={actionBusy} onClick={() => onPreviewSingle(s.threadId)}>
                   迁移预检

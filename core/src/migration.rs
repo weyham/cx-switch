@@ -257,6 +257,25 @@ pub fn preview(home: &Path, input: &str, info: &ModelInfo) -> Result<MigrationPr
     })
 }
 
+/// 暴露迁移计划校验给 `auto_repair::enqueue_provider_change` 复用。
+pub(crate) fn validate_plan_for_target(
+    home: &Path,
+    id: &str,
+    source: &str,
+    info: &ModelInfo,
+) -> Result<(), String> {
+    write::validate_plan(home, id, source, info)
+}
+
+/// Codex `config.toml` 中已登记的提供商条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisteredProvider {
+    pub id: String,
+    pub name: String,
+    pub is_active: bool,
+}
+
 /// 目标迁移提供商的默认模型与候选清单（供任务中心与迁移对话框展示）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -347,13 +366,65 @@ fn read_models_cache_candidates(codex_home: &Path, target_provider: &str) -> Vec
     out
 }
 
-/// 按当前 Codex 活跃提供商解析默认迁移目标模型与候选列表（仅接受已配置 API Key 的入口 key 集合，不传递明文密钥）。
-pub fn resolve_migration_target_options_with_keys(
+/// 只读读取 Codex `config.toml` 中已登记的全部提供商：
+/// 内置 `openai` + `[model_providers.*]` 下全部 table（标出当前活跃提供商）。
+/// 返回 `(default_provider, default_model, providers)`。
+pub fn list_registered_providers(
     codex_home: &Path,
+) -> (String, Option<String>, Vec<RegisteredProvider>) {
+    let (default_provider, default_model) = read_codex_target_config(codex_home);
+    let mut map: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    map.insert("openai".to_string(), "OpenAI".to_string());
+
+    if let Ok(text) = std::fs::read_to_string(codex_home.join("config.toml")) {
+        if let Ok(val) = toml::from_str::<toml::Value>(text.trim_start_matches('\u{feff}')) {
+            if let Some(tables) = val.get("model_providers").and_then(toml::Value::as_table) {
+                for (id, table) in tables {
+                    let key = id.trim();
+                    if key.is_empty() {
+                        continue;
+                    }
+                    let name = table
+                        .get("name")
+                        .and_then(toml::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| key.to_string());
+                    map.insert(key.to_string(), name);
+                }
+            }
+        }
+    }
+
+    let mut providers: Vec<RegisteredProvider> = map
+        .into_iter()
+        .map(|(id, name)| RegisteredProvider {
+            is_active: id == default_provider,
+            id,
+            name,
+        })
+        .collect();
+    providers.sort_by(|a, b| {
+        let rank = |id: &str| match id {
+            "openai" => 0,
+            crate::config::HALCYON_PROVIDER_ID => 1,
+            _ => 2,
+        };
+        rank(&a.id).cmp(&rank(&b.id)).then_with(|| a.id.cmp(&b.id))
+    });
+    (default_provider, default_model, providers)
+}
+
+/// 按指定的目标提供商解析默认模型与候选列表（仅接受已配置 API Key 的入口 key 集合，不传递明文密钥）。
+pub fn resolve_migration_target_options_for_provider(
+    codex_home: &Path,
+    target_provider: &str,
     resolved: &crate::config::ResolvedConfig,
     configured_keys: &std::collections::HashSet<String>,
 ) -> MigrationTargetOptions {
-    let (target_provider, config_model) = read_codex_target_config(codex_home);
+    let target_provider = target_provider.trim().to_string();
+    let (active_provider, config_model) = read_codex_target_config(codex_home);
     if target_provider == crate::config::HALCYON_PROVIDER_ID {
         let mut candidate_models = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -403,18 +474,40 @@ pub fn resolve_migration_target_options_with_keys(
         };
     }
 
-    let default_model =
-        config_model.filter(|m| crate::config::is_provider_model_compatible(&target_provider, m));
-    let mut candidate_models = read_models_cache_candidates(codex_home, &target_provider);
-    if let Some(ref model) = default_model {
-        if !candidate_models.iter().any(|c| c == model) {
-            candidate_models.insert(0, model.clone());
+    if target_provider == "openai" {
+        let mut candidate_models = read_models_cache_candidates(codex_home, "openai");
+        let default_model = config_model
+            .filter(|m| crate::config::is_provider_model_compatible("openai", m))
+            .or_else(|| candidate_models.first().cloned());
+        if let Some(ref model) = default_model {
+            if !candidate_models.iter().any(|c| c == model) {
+                candidate_models.insert(0, model.clone());
+            }
         }
+        let source_note = if default_model.is_some() {
+            "默认沿用兼容的官方模型（优先 config.toml，回退 models_cache.json）".to_string()
+        } else {
+            "未检测到官方候选模型，请手动输入目标模型".to_string()
+        };
+        return MigrationTargetOptions {
+            target_provider,
+            default_model,
+            candidate_models,
+            missing_key_warning: None,
+            source_note,
+        };
     }
+
+    let default_model = if active_provider == target_provider {
+        config_model.filter(|m| crate::config::is_provider_model_compatible(&target_provider, m))
+    } else {
+        None
+    };
+    let candidate_models = default_model.iter().cloned().collect();
     let source_note = if default_model.is_some() {
         "默认沿用 config.toml 中与目标提供商兼容的模型".to_string()
     } else {
-        "config.toml 当前模型与目标提供商不兼容，请手动选择目标模型".to_string()
+        "请手动输入与目标提供商兼容的模型名".to_string()
     };
     MigrationTargetOptions {
         target_provider,
@@ -423,6 +516,21 @@ pub fn resolve_migration_target_options_with_keys(
         missing_key_warning: None,
         source_note,
     }
+}
+
+/// 按当前 Codex 活跃提供商解析默认迁移目标模型与候选列表（仅接受已配置 API Key 的入口 key 集合，不传递明文密钥）。
+pub fn resolve_migration_target_options_with_keys(
+    codex_home: &Path,
+    resolved: &crate::config::ResolvedConfig,
+    configured_keys: &std::collections::HashSet<String>,
+) -> MigrationTargetOptions {
+    let (target_provider, _) = read_codex_target_config(codex_home);
+    resolve_migration_target_options_for_provider(
+        codex_home,
+        &target_provider,
+        resolved,
+        configured_keys,
+    )
 }
 
 /// 按当前 Codex 活跃提供商解析默认迁移目标模型与候选列表。
@@ -564,5 +672,53 @@ mod target_options_tests {
         let opts2 = resolve_migration_target_options(&dir, &resolved, &secrets);
         assert_eq!(opts2.default_model, None);
         assert!(opts2.candidate_models.is_empty());
+    }
+
+    #[test]
+    fn list_registered_providers_includes_openai_halcyon_and_custom_tables() {
+        let dir = TempWorkDir::new("reg-providers");
+        std::fs::create_dir_all(&*dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            r#"
+model_provider = "halcyon"
+model = "hcy-demo/m1"
+
+[model_providers.halcyon]
+name = "Codex Switch"
+base_url = "http://127.0.0.1:8788/v1"
+
+[model_providers.relay_x]
+name = "Relay X"
+base_url = "https://relay.example.invalid/v1"
+"#,
+        )
+        .unwrap();
+        let (active, model, list) = list_registered_providers(&dir);
+        assert_eq!(active, "halcyon");
+        assert_eq!(model.as_deref(), Some("hcy-demo/m1"));
+        let ids: Vec<&str> = list.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["openai", "halcyon", "relay_x"]);
+        assert!(list.iter().find(|p| p.id == "halcyon").unwrap().is_active);
+        assert!(!list.iter().find(|p| p.id == "openai").unwrap().is_active);
+
+        // 显式查询 openai 目标（即便全局活跃是 halcyon），回退到 models_cache.json
+        std::fs::write(
+            dir.join("models_cache.json"),
+            r#"{"models":[{"slug":"gpt-5"},{"slug":"gpt-5-mini"}]}"#,
+        )
+        .unwrap();
+        let keys = std::collections::HashSet::new();
+        let resolved = sample_resolved(&[("demo", true, &["m1"])]);
+        let openai_opts =
+            resolve_migration_target_options_for_provider(&dir, "openai", &resolved, &keys);
+        assert_eq!(openai_opts.target_provider, "openai");
+        assert_eq!(openai_opts.default_model.as_deref(), Some("gpt-5"));
+        assert_eq!(openai_opts.candidate_models, vec!["gpt-5", "gpt-5-mini"]);
+
+        let custom_opts =
+            resolve_migration_target_options_for_provider(&dir, "relay_x", &resolved, &keys);
+        assert_eq!(custom_opts.default_model, None);
+        assert!(custom_opts.candidate_models.is_empty());
     }
 }

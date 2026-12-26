@@ -214,7 +214,24 @@ fn migration_requires_explicit_confirmation_target() {
     let mut ar = AutoRepair::load(dir.path());
     let mut target = info("same");
     target.default_provider = "openai".into();
-    let tasks = halcyon_core::unified_scan::scan_all(dir.path(), &sessions, &target);
+    // 纯提供商差异不再进入统一修复扫描，避免把其他提供商的任务误标为待修复。
+    let scanned = halcyon_core::unified_scan::scan_all(dir.path(), &sessions, &target);
+    assert!(
+        scanned.is_empty(),
+        "纯提供商差异不应出现在修复扫描中: {scanned:?}"
+    );
+    let tasks = vec![halcyon_core::unified_scan::UnifiedTask {
+        thread_id: id.clone(),
+        title: None,
+        project: None,
+        model_mismatch: None,
+        provider_mismatch: Some("halcyon".to_string()),
+        can_migrate: true,
+        archived: false,
+        stale_roots: vec![],
+        lineage_breaks: vec![],
+        oversized_images: 0,
+    }];
     assert_eq!(tasks.len(), 1);
     assert!(tasks[0].can_migrate);
     assert_eq!(ar.enqueue_confirmed(&target, &tasks, None), 0);
@@ -575,6 +592,8 @@ fn enqueue_confirmed_rejects_mismatched_provider_model_and_keeps_independent_rep
             project: None,
             status: QueueStatus::Pending,
             migration_from: None,
+            target_provider: None,
+            target_model: None,
             automatic: false,
             retry_after_ms: 123,
             kinds: RepairKinds::model_only(),
@@ -585,6 +604,8 @@ fn enqueue_confirmed_rejects_mismatched_provider_model_and_keeps_independent_rep
             project: None,
             status: QueueStatus::Pending,
             migration_from: Some("halcyon".to_string()),
+            target_provider: None,
+            target_model: None,
             automatic: false,
             retry_after_ms: 456,
             kinds: RepairKinds {
@@ -637,6 +658,8 @@ fn enqueue_confirmed_rejects_mismatched_provider_model_and_keeps_independent_rep
         project: None,
         status: QueueStatus::Pending,
         migration_from: None,
+        target_provider: None,
+        target_model: None,
         automatic: false,
         retry_after_ms: 0,
         kinds: RepairKinds::model_only(),

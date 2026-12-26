@@ -62,9 +62,9 @@ pub struct LineageBreak {
 }
 
 impl UnifiedTask {
+    /// 仅统计真正的待修复问题；跨提供商差异不再视为任务故障，交由独立「修改提供商」处理。
     pub fn has_issues(&self) -> bool {
         self.model_mismatch.is_some()
-            || self.provider_mismatch.is_some()
             || !self.stale_roots.is_empty()
             || !self.lineage_breaks.is_empty()
             || self.oversized_images > 0
@@ -154,11 +154,13 @@ pub fn scan_selected_with_options(
     let mut map: HashMap<String, Entry> = HashMap::new();
     let mut guardian_threads = HashSet::new();
 
-    // 1) 模型与提供商独立判定，提供商冲突不等于模型非法。
+    // 1) 提供商与模型独立判定：仅当任务与当前活跃提供商一致时，才检查模型目录不匹配，
+    //    避免拿当前提供商目录误判其他提供商的任务。
     for task in scan_for_threads_with_options(sessions_root, info, selected, include_archived) {
         let entry = map.entry(task.thread_id.clone()).or_default();
-        entry.model_mismatch =
-            model_mismatches(&task.current_model, info).then_some(task.current_model);
+        entry.model_mismatch = (task.provider_mismatch.is_none()
+            && model_mismatches(&task.current_model, info))
+        .then_some(task.current_model);
         entry.provider_mismatch = task.provider_mismatch;
         entry.can_migrate = task.can_migrate && !task.archived;
         entry.archived |= task.archived;

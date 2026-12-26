@@ -1588,11 +1588,18 @@ mod tests {
         )
         .unwrap();
         let target = ModelInfo::load(home).unwrap();
+        // 提供商差异不再视为待修复项；独立「修改提供商」通过 enqueue_provider_change 入队。
         let tasks = crate::unified_scan::scan_all(home, &sessions, &target);
-        assert_eq!(
-            queue.enqueue_confirmed(&target, &tasks, Some(&target.default_provider)),
-            1
-        );
+        assert!(tasks.is_empty(), "纯提供商差异不应混入修复扫描: {tasks:?}");
+        let report = queue
+            .enqueue_provider_change(
+                home,
+                std::slice::from_ref(&sample.id),
+                &target.default_provider,
+                &target.default_model,
+            )
+            .unwrap();
+        assert_eq!(report.enqueued, 1, "{report:?}");
         assert!(!queue.queue.items[0].automatic);
         queue.save();
         let mut queue = AutoRepair::load(home);
@@ -1660,6 +1667,7 @@ mod tests {
         exercise_queue(&fixture("halcyon", "openai"));
         exercise_compressed_active_shard();
         exercise_fast_repair_and_batch_snapshot();
+        exercise_enqueue_provider_change();
         // 同一个进程的迁移测试顺序执行，避免生产互斥锁和普通测试调度竞争。
         for (source, target) in [("halcyon", "openai"), ("openai", "halcyon")] {
             let sample = fixture(source, target);
@@ -2296,5 +2304,79 @@ mod tests {
             })
             .collect();
         assert_eq!(shard_backups.len(), 2);
+    }
+
+    fn exercise_enqueue_provider_change() {
+        use crate::auto_repair::AutoRepair;
+
+        // 任务当前在 custom，但 config.toml 全局活跃是 halcyon；
+        // 用户显式要求将任务切换到 openai / gpt-5（不同于全局默认）。
+        let sample = fixture("custom", "openai");
+        let home = sample.home.path();
+        fs::write(
+            home.join("config.toml"),
+            "model_provider = 'halcyon'\nmodel = 'hcy-demo/m1'\nmodel_reasoning_effort = 'high'\n\n[model_providers.halcyon]\nname = 'Codex Switch'\n",
+        )
+        .unwrap();
+
+        // 同目标提供商任务 -> 应跳过
+        let same_id = uuid::Uuid::new_v4().to_string();
+        let same_path = home
+            .join("sessions")
+            .join(format!("rollout-{same_id}.jsonl"));
+        let same_text = String::from_utf8(sample.original.clone())
+            .unwrap()
+            .replace(&sample.id, &same_id);
+        fs::write(&same_path, same_text.as_bytes()).unwrap();
+        sample
+            .db()
+            .execute(
+                "INSERT INTO threads VALUES (?1, ?2, 'openai', 'gpt-5', ?3, 'low', 'project', 'user', 0)",
+                params![same_id, same_path.to_str(), home.join("project").to_str()],
+            )
+            .unwrap();
+
+        // 已归档任务 -> 应跳过
+        let arch_id = uuid::Uuid::new_v4().to_string();
+        let arch_path = home
+            .join("sessions")
+            .join(format!("rollout-{arch_id}.jsonl"));
+        let arch_text = String::from_utf8(sample.original.clone())
+            .unwrap()
+            .replace(&sample.id, &arch_id);
+        fs::write(&arch_path, arch_text.as_bytes()).unwrap();
+        sample
+            .db()
+            .execute(
+                "INSERT INTO threads VALUES (?1, ?2, 'custom', 'source-model', ?3, 'low', 'project', 'user', 1)",
+                params![arch_id, arch_path.to_str(), home.join("project").to_str()],
+            )
+            .unwrap();
+
+        let mut ar = AutoRepair::load(home);
+        let report = ar
+            .enqueue_provider_change(
+                home,
+                &[sample.id.clone(), same_id.clone(), arch_id.clone()],
+                "openai",
+                "gpt-5",
+            )
+            .unwrap();
+        assert_eq!(report.enqueued, 1, "{report:?}");
+        assert_eq!(report.skipped.len(), 2, "{report:?}");
+        assert!(report
+            .skipped
+            .iter()
+            .any(|s| s.thread_id == same_id && s.reason.contains("已是目标提供商")));
+        assert!(report
+            .skipped
+            .iter()
+            .any(|s| s.thread_id == arch_id && s.reason.contains("已归档")));
+
+        let counts = ar.execute_with_probe(None, home, home, &mut |_, _, _, _, _| {}, |_| false);
+        assert_eq!(counts.done, 1, "{:?}", AutoRepair::load_history(home));
+        let row = read_row(&sample.db(), &sample.id).unwrap();
+        assert_eq!(row.provider, "openai");
+        assert_eq!(row.model, "gpt-5");
     }
 }

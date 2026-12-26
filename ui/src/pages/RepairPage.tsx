@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import ChangeProviderModal from "../components/ChangeProviderModal";
 import TaskDetailDrawer from "../components/TaskDetailDrawer";
 import {
   canMigrateTask,
-  hasIndependentRepair,
   type AutoQueueState,
   type AutoRepairResult,
   type BatchItemOutcome,
@@ -13,8 +13,9 @@ import {
   type CompatReport,
   type MigrationConfirmation,
   type MigrationPreview,
-  type MigrationTargetOptions,
   type PreviewState,
+  type ProviderChangeReport,
+  type RegisteredProvider,
   type RepairProgress,
   type TaskDetail,
   type TaskSummary,
@@ -51,7 +52,7 @@ function formatRelativeTime(ts: number | null): string {
 
 type BackupModeChoice = "keep" | "older" | "all";
 type TaskViewTab = "active" | "archived" | "all";
-type TaskStatusFilter = "all" | "healthy" | "needs_repair" | "provider_conflict" | "complex";
+type TaskStatusFilter = "all" | "healthy" | "needs_repair" | "complex";
 
 interface UnifiedListRow {
   threadId: string;
@@ -75,10 +76,10 @@ interface UnifiedListRow {
   inv: TaskSummary | null;
 }
 
+/// 仅统计真正的待修复项（提供商差异不再计入任务故障）。
 function rowHasIssue(r: UnifiedListRow): boolean {
   return (
     r.modelMismatch != null ||
-    r.providerMismatch != null ||
     r.staleRootsCount > 0 ||
     r.lineageBreaksCount > 0 ||
     r.oversizedImages > 0
@@ -292,8 +293,11 @@ function AutoRepairSection({
                   {item.title ?? shortThreadId(item.threadId)}
                 </div>
                 <div className="repair-file-meta">
+                  <span className="pill queue-provider-pill">
+                    {item.migrationFrom || queue?.targetProvider || "未记录"}
+                  </span>{" "}
                   {item.migrationFrom
-                    ? `提供商迁移：${item.migrationFrom} → ${queue?.targetProvider || "目标提供商"}`
+                    ? `修改提供商：${item.migrationFrom} → ${item.targetProvider || queue?.targetProvider || "目标提供商"}`
                     : "待执行"}
                   <button className="link-btn" disabled={executing} onClick={() => onCancel(item.threadId)}>
                     取消
@@ -518,7 +522,9 @@ export default function RepairPage({
   const [invError, setInvError] = useState<string | null>(null);
   const [invSelected, setInvSelected] = useState<string[]>([]);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
-  const [targetOptions, setTargetOptions] = useState<MigrationTargetOptions | null>(null);
+  const [registeredProviders, setRegisteredProviders] = useState<RegisteredProvider[]>([]);
+  const [invDefaultProvider, setInvDefaultProvider] = useState<string>("openai");
+  const [changeProviderIds, setChangeProviderIds] = useState<string[] | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const [batchMessage, setBatchMessage] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [deleteTargetIds, setDeleteTargetIds] = useState<string[] | null>(null);
@@ -537,13 +543,23 @@ export default function RepairPage({
     setInvLoading(true);
     setInvError(null);
     try {
-      const res = await invoke<{ tasks: TaskSummary[]; codex_running: boolean }>("list_codex_tasks", {
+      const res = await invoke<{
+        tasks: TaskSummary[];
+        codex_running: boolean;
+        default_provider?: string;
+        default_model?: string | null;
+        registered_providers?: RegisteredProvider[];
+      }>("list_codex_tasks", {
         filter: {
           includeArchived: viewTab !== "active",
           includeGuardianReview: showGuardian,
         },
       });
       setInventory(res.tasks ?? []);
+      if (res.default_provider) setInvDefaultProvider(res.default_provider);
+      if (Array.isArray(res.registered_providers)) {
+        setRegisteredProviders(res.registered_providers);
+      }
     } catch (e) {
       setInvError(`${e}`);
     } finally {
@@ -551,23 +567,10 @@ export default function RepairPage({
     }
   }, [viewTab, showGuardian]);
 
-  const loadTargetOptions = useCallback(async () => {
-    try {
-      const opts = await invoke<MigrationTargetOptions>("get_migration_target_options");
-      setTargetOptions(opts);
-    } catch {
-      /* 忽略旧版或测试环境缺失命令 */
-    }
-  }, []);
-
   useEffect(() => {
     setIncludeArchived(viewTab !== "active");
     void loadInventory();
   }, [loadInventory, setIncludeArchived, viewTab]);
-
-  useEffect(() => {
-    void loadTargetOptions();
-  }, [loadTargetOptions]);
 
   const openDetail = async (threadId: string) => {
     setDetailOpenId(threadId);
@@ -734,7 +737,6 @@ export default function RepairPage({
     }
     if (statusFilter === "healthy" && (rowHasIssue(r) || r.hasComplexCheckpoint)) return false;
     if (statusFilter === "needs_repair" && !rowHasIssue(r)) return false;
-    if (statusFilter === "provider_conflict" && !r.providerMismatch) return false;
     if (statusFilter === "complex" && !r.hasComplexCheckpoint) return false;
     const q = searchQuery.trim().toLowerCase();
     if (q) {
@@ -791,7 +793,6 @@ export default function RepairPage({
 
   const allChecked =
     filteredRows.length > 0 && filteredRows.every(isRowChecked);
-  const allRepairableChecked = selectableIds.size > 0 && selected.size === selectableIds.size;
 
   const manageSelectedIds = [
     ...new Set(
@@ -801,14 +802,21 @@ export default function RepairPage({
     ),
   ];
   const anyCheckedCount = filteredRows.filter(isRowChecked).length;
+  const visibleSelectableCount = filteredRows.filter((r) => selectableIds.has(r.threadId)).length;
+  const visibleSelectedRepairCount = filteredRows.filter(
+    (r) => selectableIds.has(r.threadId) && selected.has(r.threadId),
+  ).length;
   const someChecked = anyCheckedCount > 0 && anyCheckedCount < filteredRows.length;
-  const repairSomeChecked = selected.size > 0 && selected.size < selectableIds.size;
-  const isAllVisuallyChecked = selectableIds.size > 0 && filteredRows.every((r) => !r.fromInventory)
-    ? allRepairableChecked
-    : allChecked;
-  const isIndeterminate = selectableIds.size > 0 && filteredRows.every((r) => !r.fromInventory)
-    ? repairSomeChecked
-    : someChecked;
+  const repairSomeChecked =
+    visibleSelectedRepairCount > 0 && visibleSelectedRepairCount < visibleSelectableCount;
+  const isAllVisuallyChecked =
+    visibleSelectableCount > 0 && filteredRows.every((r) => !r.fromInventory)
+      ? visibleSelectedRepairCount === visibleSelectableCount
+      : allChecked;
+  const isIndeterminate =
+    visibleSelectableCount > 0 && filteredRows.every((r) => !r.fromInventory)
+      ? repairSomeChecked
+      : someChecked;
 
   useEffect(() => {
     if (selectAllRef.current) {
@@ -816,16 +824,18 @@ export default function RepairPage({
     }
   }, [isIndeterminate]);
 
+  const effectiveDefaultProvider = defaultProvider || invDefaultProvider;
   const deleteTargets = (inventory ?? []).filter((t) => deleteTargetIds?.includes(t.threadId));
+  const changeProviderTargets = (inventory ?? []).filter((t) => changeProviderIds?.includes(t.threadId));
   const previewing = preview === "loading";
   const codexDisabledTitle = codexRunning ? "Codex 运行中，请先完全退出 Codex" : undefined;
   const archiveMode = viewTab === "archived" ? "unarchive" : "archive";
   const archiveLabel = archiveMode === "unarchive" ? "取消归档" : "归档";
   const repairDisabledTitle =
-    selectableIds.size === 0
+    visibleSelectableCount === 0
       ? "请先运行深度诊断并勾选可修复项"
-      : selected.size === 0
-        ? "请先勾选可修复或可迁移的任务"
+      : visibleSelectedRepairCount === 0
+        ? "请先勾选可修复任务"
         : undefined;
   const mgmtDisabledTitle = codexDisabledTitle ?? (manageSelectedIds.length === 0 ? "请先勾选任务" : undefined);
 
@@ -1002,8 +1012,7 @@ export default function RepairPage({
           >
             <option value="all">全部状态</option>
             <option value="healthy">正常</option>
-            <option value="needs_repair">有可修复项</option>
-            <option value="provider_conflict">提供商冲突</option>
+            <option value="needs_repair">有待修复项</option>
             <option value="complex">复杂检查点</option>
           </select>
         </div>
@@ -1071,13 +1080,20 @@ export default function RepairPage({
                 {anyCheckedCount > 0
                   ? `已选 ${anyCheckedCount} / ${filteredRows.length}`
                   : `全选 (${filteredRows.length})`}
-                {selectableIds.size > 0 ? ` · 可修复 ${selectableIds.size}` : ""}
+                {visibleSelectableCount > 0 ? ` · 可修复 ${visibleSelectableCount}` : ""}
               </span>
             </label>
             <div className="tc-batch-actions">
               <button
-                className={selected.size > 0 ? "primary" : "secondary-subtle"}
-                disabled={repairUnavailable || selected.size === 0}
+                disabled={actionBusy || manageSelectedIds.length === 0}
+                title={manageSelectedIds.length === 0 ? "请先勾选任务" : "将所选任务切换至 Codex 已登记的提供商"}
+                onClick={() => setChangeProviderIds(manageSelectedIds)}
+              >
+                修改提供商 ({manageSelectedIds.length})
+              </button>
+              <button
+                className={visibleSelectedRepairCount > 0 ? "primary" : "secondary-subtle"}
+                disabled={repairUnavailable || visibleSelectedRepairCount === 0}
                 title={repairDisabledTitle}
                 aria-haspopup={migrationCount > 0 ? "dialog" : undefined}
                 onClick={onRepair}
@@ -1085,8 +1101,8 @@ export default function RepairPage({
                 {migrationCount > 0
                   ? `提交所选（含 ${migrationCount} 个迁移）`
                   : codexRunning
-                    ? `排队修复所选 (${selected.size})`
-                    : `修复所选 (${selected.size})`}
+                    ? `排队修复所选 (${visibleSelectedRepairCount})`
+                    : `修复所选 (${visibleSelectedRepairCount})`}
               </button>
               <button
                 disabled={actionBusy || codexRunning || manageSelectedIds.length === 0}
@@ -1150,12 +1166,8 @@ export default function RepairPage({
                   {!collapsed && (
                     <div className="tc-group-rows">
                       {g.rows.map((r) => {
-                        const conflict = r.providerMismatch != null;
-                        const migratable = r.diag ? canMigrateTask(r.diag, defaultProvider) : r.inv?.canMigrate === true;
-                        const diagnosticOnly = r.diag
-                          ? conflict && !migratable && !hasIndependentRepair(r.diag)
-                          : false;
-                        const queued = !diagnosticOnly && queuedIds.has(r.threadId);
+                        const migratable = r.diag ? canMigrateTask(r.diag, effectiveDefaultProvider) : r.inv?.canMigrate === true;
+                        const queued = queuedIds.has(r.threadId) || (r.diag ? migratable && queuedIds.has(r.threadId) : false);
                         const canCheck = selectableIds.has(r.threadId) || r.fromInventory;
                         const checkboxDisabled =
                           busy || (!selectableIds.has(r.threadId) && !r.fromInventory);
@@ -1180,7 +1192,7 @@ export default function RepairPage({
                             >
                               <div className="tc-row-title-line">
                                 <span className="repair-task-name">{r.title ?? shortThreadId(r.threadId)}</span>
-                                {r.modelProvider && <span className="pill">{r.modelProvider}</span>}
+                                <span className="pill">{r.modelProvider || r.providerMismatch || "未记录"}</span>
                                 {r.model && <code className="tc-model">{r.model}</code>}
                               </div>
                               <div className="tc-row-meta">
@@ -1188,11 +1200,6 @@ export default function RepairPage({
                                 {r.totalBytes != null && <span>{formatSize(r.totalBytes)}</span>}
                                 {r.updatedAt != null && <span>{formatRelativeTime(r.updatedAt)}</span>}
                                 {r.archived && <span className="chip">已归档（只读）</span>}
-                                {conflict && (
-                                  <span className="chip provider-conflict">
-                                    提供商冲突：{r.providerMismatch || "未知"} → {defaultProvider || "未知"}
-                                  </span>
-                                )}
                                 {r.modelMismatch != null && <span className="chip">模型不匹配</span>}
                                 {r.staleRootsCount > 0 && <span className="chip">目录失效</span>}
                                 {r.lineageBreaksCount > 0 && (
@@ -1209,14 +1216,6 @@ export default function RepairPage({
                                 )}
                                 {queued && <span className="status-queue">已排队 · 退出后自动执行</span>}
                               </div>
-                              {conflict && r.diag && (
-                                <div className="hint">
-                                  {migratable
-                                    ? "可迁移提供商，手动提交前需确认。"
-                                    : "此任务的提供商冲突无法通过迁移处理。"}
-                                  {!migratable && !diagnosticOnly && "仅修复其他问题，模型保持不变。"}
-                                </div>
-                              )}
                             </div>
                             <div className="tc-row-actions">
                               {r.fromInventory && (
@@ -1328,6 +1327,33 @@ export default function RepairPage({
         </MigrationDialog>
       )}
 
+      {changeProviderIds && changeProviderTargets.length > 0 && (
+        <ChangeProviderModal
+          tasks={changeProviderTargets}
+          registeredProviders={
+            registeredProviders.length > 0
+              ? registeredProviders
+              : [{ id: effectiveDefaultProvider || "openai", name: effectiveDefaultProvider || "OpenAI", isActive: true }]
+          }
+          defaultProvider={effectiveDefaultProvider}
+          codexRunning={codexRunning}
+          onClose={() => setChangeProviderIds(null)}
+          onSuccess={(report: ProviderChangeReport, tp: string) => {
+            setChangeProviderIds(null);
+            const skipNote =
+              report.skipped.length > 0
+                ? `（跳过 ${report.skipped.length} 项：${report.skipped.slice(0, 2).map((s) => s.reason).join("；")}）`
+                : "";
+            setBatchMessage({
+              kind: report.enqueued > 0 ? "ok" : "err",
+              text: `已加入修改提供商队列（→ ${tp}）：入队 ${report.enqueued} 项${skipNote}`,
+            });
+            setShowQueuePanel(true);
+            setInvSelected((prev) => prev.filter((id) => !changeProviderTargets.some((t) => t.threadId === id)));
+          }}
+        />
+      )}
+
       {detailOpenId && (
         <TaskDetailDrawer
           detail={detailData}
@@ -1335,7 +1361,6 @@ export default function RepairPage({
           error={detailError}
           codexRunning={codexRunning}
           actionBusy={actionBusy}
-          targetOptions={targetOptions}
           onClose={() => setDetailOpenId(null)}
           onScanSingle={(tid) => {
             setDetailOpenId(null);
@@ -1347,10 +1372,9 @@ export default function RepairPage({
             setInput(tid);
             onPreview();
           }}
-          onMigrateSingle={(tid) => {
+          onOpenChangeProvider={(tid) => {
             setDetailOpenId(null);
-            setInput(tid);
-            onScan(true);
+            setChangeProviderIds([tid]);
           }}
           onRename={(tid, name) => runManageAction("rename", [tid], name)}
           onArchiveToggle={(tid, archive) =>

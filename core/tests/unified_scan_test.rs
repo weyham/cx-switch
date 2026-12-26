@@ -297,18 +297,17 @@ fn unified_scan_separates_provider_only_model_only_and_combined_issues() {
         json!({"thread-writable-roots":{"both":[home.join("missing-root")]}}),
     );
     let tasks = scan_all(&home, &sessions, &target);
-    assert_eq!(tasks.len(), 4);
+    // 提供商差异不再视为待修复问题，也不应拿当前提供商目录误判跨提供商任务的模型不匹配。
+    assert_eq!(tasks.len(), 2, "{tasks:?}");
     let get = |tid: &str| tasks.iter().find(|task| task.thread_id == tid).unwrap();
-    for tid in ["valid", "missing"] {
-        let task = get(tid);
-        assert!(task.has_issues());
-        let wire = serde_json::to_value(task).unwrap();
-        assert_eq!(wire["providerMismatch"], "custom");
-        assert!(wire.get("modelMismatch").is_none());
-    }
+    assert!(!tasks.iter().any(|t| t.thread_id == "valid"));
+    assert!(!tasks.iter().any(|t| t.thread_id == "missing"));
     let both = get("both");
     assert_eq!(both.provider_mismatch.as_deref(), Some("custom"));
-    assert_eq!(both.model_mismatch.as_deref(), Some("retired"));
+    assert!(
+        both.model_mismatch.is_none(),
+        "跨提供商任务不应误报模型不匹配"
+    );
     assert_eq!(both.stale_roots.len(), 1);
     let model = serde_json::to_value(get("model")).unwrap();
     assert_eq!(model["modelMismatch"], "retired");
@@ -591,12 +590,12 @@ fn zst_archived_and_guardian_review_scope() {
     .unwrap();
     std::fs::write(
         archived_dir.join(format!("rollout-{arch_id}.jsonl.zst")),
-        make_zst_lines(arch_id, "old-model", "custom", false),
+        make_zst_lines(arch_id, "old-model", "halcyon", false),
     )
     .unwrap();
     std::fs::write(
         archived_dir.join(format!("rollout-{guard_id}.jsonl.zst")),
-        make_zst_lines(guard_id, "old-model", "custom", true),
+        make_zst_lines(guard_id, "old-model", "halcyon", true),
     )
     .unwrap();
 

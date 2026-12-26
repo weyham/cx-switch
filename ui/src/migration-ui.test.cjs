@@ -83,8 +83,15 @@ const mocks = {
                 case 'preview_migration': return new Promise(resolve => { resolvePreview = resolve; });
                 case 'get_repair_history': return { records };
                 case 'scan_repair_backups': return { totalCount: 0, totalBytes: 0, matchCount: 0, matchBytes: 0, entries: [] };
-                case 'list_codex_tasks': return { tasks: [], codex_running: queue.codex_running };
-                case 'get_migration_target_options': return { targetProvider: target, defaultModel: 'selected-model', candidateModels: ['selected-model'], missingKeyWarning: null, sourceNote: '' };
+                case 'list_codex_tasks': return {
+                    tasks: [],
+                    codex_running: queue.codex_running,
+                    default_provider: target,
+                    default_model: 'selected-model',
+                    registered_providers: [{ id: 'openai', name: 'OpenAI', isActive: target === 'openai' }],
+                };
+                case 'get_migration_target_options': return { targetProvider: args?.targetProvider ?? target, defaultModel: 'selected-model', candidateModels: ['selected-model'], missingKeyWarning: null, sourceNote: '' };
+                case 'enqueue_provider_change': return { enqueued: args.threadIds.length, skipped: [] };
                 default: throw new Error('Unexpected IPC ' + cmd);
             }
         } },
@@ -300,7 +307,7 @@ test('提供商迁移确认、队列、预检和历史', async (context) => {
     context.diagnostic('通过空入队结果检查');
     await setQueue([{ threadId: 'queued', status: 'pending', migrationFrom: 'custom' }]);
     assert.match(html, /含 1 个提供商迁移/);
-    assert.match(html, /提供商迁移：custom → openai/);
+    assert.match(html, /修改提供商：custom → openai/);
     assert.equal(button('执行队列').disabled, true);
     await button('取消').onClick();
     await tick();

@@ -281,6 +281,23 @@ export interface MigrationTargetOptions {
   sourceNote: string;
 }
 
+export interface RegisteredProvider {
+  id: string;
+  name: string;
+  isActive: boolean;
+}
+
+export interface ProviderChangeSkip {
+  threadId: string;
+  title?: string | null;
+  reason: string;
+}
+
+export interface ProviderChangeReport {
+  enqueued: number;
+  skipped: ProviderChangeSkip[];
+}
+
 export interface BatchItemOutcome {
   threadId: string;
   status: "done" | "failed" | "aborted";
@@ -295,6 +312,8 @@ export interface AutoQueueItem {
   title: string | null;
   project: string | null;
   migrationFrom?: string | null;
+  targetProvider?: string | null;
+  targetModel?: string | null;
   status: "pending" | "done" | { failed: string };
 }
 

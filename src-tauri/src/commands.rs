@@ -1027,7 +1027,7 @@ pub async fn cleanup_repair_backups(
     .map_err(|e| format!("清理历史备份失败：{e}"))?
 }
 
-/// 列出 Codex 任务中心的任务摘要（纯只读）。
+/// 列出 Codex 任务中心的任务摘要（纯只读），并下发已登记提供商清单与当前活跃提供商/模型。
 #[tauri::command]
 pub async fn list_codex_tasks(
     filter: Option<halcyon_core::task_center::TaskFilter>,
@@ -1035,14 +1035,23 @@ pub async fn list_codex_tasks(
     let home = crate::auto_repair_loop::codex_home()
         .ok_or_else(|| "找不到用户主目录，无法读取任务列表".to_string())?;
     let f = filter.unwrap_or_default();
-    let tasks = tauri::async_runtime::spawn_blocking(move || {
-        let info = halcyon_core::rewrite::ModelInfo::load(&home);
-        halcyon_core::task_center::list_tasks(&home, info.as_ref(), &f)
-    })
-    .await
-    .map_err(|e| format!("读取任务列表失败：{e}"))?;
+    let (tasks, default_provider, default_model, registered_providers) =
+        tauri::async_runtime::spawn_blocking(move || {
+            let info = halcyon_core::rewrite::ModelInfo::load(&home);
+            let tasks = halcyon_core::task_center::list_tasks(&home, info.as_ref(), &f);
+            let (dp, dm, reg) = halcyon_core::migration::list_registered_providers(&home);
+            (tasks, dp, dm, reg)
+        })
+        .await
+        .map_err(|e| format!("读取任务列表失败：{e}"))?;
     let codex_running = halcyon_core::auto_repair::is_codex_running(&[]);
-    Ok(json!({ "tasks": tasks, "codex_running": codex_running }))
+    Ok(json!({
+        "tasks": tasks,
+        "codex_running": codex_running,
+        "default_provider": default_provider,
+        "default_model": default_model,
+        "registered_providers": registered_providers,
+    }))
 }
 
 /// 获取单个 Codex 任务的只读详情（分片明细、失效目录、血缘断链与回放错误）。
@@ -1059,9 +1068,12 @@ pub async fn get_codex_task_detail(thread_id: String) -> Result<Value, String> {
     serde_json::to_value(detail).map_err(|e| e.to_string())
 }
 
-/// 解析当前 Codex 活跃提供商对应的默认迁移目标模型与候选列表。
+/// 解析指定（或缺省当前活跃）提供商对应的默认目标模型与候选列表。
 #[tauri::command]
-pub async fn get_migration_target_options(app: AppHandle) -> Result<Value, String> {
+pub async fn get_migration_target_options(
+    app: AppHandle,
+    target_provider: Option<String>,
+) -> Result<Value, String> {
     let home = crate::auto_repair_loop::codex_home()
         .ok_or_else(|| "找不到用户主目录，无法解析迁移目标".to_string())?;
     let (raw, _) = config::load_default();
@@ -1085,16 +1097,67 @@ pub async fn get_migration_target_options(app: AppHandle) -> Result<Value, Strin
         .filter(|(_, s)| s.configured)
         .map(|(k, _)| k)
         .collect();
-    let opts = tauri::async_runtime::spawn_blocking(move || {
-        halcyon_core::migration::resolve_migration_target_options_with_keys(
+    let opts = tauri::async_runtime::spawn_blocking(move || match target_provider.as_deref() {
+        Some(tp) if !tp.trim().is_empty() => {
+            halcyon_core::migration::resolve_migration_target_options_for_provider(
+                &home,
+                tp,
+                &resolved,
+                &configured_keys,
+            )
+        }
+        _ => halcyon_core::migration::resolve_migration_target_options_with_keys(
             &home,
             &resolved,
             &configured_keys,
-        )
+        ),
     })
     .await
     .map_err(|e| format!("解析迁移目标失败：{e}"))?;
     serde_json::to_value(opts).map_err(|e| e.to_string())
+}
+
+/// 独立「修改提供商」入队命令：允许将所选任务切换至 Codex 已登记的任意提供商
+/// （不要求等于 `config.toml` 当前全局活跃提供商），Codex 退出后串行执行。
+#[tauri::command]
+pub async fn enqueue_provider_change(
+    app: AppHandle,
+    thread_ids: Vec<String>,
+    target_provider: String,
+    target_model: String,
+) -> Result<Value, String> {
+    use tauri::Emitter;
+    if thread_ids.is_empty() {
+        return Err("请至少选择一个任务".to_string());
+    }
+    let home = crate::auto_repair_loop::codex_home()
+        .ok_or_else(|| "找不到用户主目录，无法修改提供商".to_string())?;
+    let state = app.state::<ShimState>();
+    if *state.auto_repair_executing.lock().unwrap() {
+        return Err("正在执行修复队列，请等待本轮结束".to_string());
+    }
+    let mut ar = {
+        let guard = state.auto_repair.lock().unwrap();
+        guard
+            .clone()
+            .ok_or_else(|| "任务队列未初始化".to_string())?
+    };
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        let r = ar.enqueue_provider_change(&home, &thread_ids, &target_provider, &target_model)?;
+        Ok::<_, String>((ar, r))
+    })
+    .await
+    .map_err(|e| format!("修改提供商入队异常：{e}"))??;
+    let (updated_ar, summary) = report;
+    {
+        let mut guard = state.auto_repair.lock().unwrap();
+        if *state.auto_repair_executing.lock().unwrap() {
+            return Err("正在执行修复队列，请等待本轮结束".to_string());
+        }
+        *guard = Some(updated_ar);
+    }
+    let _ = app.emit("auto-repair-changed", ());
+    serde_json::to_value(summary).map_err(|e| e.to_string())
 }
 
 /// 通过官方 `codex.exe app-server` 批量执行任务归档 / 取消归档 / 删除 / 重命名。

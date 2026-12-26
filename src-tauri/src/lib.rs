@@ -404,6 +404,7 @@ pub fn run() {
             commands::list_codex_tasks,
             commands::get_codex_task_detail,
             commands::get_migration_target_options,
+            commands::enqueue_provider_change,
             commands::manage_codex_tasks,
             commands::open_task_folder,
             commands::export_tasks_report,
