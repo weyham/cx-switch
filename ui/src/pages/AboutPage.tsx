@@ -34,12 +34,12 @@ export default function AboutPage({
   onCopyCompatSummary: () => void;
 }) {
   const info = appInfo ?? {
-    version: "1.0.0",
+    version: "1.1.0",
     product: "Codex Switch",
     repository: "weyham/cx-switch",
     update_source: "GitHub Releases（公开仓）",
     update_status: "未检查",
-    update_note: "更新器仍处于安全接入阶段，当前只执行状态检查。",
+    update_note: "公开仓 GitHub Releases 签名校验通道：匿名检查更新，通过签名与 SHA-256 校验后方可下载安装。",
     available_version: null,
     release_url: null,
   };

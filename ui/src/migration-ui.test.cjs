@@ -77,6 +77,8 @@ const mocks = {
                 case 'preview_migration': return new Promise(resolve => { resolvePreview = resolve; });
                 case 'get_repair_history': return { records };
                 case 'scan_repair_backups': return { totalCount: 0, totalBytes: 0, matchCount: 0, matchBytes: 0, entries: [] };
+                case 'list_codex_tasks': return { tasks: [], codex_running: queue.codex_running };
+                case 'get_migration_target_options': return { targetProvider: target, defaultModel: 'selected-model', candidateModels: ['selected-model'], missingKeyWarning: null, sourceNote: '' };
                 default: throw new Error('Unexpected IPC ' + cmd);
             }
         } },
@@ -178,7 +180,7 @@ const allowed = { ...conflict, canMigrate: true };
 test('供应商迁移确认、队列、预检和历史', async (context) => {
     render();
     await tick();
-    navigate('修复');
+    navigate('任务中心');
     tasks = [
         task('same', { modelMismatch: 'old' }),
         task('migrate', allowed),

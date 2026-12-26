@@ -1,18 +1,23 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import TaskDetailDrawer from "../components/TaskDetailDrawer";
 import {
   canMigrateTask,
   hasIndependentRepair,
   type AutoQueueState,
   type AutoRepairResult,
+  type BatchItemOutcome,
   type CleanupPolicy,
   type CleanupPreview,
   type CleanupResult,
   type CompatReport,
   type MigrationConfirmation,
   type MigrationPreview,
+  type MigrationTargetOptions,
   type PreviewState,
   type RepairProgress,
+  type TaskDetail,
+  type TaskSummary,
   type UnifiedTask,
 } from "../types";
 import { shortThreadId } from "./RepairLogPage";
@@ -24,7 +29,39 @@ function formatMb(bytes: number): string {
   return `${mb.toFixed(2)} MB`;
 }
 
+function formatSize(bytes: number): string {
+  if (bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatRelativeTime(ts: number | null): string {
+  if (ts == null) return "—";
+  const ms = ts > 1e12 ? ts : ts * 1000;
+  const diffMin = Math.max(0, Math.floor((Date.now() - ms) / 60_000));
+  if (diffMin === 0) return "刚刚";
+  if (diffMin < 60) return `${diffMin}m 前`;
+  const hours = Math.floor(diffMin / 60);
+  if (hours < 24) return `${hours}h 前`;
+  const days = Math.floor(hours / 24);
+  if (days < 30) return `${days}d 前`;
+  return new Date(ms).toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" });
+}
+
+function hasAnyTaskIssue(t: TaskSummary): boolean {
+  return (
+    t.modelMismatch != null ||
+    t.providerMismatch != null ||
+    t.staleRootsCount > 0 ||
+    t.lineageBreaksCount > 0 ||
+    t.oversizedImages > 0
+  );
+}
+
 type BackupModeChoice = "keep" | "older" | "all";
+type TaskViewTab = "active" | "archived" | "all";
+type TaskStatusFilter = "all" | "healthy" | "needs_repair" | "provider_conflict" | "complex";
 
 function buildPolicy(mode: BackupModeChoice, keepCount: number, olderDays: number): CleanupPolicy {
   if (mode === "all") return { mode: "keepLatestPerFile", keep: 0 };
@@ -326,7 +363,7 @@ function MigrationDetails({ result }: { result: MigrationPreview }) {
           <dd className={result.staleRoots > 0 ? "status-err" : undefined}>{result.staleRoots} 个</dd>
         </dl>
         {result.providerConflict && (
-          <div className="msg status-queue">当前供应商与目标不同。可在修复页扫描迁移资格。</div>
+          <div className="msg status-queue">当前供应商与目标不同。可在下方扫描迁移资格。</div>
         )}
       </div>
       <div className="card">
@@ -446,6 +483,213 @@ export default function RepairPage({
   const codexRunning = autoQueue?.codex_running ?? false;
   const queueItems = autoQueue?.queue?.items ?? [];
   const queuedIds = new Set(queueItems.filter((i) => i.status === "pending").map((i) => i.threadId));
+  const pendingCount = queuedIds.size;
+
+  // ---------- 任务中心盘点状态 ----------
+  const [viewTab, setViewTab] = useState<TaskViewTab>("active");
+  const [showGuardian, setShowGuardian] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [providerFilter, setProviderFilter] = useState("all");
+  const [statusFilter, setStatusFilter] = useState<TaskStatusFilter>("all");
+  const [inventory, setInventory] = useState<TaskSummary[] | null>(null);
+  const [invLoading, setInvLoading] = useState(false);
+  const [invError, setInvError] = useState<string | null>(null);
+  const [invSelected, setInvSelected] = useState<string[]>([]);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [targetOptions, setTargetOptions] = useState<MigrationTargetOptions | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
+  const [batchMessage, setBatchMessage] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [deleteTargetIds, setDeleteTargetIds] = useState<string[] | null>(null);
+  const [backupBeforeDelete, setBackupBeforeDelete] = useState(false);
+  const [showQueuePanel, setShowQueuePanel] = useState(true);
+  const [showBackupPanel, setShowBackupPanel] = useState(false);
+
+  // ---------- 任务详情抽屉 ----------
+  const [detailOpenId, setDetailOpenId] = useState<string | null>(null);
+  const [detailData, setDetailData] = useState<TaskDetail | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
+
+  const loadInventory = useCallback(async () => {
+    setInvLoading(true);
+    setInvError(null);
+    try {
+      const res = await invoke<{ tasks: TaskSummary[]; codex_running: boolean }>("list_codex_tasks", {
+        filter: {
+          includeArchived: viewTab !== "active",
+          includeGuardianReview: showGuardian,
+        },
+      });
+      setInventory(res.tasks ?? []);
+    } catch (e) {
+      setInvError(`${e}`);
+    } finally {
+      setInvLoading(false);
+    }
+  }, [viewTab, showGuardian]);
+
+  const loadTargetOptions = useCallback(async () => {
+    try {
+      const opts = await invoke<MigrationTargetOptions>("get_migration_target_options");
+      setTargetOptions(opts);
+    } catch {
+      /* 忽略旧版或测试环境缺失命令 */
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadInventory();
+  }, [loadInventory]);
+
+  useEffect(() => {
+    void loadTargetOptions();
+  }, [loadTargetOptions]);
+
+  const openDetail = async (threadId: string) => {
+    setDetailOpenId(threadId);
+    setDetailLoading(true);
+    setDetailError(null);
+    setDetailData(null);
+    try {
+      const detail = await invoke<TaskDetail>("get_codex_task_detail", { threadId });
+      setDetailData(detail);
+    } catch (e) {
+      setDetailError(`${e}`);
+    } finally {
+      setDetailLoading(false);
+    }
+  };
+
+  const runManageAction = async (
+    action: "archive" | "unarchive" | "delete" | "rename",
+    threadIds: string[],
+    newName?: string,
+    doBackup?: boolean,
+  ) => {
+    setActionBusy(true);
+    setBatchMessage(null);
+    try {
+      const res = await invoke<{ outcomes: BatchItemOutcome[] }>("manage_codex_tasks", {
+        action,
+        threadIds,
+        newName: newName ?? null,
+        backupBeforeDelete: doBackup ?? false,
+      });
+      const outcomes = res.outcomes ?? [];
+      const done = outcomes.filter((o) => o.status === "done").length;
+      const failed = outcomes.filter((o) => o.status === "failed").length;
+      const aborted = outcomes.filter((o) => o.status === "aborted").length;
+      const firstErr = outcomes.find((o) => o.error)?.error;
+      const label =
+        action === "archive"
+          ? "归档"
+          : action === "unarchive"
+            ? "取消归档"
+            : action === "delete"
+              ? "删除"
+              : "重命名";
+      setBatchMessage({
+        kind: failed > 0 || aborted > 0 ? "err" : "ok",
+        text: `${label}完成：成功 ${done} · 失败 ${failed} · 中止 ${aborted}${firstErr ? `（${firstErr}）` : ""}`,
+      });
+      if (action === "delete") {
+        setInvSelected((ids) => ids.filter((id) => !threadIds.includes(id)));
+        if (detailOpenId && threadIds.includes(detailOpenId)) {
+          setDetailOpenId(null);
+        }
+      }
+      await loadInventory();
+      if (detailOpenId && !(action === "delete" && threadIds.includes(detailOpenId))) {
+        void openDetail(detailOpenId);
+      }
+    } catch (e) {
+      setBatchMessage({ kind: "err", text: `${e}` });
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleExportReport = async (format: "json" | "csv") => {
+    setBatchMessage(null);
+    try {
+      const saved = await invoke<string | null>("export_tasks_report", {
+        format,
+        filter: {
+          includeArchived: viewTab !== "active",
+          includeGuardianReview: showGuardian,
+          query: searchQuery.trim() || null,
+          provider: providerFilter === "all" ? null : providerFilter,
+        },
+      });
+      if (saved) {
+        setBatchMessage({ kind: "ok", text: `脱敏报告已导出（${format.toUpperCase()}）。` });
+      }
+    } catch (e) {
+      setBatchMessage({ kind: "err", text: `导出失败：${e}` });
+    }
+  };
+
+  const handleOpenFolder = async (threadId: string) => {
+    try {
+      await invoke("open_task_folder", { threadId });
+    } catch (e) {
+      setDetailError(`${e}`);
+    }
+  };
+
+  // ---------- 过滤与按项目分组 ----------
+  const providerSet = new Set<string>();
+  for (const t of inventory ?? []) {
+    if (t.modelProvider) providerSet.add(t.modelProvider);
+  }
+  const providers = [...providerSet].sort();
+
+  const filteredInventory = (inventory ?? []).filter((t) => {
+    if (viewTab === "active" && t.archived) return false;
+    if (viewTab === "archived" && !t.archived) return false;
+    if (providerFilter !== "all" && t.modelProvider !== providerFilter) return false;
+    if (statusFilter === "healthy" && (hasAnyTaskIssue(t) || t.hasComplexCheckpoint)) return false;
+    if (statusFilter === "needs_repair" && !hasAnyTaskIssue(t)) return false;
+    if (statusFilter === "provider_conflict" && !t.providerMismatch) return false;
+    if (statusFilter === "complex" && !t.hasComplexCheckpoint) return false;
+    const q = searchQuery.trim().toLowerCase();
+    if (q) {
+      const hay = [t.threadId, t.title, t.project, t.cwd, t.model, t.modelProvider]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const invGroups: { project: string; rows: TaskSummary[] }[] = [];
+  for (const t of filteredInventory) {
+    const key = t.project ?? "（无项目）";
+    const found = invGroups.find((g) => g.project === key);
+    if (found) found.rows.push(t);
+    else invGroups.push({ project: key, rows: [t] });
+  }
+
+  const invSelectedSet = new Set(invSelected.filter((id) => filteredInventory.some((t) => t.threadId === id)));
+  const selectedTasks = filteredInventory.filter((t) => invSelectedSet.has(t.threadId));
+  const deleteTargets = (inventory ?? []).filter((t) => deleteTargetIds?.includes(t.threadId));
+
+  const toggleInvTask = (id: string) => {
+    setInvSelected((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const toggleInvGroup = (rows: TaskSummary[]) => {
+    const ids = rows.map((r) => r.threadId);
+    const allIn = ids.every((id) => invSelectedSet.has(id));
+    if (allIn) {
+      setInvSelected((prev) => prev.filter((id) => !ids.includes(id)));
+    } else {
+      setInvSelected((prev) => [...new Set([...prev, ...ids])]);
+    }
+  };
+
+  // ---------- 统一扫描结果分组 ----------
   const groups = (tasks ?? []).reduce<{ project: string; rows: UnifiedTask[] }[]>((acc, t) => {
     const key = t.project ?? "（无项目）";
     const found = acc.find((g) => g.project === key);
@@ -458,11 +702,32 @@ export default function RepairPage({
   }, []);
   const allChecked = selectableIds.size > 0 && selected.size === selectableIds.size;
   const previewing = preview === "loading";
+  const codexDisabledTitle = codexRunning ? "Codex 运行中，请先完全退出 Codex" : undefined;
 
   return (
-    <div className="page-body">
+    <div className="page-body tc-page">
       <div className="page-head">
-        <h2>任务修复</h2>
+        <div>
+          <h2>任务中心</h2>
+          <p className="page-subtitle">只读盘点本地任务，通过官方 app-server 管理归档 / 重命名 / 删除，并执行按需修复与迁移</p>
+        </div>
+        <div className="tc-top-aux">
+          <button
+            className="secondary-subtle"
+            onClick={() => setShowQueuePanel((v) => !v)}
+          >
+            队列 ({pendingCount})
+          </button>
+          <button
+            className="secondary-subtle"
+            onClick={() => setShowBackupPanel((v) => !v)}
+          >
+            历史备份
+          </button>
+          <button className="secondary-subtle" onClick={onOpenLog}>
+            修复记录 →
+          </button>
+        </div>
       </div>
 
       {compatReport && compatReport.drift_count > 0 && (
@@ -519,22 +784,226 @@ export default function RepairPage({
       <div className={`repair-banner ${codexRunning || autoQueue?.recovery_required ? "warn" : "ok"}`}>
         <div className="repair-banner-text">
           <strong>{autoQueue?.recovery_required ? "迁移中断，修复已暂停" : codexRunning ? "Codex 正在运行" : "Codex 未运行"}</strong>
-          <span>{autoQueue?.recovery_required ? "请先核对迁移记录和相邻备份，确认恢复后再继续。" : codexRunning ? "修复将进入队列，Codex 退出后自动执行" : "可以立即执行修复"}</span>
+          <span>{autoQueue?.recovery_required ? "请先核对迁移记录和相邻备份，确认恢复后再继续。" : codexRunning ? "修复将进入队列，Codex 退出后自动执行；任务归档/删除/重命名已禁用" : "可以立即执行修复、迁移或官方任务管理操作"}</span>
         </div>
       </div>
 
-      <AutoRepairSection
-        state={autoQueue}
-        error={autoQueueError}
-        result={repairResult}
-        previewing={previewing}
-        onCancel={onAutoCancel}
-        onExecute={onAutoExecute}
-        onOpenLog={onOpenLog}
-      />
+      {showQueuePanel && (
+        <AutoRepairSection
+          state={autoQueue}
+          error={autoQueueError}
+          result={repairResult}
+          previewing={previewing}
+          onCancel={onAutoCancel}
+          onExecute={onAutoExecute}
+          onOpenLog={onOpenLog}
+        />
+      )}
 
-      <BackupCleanupCard disabled={Boolean(autoQueue?.executing)} />
+      {showBackupPanel && <BackupCleanupCard disabled={Boolean(autoQueue?.executing)} />}
 
+      {/* ---------- 任务中心只读盘点与官方管理 ---------- */}
+      <section className="card tc-card">
+        <div className="tc-toolbar-top">
+          <div className="segmented" role="tablist" aria-label="任务视图">
+            {(
+              [
+                ["active", "活跃任务"],
+                ["archived", "已归档"],
+                ["all", "全部"],
+              ] as [TaskViewTab, string][]
+            ).map(([k, label]) => (
+              <button
+                key={k}
+                role="tab"
+                aria-selected={viewTab === k}
+                className={`seg-btn ${viewTab === k ? "active" : ""}`}
+                onClick={() => setViewTab(k)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <label className="inline-check compact-toggle">
+            <input
+              type="checkbox"
+              aria-label="显示自动审查"
+              checked={showGuardian}
+              onChange={(e) => setShowGuardian(e.target.checked)}
+            />
+            <span>显示自动审查</span>
+          </label>
+          <div className="tc-toolbar-right">
+            <button disabled={invLoading} onClick={() => void loadInventory()}>
+              {invLoading ? "读取中…" : "刷新列表"}
+            </button>
+            <button onClick={() => void handleExportReport("json")}>导出 JSON</button>
+            <button onClick={() => void handleExportReport("csv")}>导出 CSV</button>
+          </div>
+        </div>
+
+        <div className="tc-filters">
+          <input
+            className="grow"
+            placeholder="搜索标题 / ID / 项目 / cwd / 模型"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+          />
+          <select
+            aria-label="供应商筛选"
+            value={providerFilter}
+            onChange={(e) => setProviderFilter(e.target.value)}
+          >
+            <option value="all">全部供应商</option>
+            {providers.map((p) => (
+              <option key={p} value={p}>{p}</option>
+            ))}
+          </select>
+          <select
+            aria-label="状态筛选"
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value as TaskStatusFilter)}
+          >
+            <option value="all">全部状态</option>
+            <option value="healthy">正常</option>
+            <option value="needs_repair">有可修复项</option>
+            <option value="provider_conflict">供应商冲突</option>
+            <option value="complex">复杂检查点</option>
+          </select>
+        </div>
+
+        {invSelectedSet.size > 0 && (
+          <div className="tc-batch-bar">
+            <span>已选 <strong>{invSelectedSet.size}</strong> 项</span>
+            <div className="tc-batch-actions">
+              <button onClick={() => void handleExportReport("json")}>导出报告</button>
+              <button
+                disabled={actionBusy || codexRunning}
+                title={codexDisabledTitle}
+                onClick={() => void runManageAction("archive", [...invSelectedSet])}
+              >
+                批量归档
+              </button>
+              <button
+                disabled={actionBusy || codexRunning}
+                title={codexDisabledTitle}
+                onClick={() => void runManageAction("unarchive", [...invSelectedSet])}
+              >
+                批量取消归档
+              </button>
+              <button
+                className="danger-outline"
+                disabled={actionBusy || codexRunning}
+                title={codexDisabledTitle}
+                onClick={() => {
+                  setBackupBeforeDelete(false);
+                  setDeleteTargetIds([...invSelectedSet]);
+                }}
+              >
+                批量删除
+              </button>
+            </div>
+          </div>
+        )}
+
+        {batchMessage && <div className={`msg ${batchMessage.kind}`}>{batchMessage.text}</div>}
+        {invError && <div className="msg err">{invError}</div>}
+
+        {inventory !== null && filteredInventory.length === 0 ? (
+          <p className="hint tc-empty">当前筛选条件下没有匹配的任务。</p>
+        ) : (
+          <div className="tc-groups">
+            {invGroups.map((g) => {
+              const collapsed = Boolean(collapsedGroups[g.project]);
+              const groupIssueCount = g.rows.filter(hasAnyTaskIssue).length;
+              const allInGroup = g.rows.every((r) => invSelectedSet.has(r.threadId));
+              return (
+                <div className="tc-group" key={g.project}>
+                  <div className="tc-group-head">
+                    <input
+                      type="checkbox"
+                      aria-label={`全选项目 ${g.project}`}
+                      checked={allInGroup}
+                      onChange={() => toggleInvGroup(g.rows)}
+                    />
+                    <button
+                      className="tc-group-toggle"
+                      onClick={() =>
+                        setCollapsedGroups((prev) => ({ ...prev, [g.project]: !collapsed }))
+                      }
+                    >
+                      <span>{collapsed ? "▸" : "▾"}</span>
+                      <strong>{g.project}</strong>
+                    </button>
+                    <span className="hint">
+                      {g.rows.length} 个任务
+                      {groupIssueCount > 0 ? ` · ${groupIssueCount} 个有待修复/冲突项` : ""}
+                    </span>
+                  </div>
+                  {!collapsed && (
+                    <div className="tc-group-rows">
+                      {g.rows.map((t) => {
+                        const queued = queuedIds.has(t.threadId);
+                        return (
+                          <div className="tc-row" key={t.threadId}>
+                            <input
+                              type="checkbox"
+                              aria-label={`选择任务 ${t.title ?? shortThreadId(t.threadId)}`}
+                              checked={invSelectedSet.has(t.threadId)}
+                              onChange={() => toggleInvTask(t.threadId)}
+                            />
+                            <div className="tc-row-main" onClick={() => void openDetail(t.threadId)}>
+                              <div className="tc-row-title-line">
+                                <span className="repair-task-name">{t.title ?? shortThreadId(t.threadId)}</span>
+                                {t.modelProvider && <span className="pill">{t.modelProvider}</span>}
+                                {t.model && <code className="tc-model">{t.model}</code>}
+                              </div>
+                              <div className="tc-row-meta">
+                                <span>{t.shardFormat}</span>
+                                <span>{formatSize(t.totalBytes)}</span>
+                                <span>{formatRelativeTime(t.updatedAt)}</span>
+                                {t.archived && <span className="chip">已归档</span>}
+                                {t.providerMismatch && (
+                                  <span className="chip provider-conflict">供应商冲突</span>
+                                )}
+                                {t.modelMismatch && <span className="chip">模型不匹配</span>}
+                                {t.hasComplexCheckpoint && (
+                                  <span className="chip provider-conflict">复杂检查点</span>
+                                )}
+                                {t.isParentOfOthers && (
+                                  <span className="chip provider-conflict">被其他任务引用</span>
+                                )}
+                                {queued && <span className="status-queue">排队中</span>}
+                              </div>
+                            </div>
+                            <div className="tc-row-actions">
+                              <button className="usage-mini-btn" onClick={() => void openDetail(t.threadId)}>
+                                详情
+                              </button>
+                              <button
+                                className="usage-mini-btn secondary-subtle"
+                                disabled={busy || previewing}
+                                onClick={() => {
+                                  setInput(t.threadId);
+                                  onScan(true);
+                                }}
+                              >
+                                扫描
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* ---------- 原有深度扫描与入队修复 ---------- */}
       <div className="card">
         <div className="card-title">扫描范围</div>
         <div className="repair-row repair-single">
@@ -714,6 +1183,7 @@ export default function RepairPage({
           ))}
         </div>
       )}
+
       {migrationConfirmation && (
         <MigrationDialog title="确认跨供应商迁移" titleId="migration-confirm-title" onClose={onCancelMigration}>
           <p>
@@ -732,6 +1202,95 @@ export default function RepairPage({
             </button>
           </div>
         </MigrationDialog>
+      )}
+
+      {deleteTargetIds && deleteTargets.length > 0 && (
+        <MigrationDialog
+          title={`确认删除 ${deleteTargets.length} 个任务`}
+          titleId="task-delete-confirm-title"
+          onClose={() => setDeleteTargetIds(null)}
+        >
+          <p className="hint">将通过官方 app-server 的 thread/delete 接口删除以下任务（不直接改写 state_5.sqlite）。</p>
+          <div className="tc-delete-list">
+            {deleteTargets.map((t) => {
+              const parentWarn = t.isParentOfOthers;
+              return (
+                <div className="tc-delete-item" key={t.threadId}>
+                  <div>
+                    <strong>{t.title ?? shortThreadId(t.threadId)}</strong>
+                    <span className="hint"> · {t.project ?? "（无项目）"} · {t.shardCount} 分片 · {formatSize(t.totalBytes)}</span>
+                  </div>
+                  {parentWarn && (
+                    <span className="chip provider-conflict">被其他任务引用</span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          <label className="inline-check">
+            <input
+              type="checkbox"
+              aria-label="删前备份分片"
+              checked={backupBeforeDelete}
+              onChange={(e) => setBackupBeforeDelete(e.target.checked)}
+            />
+            <span>删前备份分片到 deleted-backups/（逐文件校验 SHA-256，备份失败将中止删除）</span>
+          </label>
+          {selectedTasks.some((t) => t.isParentOfOthers) && (
+            <p className="msg err">注意：所选任务中存在被其他任务引用的父分片，删除后可能影响子任务回放。</p>
+          )}
+          <div className="dialog-actions">
+            <button onClick={() => setDeleteTargetIds(null)}>取消</button>
+            <button
+              className="primary danger-btn"
+              disabled={actionBusy || codexRunning}
+              onClick={async () => {
+                const ids = [...deleteTargetIds];
+                const doBak = backupBeforeDelete;
+                setDeleteTargetIds(null);
+                await runManageAction("delete", ids, undefined, doBak);
+              }}
+            >
+              确认删除
+            </button>
+          </div>
+        </MigrationDialog>
+      )}
+
+      {detailOpenId && (
+        <TaskDetailDrawer
+          detail={detailData}
+          loading={detailLoading}
+          error={detailError}
+          codexRunning={codexRunning}
+          actionBusy={actionBusy}
+          targetOptions={targetOptions}
+          onClose={() => setDetailOpenId(null)}
+          onScanSingle={(tid) => {
+            setDetailOpenId(null);
+            setInput(tid);
+            onScan(true);
+          }}
+          onPreviewSingle={(tid) => {
+            setDetailOpenId(null);
+            setInput(tid);
+            onPreview();
+          }}
+          onMigrateSingle={(tid) => {
+            setDetailOpenId(null);
+            setInput(tid);
+            onScan(true);
+          }}
+          onRename={(tid, name) => runManageAction("rename", [tid], name)}
+          onArchiveToggle={(tid, archive) =>
+            runManageAction(archive ? "archive" : "unarchive", [tid])
+          }
+          onOpenFolder={handleOpenFolder}
+          onRequestDelete={(tid) => {
+            setBackupBeforeDelete(false);
+            setDeleteTargetIds([tid]);
+          }}
+        />
       )}
     </div>
   );

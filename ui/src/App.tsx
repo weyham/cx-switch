@@ -611,7 +611,7 @@ export default function App() {
           {(
             [
               ["usage", "用量"],
-              ["repair", "修复"],
+              ["repair", "任务中心"],
               ["log", "记录"],
               ["settings", "设置"],
               ["about", "关于"],
