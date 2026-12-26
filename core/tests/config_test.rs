@@ -100,7 +100,7 @@ fn default_config_path_follows_platform_convention() {
     let text = path.to_string_lossy().replace('\\', "/");
     #[cfg(target_os = "macos")]
     assert!(
-        text.ends_with("Library/Application Support/Halcyon/config.json"),
+        text.ends_with("Library/Application Support/CodexSwitch/config.json"),
         "{text}"
     );
     #[cfg(target_os = "windows")]
