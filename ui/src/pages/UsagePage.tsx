@@ -1,31 +1,106 @@
-import type { RouteBalance, Status } from "../types";
+import { useEffect, useState } from "react";
+import QuotaMeter, {
+  computeQuotaMetrics,
+  formatCountdown,
+  formatFetchedAge,
+  formatLocalReset,
+} from "../components/QuotaMeter";
+import {
+  PRESET_META,
+  type BalanceRow,
+  type Preset,
+  type RouteBalance,
+  type Status,
+  type UsageDisplay,
+} from "../types";
+
+function presetBadge(preset: Preset | undefined) {
+  const key: Preset = preset && preset in PRESET_META ? preset : "generic";
+  return PRESET_META[key];
+}
+
+function parseBalanceDisplay(row: BalanceRow): { amount: string; available: boolean } {
+  const raw = row.detail ?? row.text ?? "";
+  const unavailable = raw.includes("不可用");
+  const amount = raw.replace("（不可用）", "").replace("余额", "").trim() || "—";
+  return { amount, available: !unavailable };
+}
 
 export default function UsagePage({
   status,
   balances,
   entryOrder,
-  onRefresh,
+  usageDisplay,
+  onChangeDisplay,
+  onRefreshAll,
+  onRefreshEntry,
+  onGoSettings,
 }: {
   status: Status | null;
   balances: RouteBalance[];
   entryOrder?: string[];
-  onRefresh: () => void;
+  usageDisplay: UsageDisplay;
+  onChangeDisplay: (mode: UsageDisplay) => void;
+  onRefreshAll: () => void;
+  onRefreshEntry: (entryKey: string) => Promise<void>;
+  onGoSettings: () => void;
 }) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    const timer = setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, []);
+
   const stats = status?.stats;
+  const entryStatsMap = stats?.entry_stats ?? {};
   const orderMap = new Map((entryOrder ?? []).map((key, idx) => [key, idx]));
-  const entryStats = Object.entries(stats?.entry_stats ?? {}).sort(([a], [b]) => {
-    const ai = orderMap.get(a);
-    const bi = orderMap.get(b);
+
+  const orderedBalances = [...balances].sort((a, b) => {
+    const ai = orderMap.get(a.name);
+    const bi = orderMap.get(b.name);
     if (ai !== undefined && bi !== undefined) return ai - bi;
     if (ai !== undefined) return -1;
     if (bi !== undefined) return 1;
-    return a.localeCompare(b);
+    return a.name.localeCompare(b.name);
   });
+
+  const handleRefreshOne = async (key: string) => {
+    setBusyKey(key);
+    try {
+      await onRefreshEntry(key);
+    } finally {
+      setBusyKey((cur) => (cur === key ? null : cur));
+    }
+  };
+
   return (
     <div className="page-body">
       <div className="page-head">
-        <h2>用量</h2>
-        <button onClick={onRefresh}>刷新</button>
+        <div>
+          <h2>用量</h2>
+          <p className="page-subtitle">全部已启用入口的套餐窗口、余额与运行诊断（默认展示已用口径）</p>
+        </div>
+        <div className="usage-head-actions">
+          <div className="segmented" role="group" aria-label="用量展示口径">
+            <button
+              className={`seg-btn ${usageDisplay === "used" ? "active" : ""}`}
+              aria-pressed={usageDisplay === "used"}
+              onClick={() => onChangeDisplay("used")}
+            >
+              已用 %
+            </button>
+            <button
+              className={`seg-btn ${usageDisplay === "left" ? "active" : ""}`}
+              aria-pressed={usageDisplay === "left"}
+              onClick={() => onChangeDisplay("left")}
+            >
+              剩余 %
+            </button>
+          </div>
+          <button onClick={onRefreshAll}>全部刷新</button>
+        </div>
       </div>
 
       <div className="stat-cards">
@@ -43,70 +118,159 @@ export default function UsagePage({
         </div>
       </div>
 
-      {entryStats.length > 0 && (
-        <section className="card">
-          <div className="card-title">入口运行诊断</div>
-          <p className="hint">按入口统计本次启动以来的请求、改写、4xx/5xx 与最近脱敏错误摘要（不含正文与凭据）。</p>
-          <div className="entry-stats-list">
-            {entryStats.map(([key, st]) => (
-              <div className="entry-stats-row" key={key}>
-                <div className="entry-stats-head">
-                  <strong className="entry-stats-key">{key}</strong>
-                  <span className="hint">
-                    请求 {st.requests} · 改写 {st.rewritten_requests} · 4xx {st.status_4xx} · 5xx {st.status_5xx}
-                  </span>
-                </div>
-                {st.last_error_status != null && (
-                  <div className="entry-stats-err">
-                    最近错误 HTTP {st.last_error_status}
-                    {st.last_error_summary ? `：${st.last_error_summary}` : ""}
-                  </div>
-                )}
-              </div>
-            ))}
+      {orderedBalances.length === 0 ? (
+        <div className="card">
+          <div className="usage-empty">
+            <p className="hint">尚未配置任何已启用的上游入口。</p>
+            <button className="primary" onClick={onGoSettings}>
+              前往设置添加入口
+            </button>
           </div>
-        </section>
-      )}
-
-      <p className="hint">
-        每个上游入口的余额/额度详情（5 小时 / 周 / 月窗口与重置时间，以接口实际返回为准）。已配置受控 API Key 的入口将自动定时查询。
-      </p>
-
-      {balances.filter((b) => b.status !== null).map((b) => (
-        <div className="card" key={b.name}>
-          <div className="card-title">{b.name}</div>
-          {b.status === "ok" && b.rows ? (
-            <div className="usage-rows">
-              {b.rows.map((r, i) => (
-                <div className="usage-row" key={i}>
-                  <span className="usage-label">{r.label}</span>
-                  {r.pct !== null && (
-                    <span className="usage-bar">
-                      <span
-                        className={`usage-fill ${r.pct >= 80 ? "hot" : ""}`}
-                        style={{ width: `${Math.min(100, r.pct)}%` }}
-                      />
-                    </span>
-                  )}
-                  <span className="usage-value">
-                    {r.pct !== null ? `${r.pct}%` : ""}
-                    {r.detail ? ` · ${r.detail}` : ""}
-                    {r.reset ? ` · ${r.reset} 重置` : ""}
-                  </span>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div className="usage-status">{b.status}</div>
-          )}
-          {b.raw && (
-            <details className="usage-raw">
-              <summary>原始数据</summary>
-              <pre>{b.raw}</pre>
-            </details>
-          )}
         </div>
-      ))}
+      ) : (
+        orderedBalances.map((b) => {
+          const badge = presetBadge(b.preset);
+          const age = formatFetchedAge(nowMs, b.fetched_at_ms);
+          const st = entryStatsMap[b.name];
+          const isBalance =
+            b.kind === "balance" ||
+            (b.rows != null && b.rows.length > 0 && b.rows.every((r) => r.pct == null));
+          const missingKey = b.has_key === false || b.status === "未配置 API Key";
+          const isOk = b.status === "ok" && b.rows != null && b.rows.length > 0;
+          const isFailed =
+            !missingKey &&
+            b.status != null &&
+            b.status !== "ok" &&
+            b.status !== "查询中…" &&
+            b.status !== "未配置用量查询";
+
+          return (
+            <section className="card usage-entry-card" key={b.name}>
+              <div className="usage-entry-head">
+                <div className="usage-entry-identity">
+                  <span className={`pill ${badge.badgeClass}`}>{badge.label}</span>
+                  <strong className="usage-entry-title">{b.display_name || b.name}</strong>
+                  <span className="entry-key-badge">{b.name}</span>
+                  {age && <span className="hint usage-age">更新于 {age}</span>}
+                </div>
+                <button
+                  className="secondary-subtle usage-mini-btn"
+                  disabled={busyKey === b.name}
+                  onClick={() => void handleRefreshOne(b.name)}
+                >
+                  {busyKey === b.name ? "刷新中…" : "刷新"}
+                </button>
+              </div>
+
+              {missingKey ? (
+                <div className="usage-entry-empty">
+                  <span className="hint">未配置受控 API Key，暂不查询上游用量。</span>
+                  <button className="link-btn" onClick={onGoSettings}>
+                    前往设置配置 Key →
+                  </button>
+                </div>
+              ) : isOk ? (
+                isBalance ? (
+                  <div className="usage-balance-hero">
+                    {b.rows!.map((r, i) => {
+                      const parsed = parseBalanceDisplay(r);
+                      return (
+                        <div className="usage-balance-item" key={i}>
+                          <span className="hint">{r.label}</span>
+                          <div className="usage-balance-figure">{parsed.amount}</div>
+                          <span className={`pill ${parsed.available ? "pill-ok" : "pill-warn"}`}>
+                            {parsed.available ? "可用" : "不可用"}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="usage-plan-table">
+                    <div className="usage-plan-row usage-plan-header">
+                      <span>窗口</span>
+                      <span>进度与节奏线</span>
+                      <span className="usage-col-pct">{usageDisplay === "left" ? "剩余" : "已用"}</span>
+                      <span className="usage-col-detail">明细</span>
+                      <span className="usage-col-reset">倒计时 · 重置</span>
+                    </div>
+                    {b.rows!.map((r, i) => {
+                      const metrics = computeQuotaMetrics(r, usageDisplay, nowMs);
+                      const countdown = formatCountdown(r.reset_at_ms, nowMs);
+                      const resetText = formatLocalReset(r.reset_at_ms, r.reset);
+                      return (
+                        <div className="usage-plan-row" key={i}>
+                          <span className="usage-col-label">{r.label}</span>
+                          <div className="usage-col-meter">
+                            {metrics ? (
+                              <QuotaMeter row={r} display={usageDisplay} nowMs={nowMs} />
+                            ) : (
+                              <span className="hint">—</span>
+                            )}
+                          </div>
+                          <span className={`usage-col-pct ${metrics ? `qm-text-${metrics.tone}` : ""}`}>
+                            {metrics ? `${metrics.shownPct}%` : "—"}
+                          </span>
+                          <span className="usage-col-detail">{r.detail ?? "—"}</span>
+                          <span className="usage-col-reset">
+                            {countdown ? <strong>{countdown}</strong> : null}
+                            {countdown && resetText ? " · " : ""}
+                            {resetText ?? (!countdown ? "—" : "")}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )
+              ) : isFailed ? (
+                <div className="usage-entry-empty">
+                  <span className="msg err inline-msg">{b.status}</span>
+                  <button
+                    className="secondary-subtle usage-mini-btn"
+                    disabled={busyKey === b.name}
+                    onClick={() => void handleRefreshOne(b.name)}
+                  >
+                    重试
+                  </button>
+                </div>
+              ) : (
+                <div className="usage-status">{b.status ?? "查询中…"}</div>
+              )}
+
+              {(st || b.raw) && (
+                <div className="usage-disclosures">
+                  {st && (
+                    <details className="usage-raw">
+                      <summary>
+                        运行诊断（请求 {st.requests} · 改写 {st.rewritten_requests} · 4xx {st.status_4xx} · 5xx{" "}
+                        {st.status_5xx}）
+                      </summary>
+                      <div className="usage-diag-body">
+                        <span className="hint">
+                          上游错误 {st.upstream_errors} · 请求 {st.requests} · 改写 {st.rewritten_requests} · 4xx{" "}
+                          {st.status_4xx} · 5xx {st.status_5xx}
+                        </span>
+                        {st.last_error_status != null && (
+                          <div className="entry-stats-err">
+                            最近错误 HTTP {st.last_error_status}
+                            {st.last_error_summary ? `：${st.last_error_summary}` : ""}
+                          </div>
+                        )}
+                      </div>
+                    </details>
+                  )}
+                  {b.raw && (
+                    <details className="usage-raw">
+                      <summary>原始数据 JSON</summary>
+                      <pre>{b.raw}</pre>
+                    </details>
+                  )}
+                </div>
+              )}
+            </section>
+          );
+        })
+      )}
     </div>
   );
 }

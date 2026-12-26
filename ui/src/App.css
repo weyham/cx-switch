@@ -522,3 +522,111 @@ button.secondary-subtle:hover:not(:disabled) { color: #e6e6ea; border-color: #52
   .editor-grid-2, .editor-grid-3, .model-grid-row { grid-template-columns: 1fr; }
   .grid-span-2 { grid-column: auto; }
 }
+
+/* ---------- v1.1.0 QuotaMeter 与用量页重构 ---------- */
+.usage-head-actions { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+.segmented {
+  display: inline-flex;
+  align-items: center;
+  background: #1a1b20;
+  border: 1px solid #33343d;
+  border-radius: 999px;
+  padding: 2px;
+  gap: 2px;
+}
+.segmented.compact { padding: 1px; }
+.seg-btn {
+  border: none;
+  background: transparent;
+  color: #9a9aa5;
+  font-size: 12px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.segmented.compact .seg-btn { font-size: 11px; padding: 2px 8px; }
+.seg-btn:hover:not(.active) { color: #e6e6ea; background: rgba(255, 255, 255, 0.05); }
+.seg-btn.active { background: #2f6fdd; color: #fff; font-weight: 600; }
+
+.usage-entry-card { padding: 14px 16px; }
+.usage-entry-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.usage-entry-identity { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.usage-entry-title { font-size: 14px; color: #f0f0f5; }
+.usage-age { font-size: 11px; color: #8c8c99; }
+.usage-mini-btn { padding: 3px 9px; font-size: 12px; }
+.usage-empty { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.usage-entry-empty { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 0; flex-wrap: wrap; }
+
+.usage-balance-hero { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; padding: 4px 0 6px; }
+.usage-balance-item { display: flex; align-items: baseline; gap: 10px; }
+.usage-balance-figure { font-size: 26px; font-weight: 700; color: #f2f4f8; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
+
+.usage-plan-table { display: flex; flex-direction: column; gap: 6px; }
+.usage-plan-row {
+  display: grid;
+  grid-template-columns: 92px minmax(120px, 1.4fr) 54px minmax(64px, 0.6fr) minmax(136px, 0.95fr);
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+}
+.usage-plan-header {
+  font-size: 11px;
+  color: #8c8c99;
+  padding-bottom: 4px;
+  border-bottom: 1px solid #30313a;
+}
+.usage-col-label { color: #d6d6de; font-weight: 500; white-space: nowrap; }
+.usage-col-meter { min-width: 0; }
+.usage-col-pct { text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; }
+.usage-col-detail { color: #a7a7b3; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.usage-col-reset { color: #9a9aa5; font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+.usage-col-reset strong { color: #e6e6ea; font-weight: 600; }
+
+.usage-disclosures { margin-top: 10px; padding-top: 8px; border-top: 1px solid #2e2f38; display: flex; flex-direction: column; gap: 6px; }
+.usage-disclosures .usage-raw { margin-top: 0; }
+.usage-diag-body { margin-top: 6px; padding: 6px 9px; background: #1a1b20; border-radius: 6px; }
+
+/* 共用 QuotaMeter（主面板与左键浮窗一致） */
+.qm-track {
+  position: relative;
+  height: 8px;
+  width: 100%;
+  background: #14151a;
+  border-radius: 999px;
+  overflow: visible;
+}
+.qm-track.qm-compact { height: 6px; }
+.qm-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 220ms ease, background-color 200ms ease;
+}
+.qm-tone-green { background: #2ecc71; }
+.qm-tone-amber { background: #f59e0b; }
+.qm-tone-red { background: #ef4444; }
+.qm-text-green { color: #65e49a; }
+.qm-text-amber { color: #fbbf24; }
+.qm-text-red { color: #f87171; }
+.qm-pace {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 2px;
+  border-radius: 1px;
+  background: rgba(235, 240, 250, 0.85);
+  box-shadow: 0 0 0 1px rgba(15, 16, 20, 0.65);
+  pointer-events: auto;
+}
+.qm-pace-fast { background: #f59e0b; }
+.qm-pace-hot { background: #ef4444; }
+
+@media (max-width: 720px) {
+  .usage-plan-row { grid-template-columns: 78px 1fr 44px; }
+  .usage-col-detail, .usage-col-reset { display: none; }
+}

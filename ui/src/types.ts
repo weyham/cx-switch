@@ -34,6 +34,8 @@ export interface UpstreamEntry {
   balance?: BalanceCfg | null;
 }
 
+export type UsageDisplay = "used" | "left";
+
 export interface ShimConfig {
   listen: string;
   log_level: string;
@@ -44,6 +46,7 @@ export interface ShimConfig {
   orphan_header: boolean;
   image_slim_threshold_mb?: number;
   image_slim_keep_recent?: number;
+  usage_display?: UsageDisplay;
 }
 
 export interface ApiKeyStatus {
@@ -200,15 +203,89 @@ export interface BalanceRow {
   pct: number | null;
   reset: string | null;
   reset_at_ms: number | null;
+  window_secs?: number | null;
   detail: string | null;
   text: string;
 }
 
 export interface RouteBalance {
   name: string;
+  display_name?: string;
+  preset?: Preset;
+  kind?: "plan" | "balance";
+  has_key?: boolean;
   status: string | null;
   raw: string | null;
+  fetched_at_ms?: number | null;
   rows: BalanceRow[] | null;
+}
+
+// ---------- 任务中心 ----------
+
+export interface TaskFilter {
+  includeArchived?: boolean;
+  includeGuardianReview?: boolean;
+  query?: string | null;
+  provider?: string | null;
+  status?: string | null;
+}
+
+export interface TaskSummary {
+  threadId: string;
+  title: string | null;
+  project: string | null;
+  cwd: string | null;
+  cwdExists: boolean | null;
+  modelProvider: string | null;
+  model: string | null;
+  reasoningEffort: string | null;
+  source: "normal" | "subagent" | "guardian_review" | string;
+  archived: boolean;
+  createdAt: number | null;
+  updatedAt: number | null;
+  rolloutPath: string | null;
+  shardFormat: ".jsonl" | ".jsonl.zst" | "missing" | string;
+  shardCount: number;
+  totalBytes: number;
+  hasComplexCheckpoint: boolean;
+  providerMismatch: string | null;
+  modelMismatch: string | null;
+  canMigrate: boolean;
+  migrateBlockReason: string | null;
+  staleRootsCount: number;
+  lineageBreaksCount: number;
+  oversizedImages: number;
+  isParentOfOthers: boolean;
+}
+
+export interface ShardFileInfo {
+  name: string;
+  format: string;
+  bytes: number;
+  inArchivedDir: boolean;
+}
+
+export interface TaskDetail {
+  summary: TaskSummary;
+  shardFiles: ShardFileInfo[];
+  staleRoots: string[];
+  lineageBreaks: string[];
+  replayError: string | null;
+}
+
+export interface MigrationTargetOptions {
+  targetProvider: string;
+  defaultModel: string | null;
+  candidateModels: string[];
+  missingKeyWarning: string | null;
+  sourceNote: string;
+}
+
+export interface BatchItemOutcome {
+  threadId: string;
+  status: "done" | "failed" | "aborted";
+  error: string | null;
+  backupPath: string | null;
 }
 
 // ---------- 任务修复队列 ----------

@@ -32,6 +32,7 @@ import {
   type Status,
   type UnifiedScanReport,
   type UnifiedTask,
+  type UsageDisplay,
 } from "./types";
 import "./App.css";
 
@@ -44,6 +45,7 @@ export default function App() {
   } | null>(null);
   const [status, setStatus] = useState<Status | null>(null);
   const [balances, setBalances] = useState<RouteBalance[]>([]);
+  const [usageDisplay, setUsageDisplay] = useState<UsageDisplay>("used");
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updateMessage, setUpdateMessage] = useState<string | null>(null);
@@ -95,12 +97,42 @@ export default function App() {
 
   const refreshBalances = useCallback(async () => {
     try {
-      const res = await invoke<{ routes: RouteBalance[] }>("get_balances");
-      setBalances(res.routes);
+      const res = await invoke<{ usage_display?: UsageDisplay; routes: RouteBalance[] }>("get_balances");
+      setBalances(res.routes ?? []);
+      if (res.usage_display === "used" || res.usage_display === "left") {
+        setUsageDisplay(res.usage_display);
+      }
     } catch {
       /* 忽略瞬时错误 */
     }
   }, []);
+
+  const changeUsageDisplay = useCallback(async (mode: UsageDisplay) => {
+    setUsageDisplay(mode);
+    try {
+      const res = await invoke<{ usage_display: UsageDisplay }>("set_usage_display", { mode });
+      if (res.usage_display === "used" || res.usage_display === "left") {
+        setUsageDisplay(res.usage_display);
+      }
+    } catch (e) {
+      setMessage({ kind: "err", text: `切换展示口径失败：${e}` });
+    }
+  }, []);
+
+  const refreshEntryBalance = useCallback(async (entryKey: string) => {
+    try {
+      const updated = await invoke<RouteBalance>("refresh_entry_balance", { entryKey });
+      setBalances((prev) => {
+        const idx = prev.findIndex((b) => b.name === updated.name);
+        if (idx < 0) return [...prev, updated];
+        const next = prev.slice();
+        next[idx] = updated;
+        return next;
+      });
+    } catch {
+      void refreshBalances();
+    }
+  }, [refreshBalances]);
 
   const refreshKeyStatuses = useCallback(async () => {
     try {
@@ -479,6 +511,14 @@ export default function App() {
     const unlistenCompat = listen<CompatReport>("compat-report-updated", ({ payload }) => {
       setCompatReport(payload);
     });
+    const unlistenBalance = listen("balance-updated", () => {
+      void refreshBalances();
+    });
+    const unlistenDisplay = listen<{ mode?: string }>("usage-display-changed", ({ payload }) => {
+      if (payload?.mode === "used" || payload?.mode === "left") {
+        setUsageDisplay(payload.mode);
+      }
+    });
     const timer = setInterval(() => void refreshAutoQueue(), 5000);
     return () => {
       clearInterval(timer);
@@ -488,8 +528,10 @@ export default function App() {
       void unlistenUpdate.then((f) => f());
       void unlistenNavAbout.then((f) => f());
       void unlistenCompat.then((f) => f());
+      void unlistenBalance.then((f) => f());
+      void unlistenDisplay.then((f) => f());
     };
-  }, [refreshAutoQueue, changeRepairInput]);
+  }, [refreshAutoQueue, changeRepairInput, refreshBalances]);
 
   const cancelAutoItem = async (threadId: string) => {
     setAutoQueueError(null);
@@ -602,7 +644,11 @@ export default function App() {
             status={status}
             balances={balances}
             entryOrder={rows.map((r) => r.key.trim()).filter(Boolean)}
-            onRefresh={manualRefreshBalances}
+            usageDisplay={usageDisplay}
+            onChangeDisplay={(mode) => void changeUsageDisplay(mode)}
+            onRefreshAll={manualRefreshBalances}
+            onRefreshEntry={refreshEntryBalance}
+            onGoSettings={() => setPage("settings")}
           />
         )}
         {page === "log" && (
