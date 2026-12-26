@@ -1118,7 +1118,7 @@ fn prepare(home: &Path, id: &str, source: &str, info: &ModelInfo) -> Outcome<Opt
         || info.default_model.trim().is_empty()
         || !info.available_models.contains(&info.default_model)
     {
-        return Err("迁移仅支持 openai ↔ halcyon，且需切换到已识别的目标模型".into());
+        return Err("源供应商与目标供应商须非空且不同，且需切换到已识别的目标模型".into());
     }
     let id = uuid::Uuid::parse_str(id)
         .map_err(|_| "任务标识无效")?
@@ -2098,13 +2098,29 @@ mod tests {
         assert_eq!(fs::read(&zst_path).unwrap(), compressed);
         assert!(!non_leaf.marker().exists());
 
-        // 拒绝历史 custom 迁移配对（custom -> halcyon 与 halcyon -> custom）
+        // 允许任意非空且不同的源/目标供应商迁移（如 custom -> halcyon、other-vendor -> halcyon）
         let legacy_src = fixture("custom", "halcyon");
-        let err = legacy_src.run("custom").unwrap_err();
-        assert!(err.contains("openai ↔ halcyon"), "unexpected error: {err}");
-        let reverse = fixture("halcyon", "custom");
-        let err = reverse.run("halcyon").unwrap_err();
-        assert!(err.contains("openai ↔ halcyon"), "unexpected error: {err}");
+        legacy_src.run("custom").unwrap();
+        assert_eq!(
+            read_row(&legacy_src.db(), &legacy_src.id).unwrap().provider,
+            "halcyon"
+        );
+        let other_vendor = fixture("other-vendor", "halcyon");
+        other_vendor.run("other-vendor").unwrap();
+        assert_eq!(
+            read_row(&other_vendor.db(), &other_vendor.id)
+                .unwrap()
+                .provider,
+            "halcyon"
+        );
+
+        // 拒绝同供应商迁移及空供应商
+        let same_provider = fixture("halcyon", "halcyon");
+        let err = same_provider.run("halcyon").unwrap_err();
+        assert!(err.contains("非空且不同"), "unexpected error: {err}");
+        let empty_src = fixture("custom", "halcyon");
+        let err = empty_src.run("  ").unwrap_err();
+        assert!(err.contains("非空且不同"), "unexpected error: {err}");
     }
 
     fn exercise_fast_repair_and_batch_snapshot() {

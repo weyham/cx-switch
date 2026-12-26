@@ -39,12 +39,11 @@ pub fn is_provider_model_compatible(provider: &str, model: &str) -> bool {
 }
 
 /// 判定跨供应商任务迁移与模型修复是否允许在 `(source, target)` 之间切换。
-/// 收敛边界仅允许 `openai ↔ halcyon`。
+/// 允许任意非空且不同的源/目标供应商迁移（具体安全边界由迁移预检与写入守卫保障）。
 pub fn is_supported_migration_pair(source: &str, target: &str) -> bool {
-    matches!(
-        (source, target),
-        ("openai", "halcyon") | ("halcyon", "openai")
-    )
+    let s = source.trim();
+    let t = target.trim();
+    !s.is_empty() && !t.is_empty() && s != t
 }
 /// 图片瘦身默认阈值（MB）：实测 Kimi 约 100 MB、GLM 约 80 MB（十进制）触发
 /// nginx 413，取 50 MB 对两家都有充分余量。
@@ -830,22 +829,29 @@ mod tests {
 
     #[test]
     fn migration_pair_allows_expected_transitions_and_rejects_others() {
-        for (src, dst) in [("openai", "halcyon"), ("halcyon", "openai")] {
+        for (src, dst) in [
+            ("openai", "halcyon"),
+            ("halcyon", "openai"),
+            ("custom", "halcyon"),
+            ("halcyon", "custom"),
+            ("openai", "custom"),
+            ("custom-a", "custom-b"),
+            ("unknown", "halcyon"),
+        ] {
             assert!(
                 is_supported_migration_pair(src, dst),
                 "expected {src} -> {dst} to be supported"
             );
         }
         for (src, dst) in [
-            ("openai", "custom"),
-            ("custom", "openai"),
-            ("custom", "halcyon"),
-            ("halcyon", "custom"),
             ("custom", "custom"),
             ("halcyon", "halcyon"),
             ("openai", "openai"),
-            ("unknown", "halcyon"),
-            ("custom", "unknown"),
+            ("", "halcyon"),
+            ("halcyon", ""),
+            ("   ", "openai"),
+            ("openai", "   "),
+            ("", ""),
         ] {
             assert!(
                 !is_supported_migration_pair(src, dst),

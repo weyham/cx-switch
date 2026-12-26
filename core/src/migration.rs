@@ -256,3 +256,302 @@ pub fn preview(home: &Path, input: &str, info: &ModelInfo) -> Result<MigrationPr
         migration_error,
     })
 }
+
+/// 目标迁移供应商的默认模型与候选清单（供任务中心与迁移对话框展示）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationTargetOptions {
+    pub target_provider: String,
+    pub default_model: Option<String>,
+    pub candidate_models: Vec<String>,
+    pub missing_key_warning: Option<String>,
+    pub source_note: String,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct TargetConfigToml {
+    model: Option<String>,
+    model_provider: Option<String>,
+    profile: Option<String>,
+    #[serde(default)]
+    profiles: std::collections::HashMap<String, TargetProfileToml>,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct TargetProfileToml {
+    model: Option<String>,
+    model_provider: Option<String>,
+}
+
+fn read_codex_target_config(codex_home: &Path) -> (String, Option<String>) {
+    let text = std::fs::read_to_string(codex_home.join("config.toml")).unwrap_or_default();
+    let cfg: TargetConfigToml =
+        toml::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
+    let mut provider = cfg.model_provider;
+    let mut model = cfg.model;
+    if let Some(profile) = cfg.profile.as_deref() {
+        if let Some(ov) = cfg.profiles.get(profile) {
+            provider = ov.model_provider.clone().or(provider);
+            model = ov.model.clone().or(model);
+        }
+    }
+    let provider = provider
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "openai".to_string());
+    let model = model
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    (provider, model)
+}
+
+fn read_models_cache_candidates(codex_home: &Path, target_provider: &str) -> Vec<String> {
+    let Ok(bytes) = std::fs::read(codex_home.join("models_cache.json")) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return Vec::new();
+    };
+    let items: Option<(&[Value], &str)> = val
+        .get("models")
+        .and_then(Value::as_array)
+        .map(|a| (a.as_slice(), "slug"))
+        .or_else(|| {
+            val.get("data")
+                .and_then(Value::as_array)
+                .map(|a| (a.as_slice(), "id"))
+        })
+        .or_else(|| val.as_array().map(|a| (a.as_slice(), "slug")));
+    let Some((items, field)) = items else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in items {
+        let Some(slug) = item
+            .get(field)
+            .or_else(|| item.get("slug"))
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if crate::config::is_provider_model_compatible(target_provider, slug)
+            && seen.insert(slug.to_string())
+        {
+            out.push(slug.to_string());
+        }
+    }
+    out
+}
+
+/// 按当前 Codex 活跃供应商解析默认迁移目标模型与候选列表。
+pub fn resolve_migration_target_options(
+    codex_home: &Path,
+    resolved: &crate::config::ResolvedConfig,
+    secrets: &crate::secrets::SecretsStore,
+) -> MigrationTargetOptions {
+    let (target_provider, config_model) = read_codex_target_config(codex_home);
+    if target_provider == crate::config::HALCYON_PROVIDER_ID {
+        let mut candidate_models = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut first_with_key: Option<String> = None;
+        for route in resolved.routes.iter().filter(|r| r.enabled) {
+            if route.models.is_empty() {
+                continue;
+            }
+            let has_key = secrets
+                .get_plaintext(&route.name)
+                .ok()
+                .flatten()
+                .is_some_and(|k| !k.trim().is_empty());
+            for model in &route.models {
+                let id = crate::config::format_aggregated_model(&route.name, &model.id);
+                if seen.insert(id.clone()) {
+                    if has_key && first_with_key.is_none() {
+                        first_with_key = Some(id.clone());
+                    }
+                    candidate_models.push(id);
+                }
+            }
+        }
+        if let Some(default_model) = first_with_key {
+            return MigrationTargetOptions {
+                target_provider,
+                default_model: Some(default_model),
+                candidate_models,
+                missing_key_warning: None,
+                source_note: "按入口顺序优先选择已配置 API Key 的首个模型".to_string(),
+            };
+        }
+        if let Some(fallback) = candidate_models.first().cloned() {
+            return MigrationTargetOptions {
+                target_provider,
+                default_model: Some(fallback),
+                candidate_models,
+                missing_key_warning: Some(
+                    "所有已启用入口均未配置 API Key，请先配置或核对目标模型".to_string(),
+                ),
+                source_note: "当前无已配置 API Key 的入口，暂按入口顺序回退首个启用模型"
+                    .to_string(),
+            };
+        }
+        return MigrationTargetOptions {
+            target_provider,
+            default_model: None,
+            candidate_models,
+            missing_key_warning: Some("尚无可用聚合模型，请先启用入口并添加模型".to_string()),
+            source_note: "未检测到任何已启用入口的聚合模型".to_string(),
+        };
+    }
+
+    let default_model =
+        config_model.filter(|m| crate::config::is_provider_model_compatible(&target_provider, m));
+    let mut candidate_models = read_models_cache_candidates(codex_home, &target_provider);
+    if let Some(ref model) = default_model {
+        if !candidate_models.iter().any(|c| c == model) {
+            candidate_models.insert(0, model.clone());
+        }
+    }
+    let source_note = if default_model.is_some() {
+        "默认沿用 config.toml 中与目标供应商兼容的模型".to_string()
+    } else {
+        "config.toml 当前模型与目标供应商不兼容，请手动选择目标模型".to_string()
+    };
+    MigrationTargetOptions {
+        target_provider,
+        default_model,
+        candidate_models,
+        missing_key_warning: None,
+        source_note,
+    }
+}
+
+#[cfg(test)]
+mod target_options_tests {
+    use super::*;
+    use crate::config::{Config, EntryModel, ResolvedConfig, UpstreamEntry};
+    use crate::secrets::SecretsStore;
+    use crate::test_util::TempWorkDir;
+    use std::collections::BTreeMap;
+
+    fn sample_resolved(entries_spec: &[(&str, bool, &[&str])]) -> ResolvedConfig {
+        let mut entries = BTreeMap::new();
+        let mut entry_order = Vec::new();
+        for (key, enabled, models) in entries_spec {
+            entry_order.push((*key).to_string());
+            entries.insert(
+                (*key).to_string(),
+                UpstreamEntry {
+                    display_name: (*key).to_string(),
+                    enabled: *enabled,
+                    upstream: format!("https://{key}.example.invalid/v1"),
+                    models: models
+                        .iter()
+                        .map(|m| EntryModel {
+                            id: (*m).to_string(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+            );
+        }
+        ResolvedConfig::try_from(Config {
+            entries,
+            entry_order,
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn halcyon_target_prefers_first_enabled_route_with_api_key() {
+        let dir = TempWorkDir::new("mig-opt-key");
+        std::fs::create_dir_all(&*dir).unwrap();
+        std::fs::write(dir.join("config.toml"), "model_provider = \"halcyon\"\n").unwrap();
+        let resolved = sample_resolved(&[
+            ("first", true, &["model-a"]),
+            ("second", true, &["model-b", "model-c"]),
+        ]);
+        let mut secrets = SecretsStore::empty(dir.join("secrets.json"));
+        secrets.set("second", "sk-synthetic-demo-0001").unwrap();
+
+        let opts = resolve_migration_target_options(&dir, &resolved, &secrets);
+        assert_eq!(opts.target_provider, "halcyon");
+        assert_eq!(opts.default_model.as_deref(), Some("hcy-second/model-b"));
+        assert_eq!(
+            opts.candidate_models,
+            vec![
+                "hcy-first/model-a",
+                "hcy-second/model-b",
+                "hcy-second/model-c"
+            ]
+        );
+        assert!(opts.missing_key_warning.is_none());
+    }
+
+    #[test]
+    fn halcyon_target_without_keys_falls_back_with_warning() {
+        let dir = TempWorkDir::new("mig-opt-nokey");
+        std::fs::create_dir_all(&*dir).unwrap();
+        std::fs::write(dir.join("config.toml"), "model_provider = \"halcyon\"\n").unwrap();
+        let resolved = sample_resolved(&[("alpha", true, &["m1"]), ("beta", true, &["m2"])]);
+        let secrets = SecretsStore::empty(dir.join("secrets.json"));
+
+        let opts = resolve_migration_target_options(&dir, &resolved, &secrets);
+        assert_eq!(opts.default_model.as_deref(), Some("hcy-alpha/m1"));
+        assert!(opts.missing_key_warning.is_some());
+    }
+
+    #[test]
+    fn non_halcyon_target_reads_compatible_model_and_cache() {
+        let dir = TempWorkDir::new("mig-opt-openai");
+        std::fs::create_dir_all(&*dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "model_provider = \"openai\"\nmodel = \"gpt-5\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("models_cache.json"),
+            r#"{"models":[{"slug":"gpt-5"},{"slug":"gpt-5-mini"},{"slug":"hcy-bad/m"}]}"#,
+        )
+        .unwrap();
+        let resolved = sample_resolved(&[]);
+        let secrets = SecretsStore::empty(dir.join("secrets.json"));
+
+        let opts = resolve_migration_target_options(&dir, &resolved, &secrets);
+        assert_eq!(opts.target_provider, "openai");
+        assert_eq!(opts.default_model.as_deref(), Some("gpt-5"));
+        assert_eq!(opts.candidate_models, vec!["gpt-5", "gpt-5-mini"]);
+        assert!(opts.missing_key_warning.is_none());
+    }
+
+    #[test]
+    fn non_halcyon_target_rejects_hcy_model_and_degrades_on_bad_cache() {
+        let dir = TempWorkDir::new("mig-opt-badcache");
+        std::fs::create_dir_all(&*dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "model_provider = \"custom\"\nmodel = \"hcy-alpha/m1\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("models_cache.json"), "{not-valid-json").unwrap();
+        let resolved = sample_resolved(&[]);
+        let secrets = SecretsStore::empty(dir.join("secrets.json"));
+
+        let opts = resolve_migration_target_options(&dir, &resolved, &secrets);
+        assert_eq!(opts.target_provider, "custom");
+        assert_eq!(opts.default_model, None);
+        assert!(opts.candidate_models.is_empty());
+
+        // 缺失 cache 文件同样安全降级
+        std::fs::remove_file(dir.join("models_cache.json")).unwrap();
+        let opts2 = resolve_migration_target_options(&dir, &resolved, &secrets);
+        assert_eq!(opts2.default_model, None);
+        assert!(opts2.candidate_models.is_empty());
+    }
+}
