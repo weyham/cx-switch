@@ -525,6 +525,7 @@ export default function RepairPage({
   const [backupBeforeDelete, setBackupBeforeDelete] = useState(false);
   const [showQueuePanel, setShowQueuePanel] = useState(true);
   const [showBackupPanel, setShowBackupPanel] = useState(false);
+  const selectAllRef = useRef<HTMLInputElement>(null);
 
   // ---------- 任务详情抽屉 ----------
   const [detailOpenId, setDetailOpenId] = useState<string | null>(null);
@@ -800,9 +801,33 @@ export default function RepairPage({
     ),
   ];
   const anyCheckedCount = filteredRows.filter(isRowChecked).length;
+  const someChecked = anyCheckedCount > 0 && anyCheckedCount < filteredRows.length;
+  const repairSomeChecked = selected.size > 0 && selected.size < selectableIds.size;
+  const isAllVisuallyChecked = selectableIds.size > 0 && filteredRows.every((r) => !r.fromInventory)
+    ? allRepairableChecked
+    : allChecked;
+  const isIndeterminate = selectableIds.size > 0 && filteredRows.every((r) => !r.fromInventory)
+    ? repairSomeChecked
+    : someChecked;
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = isIndeterminate;
+    }
+  }, [isIndeterminate]);
+
   const deleteTargets = (inventory ?? []).filter((t) => deleteTargetIds?.includes(t.threadId));
   const previewing = preview === "loading";
   const codexDisabledTitle = codexRunning ? "Codex 运行中，请先完全退出 Codex" : undefined;
+  const archiveMode = viewTab === "archived" ? "unarchive" : "archive";
+  const archiveLabel = archiveMode === "unarchive" ? "取消归档" : "归档";
+  const repairDisabledTitle =
+    selectableIds.size === 0
+      ? "请先运行深度诊断并勾选可修复项"
+      : selected.size === 0
+        ? "请先勾选可修复或可迁移的任务"
+        : undefined;
+  const mgmtDisabledTitle = codexDisabledTitle ?? (manageSelectedIds.length === 0 ? "请先勾选任务" : undefined);
 
   return (
     <div className="page-body tc-page">
@@ -924,7 +949,10 @@ export default function RepairPage({
               </button>
             ))}
           </div>
-          <label className="inline-check compact-toggle">
+          <label
+            className="inline-check compact-toggle tc-guardian-toggle"
+            title="显示 Codex 后台自动安全审查子线程（guardian_review），默认隐藏，非普通对话"
+          >
             <input
               type="checkbox"
               aria-label="显示自动审查"
@@ -932,6 +960,7 @@ export default function RepairPage({
               onChange={(e) => setShowGuardian(e.target.checked)}
             />
             <span>显示自动审查</span>
+            <span className="tc-help-icon" aria-hidden="true">ⓘ</span>
           </label>
           <div className="tc-toolbar-right">
             <button disabled={invLoading} onClick={() => void loadInventory()}>
@@ -1015,73 +1044,68 @@ export default function RepairPage({
           </div>
         )}
 
-        {(anyCheckedCount > 0 || selectableIds.size > 0 || (tasks !== null && tasks.length > 0)) && (
-          <div className="tc-batch-bar">
-            <label className="repair-check">
-              <input
-                type="checkbox"
-                aria-label="全选"
-                checked={selectableIds.size > 0 ? allRepairableChecked : allChecked}
-                disabled={busy}
-                onChange={() => {
-                  if (selectableIds.size > 0) onToggleAll();
-                  else {
-                    const mgmtIds = filteredRows.filter((r) => r.fromInventory).map((r) => r.threadId);
-                    setInvSelected(allChecked ? [] : mgmtIds);
-                  }
-                }}
-              />
-              <span>
-                全选
-                {selected.size > 0 && ` · 可修复已选 ${selected.size} / ${selectableIds.size}`}
-                {manageSelectedIds.length > 0 && selected.size === 0 && ` · 已选 ${manageSelectedIds.length} 项`}
+        {filteredRows.length > 0 && (
+          <div className={`tc-batch-bar ${anyCheckedCount > 0 ? "has-selection" : ""}`}>
+            <label className="tc-select-all">
+              <span className="tc-check-slot">
+                <input
+                  ref={selectAllRef}
+                  type="checkbox"
+                  aria-label="全选"
+                  checked={isAllVisuallyChecked}
+                  disabled={busy}
+                  onChange={() => {
+                    if (selectableIds.size > 0) {
+                      onToggleAll();
+                    }
+                    const mgmtIds = filteredRows
+                      .filter((r) => r.fromInventory && !selectableIds.has(r.threadId))
+                      .map((r) => r.threadId);
+                    if (mgmtIds.length > 0) {
+                      setInvSelected(isAllVisuallyChecked ? [] : mgmtIds);
+                    }
+                  }}
+                />
+              </span>
+              <span className="tc-select-summary">
+                {anyCheckedCount > 0
+                  ? `已选 ${anyCheckedCount} / ${filteredRows.length}`
+                  : `全选 (${filteredRows.length})`}
+                {selectableIds.size > 0 ? ` · 可修复 ${selectableIds.size}` : ""}
               </span>
             </label>
             <div className="tc-batch-actions">
-              {(selectableIds.size > 0 || (tasks !== null && tasks.length > 0)) && (
-                <button
-                  className="primary"
-                  disabled={repairUnavailable || selected.size === 0}
-                  aria-haspopup={migrationCount > 0 ? "dialog" : undefined}
-                  onClick={onRepair}
-                >
-                  {migrationCount > 0
-                    ? `提交所选（含 ${migrationCount} 个迁移）`
-                    : codexRunning
-                      ? `排队修复所选 (${selected.size})`
-                      : `修复所选 (${selected.size})`}
-                </button>
-              )}
-              {manageSelectedIds.length > 0 && (
-                <>
-                  <button onClick={() => void handleExportReport("json")}>导出报告</button>
-                  <button
-                    disabled={actionBusy || codexRunning}
-                    title={codexDisabledTitle}
-                    onClick={() => void runManageAction("archive", manageSelectedIds)}
-                  >
-                    批量归档
-                  </button>
-                  <button
-                    disabled={actionBusy || codexRunning}
-                    title={codexDisabledTitle}
-                    onClick={() => void runManageAction("unarchive", manageSelectedIds)}
-                  >
-                    批量取消归档
-                  </button>
-                  <button
-                    className="danger-outline"
-                    disabled={actionBusy || codexRunning}
-                    title={codexDisabledTitle}
-                    onClick={() => {
-                      setBackupBeforeDelete(false);
-                      setDeleteTargetIds(manageSelectedIds);
-                    }}
-                  >
-                    批量删除
-                  </button>
-                </>
-              )}
+              <button
+                className={selected.size > 0 ? "primary" : "secondary-subtle"}
+                disabled={repairUnavailable || selected.size === 0}
+                title={repairDisabledTitle}
+                aria-haspopup={migrationCount > 0 ? "dialog" : undefined}
+                onClick={onRepair}
+              >
+                {migrationCount > 0
+                  ? `提交所选（含 ${migrationCount} 个迁移）`
+                  : codexRunning
+                    ? `排队修复所选 (${selected.size})`
+                    : `修复所选 (${selected.size})`}
+              </button>
+              <button
+                disabled={actionBusy || codexRunning || manageSelectedIds.length === 0}
+                title={mgmtDisabledTitle}
+                onClick={() => void runManageAction(archiveMode, manageSelectedIds)}
+              >
+                {archiveLabel}
+              </button>
+              <button
+                className="danger-outline"
+                disabled={actionBusy || codexRunning || manageSelectedIds.length === 0}
+                title={mgmtDisabledTitle}
+                onClick={() => {
+                  setBackupBeforeDelete(false);
+                  setDeleteTargetIds(manageSelectedIds);
+                }}
+              >
+                删除
+              </button>
             </div>
           </div>
         )}
@@ -1101,12 +1125,14 @@ export default function RepairPage({
               return (
                 <div className="tc-group" key={g.project}>
                   <div className="tc-group-head">
-                    <input
-                      type="checkbox"
-                      aria-label={`全选项目 ${g.project}`}
-                      checked={allInGroup}
-                      onChange={() => toggleGroup(g.rows)}
-                    />
+                    <span className="tc-check-slot">
+                      <input
+                        type="checkbox"
+                        aria-label={`全选项目 ${g.project}`}
+                        checked={allInGroup}
+                        onChange={() => toggleGroup(g.rows)}
+                      />
+                    </span>
                     <button
                       className="tc-group-toggle"
                       onClick={() =>
@@ -1135,15 +1161,17 @@ export default function RepairPage({
                           busy || (!selectableIds.has(r.threadId) && !r.fromInventory);
                         return (
                           <div className="tc-row" key={r.threadId}>
-                            {!queued && (
-                              <input
-                                type="checkbox"
-                                aria-label={r.title ?? shortThreadId(r.threadId)}
-                                checked={isRowChecked(r)}
-                                disabled={checkboxDisabled || !canCheck}
-                                onChange={() => toggleRow(r)}
-                              />
-                            )}
+                            <span className="tc-check-slot">
+                              {!queued && (
+                                <input
+                                  type="checkbox"
+                                  aria-label={r.title ?? shortThreadId(r.threadId)}
+                                  checked={isRowChecked(r)}
+                                  disabled={checkboxDisabled || !canCheck}
+                                  onChange={() => toggleRow(r)}
+                                />
+                              )}
+                            </span>
                             <div
                               className="tc-row-main"
                               onClick={() => {
