@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use tauri::{
     image::Image,
-    menu::{CheckMenuItemBuilder, ContextMenu, MenuBuilder, MenuItemBuilder},
+    menu::{CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, Wry,
 };
@@ -24,6 +24,15 @@ static PENDING_STATS_MENU: AtomicU32 = AtomicU32::new(0);
 static LAST_DOUBLE_CLICK: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
 const DOUBLE_CLICK_SUPPRESS: Duration = Duration::from_millis(1000);
+
+/// 任务栏上方的无边框用量浮窗（左键单击托盘弹出，失焦/Esc 收起）。
+const POPOVER_WINDOW_LABEL: &str = "usage-popover";
+const POPOVER_WIDTH: f64 = 340.0;
+const POPOVER_HEIGHT: f64 = 440.0;
+const POPOVER_FOCUS_DEBOUNCE: Duration = Duration::from_millis(150);
+
+/// 最近一次弹出浮窗的时刻，避免单击托盘本身引起的失焦抖动瞬关浮窗。
+static LAST_POPOVER_SHOWN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
 /// 任务栏上方的队列修复进度卡片（独立无边框窗口）。
 /// 用户反馈：托盘 tooltip 里的 x/N 太不显眼，需要一眼能看到进度条。
@@ -50,18 +59,18 @@ fn schedule_stats_menu(app: AppHandle) {
     let gen = PENDING_STATS_MENU.fetch_add(1, Ordering::SeqCst) + 1;
     // Windows 默认双击间隔 500ms（GetDoubleClickTime 在 windows crate 0.62 未导出，
     // 用系统默认值 + 余量即可覆盖绝大多数用户设置）。
-    let wait = 530;
+    let wait = 260;
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(wait));
         if PENDING_STATS_MENU.load(Ordering::SeqCst) == gen {
-            show_stats_menu(&app);
+            toggle_usage_popover(&app);
         }
     });
 }
 
 #[cfg(not(windows))]
 fn schedule_stats_menu(app: AppHandle) {
-    show_stats_menu(&app);
+    toggle_usage_popover(&app);
 }
 
 #[cfg(windows)]
@@ -95,9 +104,6 @@ struct IconState {
 static LAST_ICON: Mutex<Option<IconState>> = Mutex::new(None);
 /// "开机启动"勾选项的句柄（随每次菜单重建指向新项）。
 static AUTOSTART_ITEM: Mutex<Option<tauri::menu::CheckMenuItem<Wry>>> = Mutex::new(None);
-
-/// 托盘用量区每路由最多显示的行数（内置模板上限：5h/7d/30d 三档）。
-const MAX_USAGE_ROWS: usize = 3;
 
 /// 主线程（GUI/事件循环）的 Win32 线程 id，setup 时捕获；菜单打开检测用。
 #[cfg(target_os = "windows")]
@@ -206,41 +212,124 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
-/// 左键：在光标处主动弹出统计菜单（统计栏 + 用量区，快照）。
-///
-/// 宿主用隐藏的主窗口——和 tray-icon 自己拿隐藏窗口当宿主同一套路。
-/// muda 的 popup 是同步 TrackPopupMenu，菜单对象在这次调用期间一直存活。
-fn show_stats_menu(app: &AppHandle) {
-    let Some(webview_window) = app.get_webview_window("main") else {
-        log::error!("找不到主窗口，无法弹出统计菜单");
-        return;
-    };
-    let window = AsRef::<tauri::Webview<Wry>>::as_ref(&webview_window).window();
-    match build_stats_menu(app) {
-        Ok(menu) => {
-            if let Err(error) = menu.popup(window) {
-                log::error!("统计菜单弹出失败：{error}");
+/// 创建常驻隐藏的无边框用量浮窗（左键单击托盘弹出，失焦 / Esc 自动收起）。
+pub fn setup_usage_popover(app: &AppHandle) -> tauri::Result<()> {
+    let builder = tauri::WebviewWindowBuilder::new(
+        app,
+        POPOVER_WINDOW_LABEL,
+        tauri::WebviewUrl::App("usage-popover.html".into()),
+    )
+    .title("Codex Switch 用量")
+    .inner_size(POPOVER_WIDTH, POPOVER_HEIGHT)
+    .decorations(false)
+    .resizable(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .shadow(false)
+    .focused(false)
+    .visible(false);
+    #[cfg(windows)]
+    let builder = builder.transparent(true);
+    let win = builder.build()?;
+    let win_for_events = win.clone();
+    win.on_window_event(move |event| {
+        if let tauri::WindowEvent::Focused(false) = event {
+            let just_shown = LAST_POPOVER_SHOWN
+                .lock()
+                .unwrap()
+                .is_some_and(|t| t.elapsed() < POPOVER_FOCUS_DEBOUNCE);
+            if !just_shown {
+                let _ = win_for_events.hide();
             }
         }
-        Err(error) => log::error!("统计菜单构建失败：{error}"),
+    });
+    Ok(())
+}
+
+/// 按光标所在显示器工作区计算浮窗位置（兼容任务栏在底/顶/左/右及高 DPI，防止越界）。
+fn place_usage_popover(app: &AppHandle, win: &tauri::WebviewWindow) {
+    let cursor = app.cursor_position().ok();
+    let monitor = app
+        .available_monitors()
+        .ok()
+        .and_then(|list| {
+            if let Some(pos) = cursor {
+                list.into_iter().find(|m| {
+                    let mp = m.position();
+                    let ms = m.size();
+                    pos.x >= mp.x as f64
+                        && pos.x < (mp.x + ms.width as i32) as f64
+                        && pos.y >= mp.y as f64
+                        && pos.y < (mp.y + ms.height as i32) as f64
+                })
+            } else {
+                None
+            }
+        })
+        .or_else(|| win.primary_monitor().ok().flatten());
+    let Some(monitor) = monitor else {
+        return;
+    };
+    let area = monitor.work_area();
+    let scale = monitor.scale_factor();
+    let w = (POPOVER_WIDTH * scale).round() as i32;
+    let h = (POPOVER_HEIGHT * scale).round() as i32;
+    let margin = (8.0 * scale).round() as i32;
+
+    let min_x = area.position.x + margin;
+    let max_x = area.position.x + area.size.width as i32 - w - margin;
+    let min_y = area.position.y + margin;
+    let max_y = area.position.y + area.size.height as i32 - h - margin;
+
+    let (raw_x, raw_y) = if let Some(pos) = cursor {
+        let cx = pos.x.round() as i32;
+        let cy = pos.y.round() as i32;
+        let x = cx - w / 2;
+        let y = if cy > area.position.y + area.size.height as i32 / 2 {
+            // 光标在下半屏（任务栏在底）：浮窗贴着光标/工作区底部上方
+            (cy - h - margin).min(max_y)
+        } else {
+            // 光标在上半屏（任务栏在顶）：浮窗贴着工作区顶部下方
+            (cy + margin).max(min_y)
+        };
+        (x, y)
+    } else {
+        (max_x, max_y)
+    };
+
+    let x = if max_x >= min_x {
+        raw_x.clamp(min_x, max_x)
+    } else {
+        area.position.x
+    };
+    let y = if max_y >= min_y {
+        raw_y.clamp(min_y, max_y)
+    } else {
+        area.position.y
+    };
+    let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
+}
+
+pub fn hide_usage_popover(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(POPOVER_WINDOW_LABEL) {
+        let _ = win.hide();
     }
 }
 
-/// 左键菜单：统计栏 + 分隔 + 用量区。展示型行一律禁用。
-fn build_stats_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<Wry>> {
-    let state = app.state::<crate::ShimState>();
-    let stats = stats_text(&state);
-    let stats_item = MenuItemBuilder::with_id("stats", stats)
-        .enabled(false)
-        .build(app)?;
-    let mut builder = MenuBuilder::new(app).item(&stats_item).separator();
-    for (index, line) in usage_lines(&state).iter().enumerate() {
-        let item = MenuItemBuilder::with_id(format!("usage-{index}"), line)
-            .enabled(false)
-            .build(app)?;
-        builder = builder.item(&item);
+pub fn toggle_usage_popover(app: &AppHandle) {
+    let Some(win) = app.get_webview_window(POPOVER_WINDOW_LABEL) else {
+        log::error!("找不到用量浮窗窗口");
+        return;
+    };
+    if win.is_visible().unwrap_or(false) {
+        let _ = win.hide();
+        return;
     }
-    builder.build()
+    place_usage_popover(app, &win);
+    *LAST_POPOVER_SHOWN.lock().unwrap() = Some(std::time::Instant::now());
+    let _ = win.show();
+    let _ = win.set_focus();
+    let _ = app.emit("usage-popover-opened", ());
 }
 
 /// 右键菜单：版本信息 + 可点击操作项。挂到托盘由系统弹出。
@@ -291,78 +380,6 @@ pub fn refresh_actions_menu(app: &AppHandle) {
         }
         Err(error) => log::error!("托盘右键菜单构建失败：{error}"),
     }
-}
-
-/// 左键菜单顶行的统计（点击那一刻的值）。
-fn stats_text(state: &crate::ShimState) -> String {
-    let server = state.server.lock().unwrap();
-    match server.as_ref() {
-        Some(handle) => {
-            let snap = handle.stats().snapshot();
-            let requests = snap["requests"].as_u64().unwrap_or(0);
-            let rewritten = snap["rewritten_requests"].as_u64().unwrap_or(0);
-            let errors = snap["upstream_errors"].as_u64().unwrap_or(0);
-            format!("请求 {requests} · 改写 {rewritten} · 上游错误 {errors}")
-        }
-        None => "请求 - · 改写 - · 上游错误 -".to_string(),
-    }
-}
-
-/// 用量区文本行：只含「本次启动以来有流量的入口」（Stats.entry_stats）。
-/// 每入口一个标题行 + 至多 MAX_USAGE_ROWS 个数据行；行数由解析结果驱动，
-/// 无月度档则没有该行。余额型显示 `余额: ¥12.34`。
-/// 标题行带上数据年龄（`用量快照 · ds · 3 分钟前`），免得把几分钟前的快照当现值看。
-fn usage_lines(state: &crate::ShimState) -> Vec<String> {
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    let activity: std::collections::HashSet<String> = state
-        .server
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|handle| {
-            handle.stats().snapshot()["entry_stats"]
-                .as_object()
-                .map(|map| {
-                    map.iter()
-                        .filter(|(_, st)| st["last_request_ms"].as_u64().unwrap_or(0) > 0)
-                        .map(|(k, _)| k.clone())
-                        .collect()
-                })
-                .unwrap_or_default()
-        })
-        .unwrap_or_default();
-    let balances = state.balance_rows.lock().unwrap();
-    let routes = state.routes.lock().unwrap();
-    let mut lines = Vec::new();
-    for route in routes.iter() {
-        if !activity.contains(&route.name) {
-            continue;
-        }
-        let entry = balances.get(&route.name);
-        let age = entry
-            .and_then(|e| e.fetched_at_ms)
-            .map(|fetched_at| halcyon_core::balance::fetched_age_text(now_ms, fetched_at));
-        lines.push(match age {
-            Some(age) => format!("用量快照 · {} · {age}", route.name),
-            None => format!("用量快照 · {}", route.name),
-        });
-        match entry {
-            Some(entry) if entry.status == "ok" && !entry.rows.is_empty() => {
-                for row in entry.rows.iter().take(MAX_USAGE_ROWS) {
-                    lines.push(halcyon_core::balance::tray_row_text(row, now_ms));
-                }
-            }
-            Some(entry) => lines.push(entry.status.clone()),
-            None => lines.push("用量查询中…".to_string()),
-        }
-    }
-    if lines.is_empty() {
-        lines.push("用量快照：暂无流量经过".to_string());
-    }
-    lines
 }
 
 /// 创建进度卡片窗口（启动时创建、常驻隐藏；只在自动修复期间显示）。
@@ -602,8 +619,9 @@ pub fn refresh_loop(app: AppHandle) {
     }
 }
 
-/// 显示并聚焦设置窗口（主窗口）。
+/// 显示并聚焦设置窗口（主窗口），同时收起用量浮窗。
 pub fn show_settings_window(app: &AppHandle) {
+    hide_usage_popover(app);
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
         let _ = w.show();

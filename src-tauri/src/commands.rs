@@ -1240,3 +1240,15 @@ pub async fn export_tasks_report(
     .await
     .map_err(|e| format!("导出任务报告失败：{e}"))?
 }
+
+/// 打开并聚焦主面板窗口（同时收起左键用量浮窗）。
+#[tauri::command]
+pub fn open_main_panel(app: AppHandle) {
+    crate::tray::show_settings_window(&app);
+}
+
+/// 隐藏左键托盘用量浮窗。
+#[tauri::command]
+pub fn hide_usage_popover(app: AppHandle) {
+    crate::tray::hide_usage_popover(&app);
+}

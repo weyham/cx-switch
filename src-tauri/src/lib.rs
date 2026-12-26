@@ -346,6 +346,7 @@ pub fn run() {
             }
             tray::setup_tray(app)?;
             tray::setup_progress_window(app.handle())?;
+            tray::setup_usage_popover(app.handle())?;
             start_server(app.handle());
             write_readiness_if_requested(app.handle());
             cleanup_completed_update();
@@ -406,6 +407,8 @@ pub fn run() {
             commands::manage_codex_tasks,
             commands::open_task_folder,
             commands::export_tasks_report,
+            commands::open_main_panel,
+            commands::hide_usage_popover,
         ])
         .on_window_event(|window, event| {
             // 托盘应用惯例：关闭主窗口 = 隐藏到托盘，而不是退出
