@@ -135,6 +135,7 @@ fn regression_deepseek_balance_cny() {
             pct: None,
             reset: None,
             reset_at_ms: None,
+            window_secs: None,
             detail: Some("¥110.00".to_string())
         }]
     );
@@ -167,23 +168,25 @@ fn regression_kimi_production_shape() {
         rows,
         vec![
             QuotaRow {
-                label: "5h".to_string(),
+                label: "5h 额度".to_string(),
                 pct: Some(21),
                 reset: Some("2026-09-20 22:11".to_string()),
                 reset_at_ms: Some(1789942313000),
+                window_secs: Some(18_000),
                 detail: Some("21/100".to_string()),
             },
             QuotaRow {
-                label: "周".to_string(),
+                label: "周额度".to_string(),
                 pct: Some(35),
                 reset: Some("2026-09-26 15:11".to_string()),
                 reset_at_ms: Some(1790435513000),
+                window_secs: Some(604_800),
                 detail: Some("35/100".to_string()),
             },
         ]
     );
     let s = summary_row(&rows).unwrap();
-    assert_eq!(s.label, "周", "摘要取用量最高档");
+    assert_eq!(s.label, "周额度", "摘要取用量最高档");
 }
 
 #[test]
@@ -223,9 +226,11 @@ fn regression_glm_quota() {
     assert_eq!(rows[0].label, "5h 额度");
     assert_eq!(rows[0].pct, Some(0));
     assert_eq!(rows[0].reset, None);
+    assert_eq!(rows[0].window_secs, Some(18_000));
     assert_eq!(rows[0].detail, None);
     assert_eq!(rows[1].label, "周额度");
     assert_eq!(rows[1].pct, Some(23));
+    assert_eq!(rows[1].window_secs, Some(604_800));
     assert!(
         rows[1]
             .reset
@@ -236,6 +241,7 @@ fn regression_glm_quota() {
     );
     assert_eq!(rows[2].label, "MCP 月额度");
     assert_eq!(rows[2].pct, Some(0));
+    assert_eq!(rows[2].window_secs, Some(2_592_000));
     assert_eq!(rows[2].detail.as_deref(), Some("0/4k"));
     assert!(
         rows[2]
@@ -550,11 +556,58 @@ fn validate_custom_rejects_bad_specs() {
 
 #[test]
 fn tray_label_compacts_week_and_month_only() {
+    assert_eq!(tray_label("5h 额度"), "5h");
     assert_eq!(tray_label("周"), "7d");
+    assert_eq!(tray_label("周额度"), "7d");
+    assert_eq!(tray_label("月总额度"), "月总");
+    assert_eq!(tray_label("月编程额度"), "月编程");
     assert_eq!(tray_label("月"), "30d");
     assert_eq!(tray_label("5h"), "5h");
     assert_eq!(tray_label("余额"), "余额");
     assert_eq!(tray_label("MCP"), "MCP");
+}
+
+#[test]
+fn kimi_four_tier_order_and_window_secs() {
+    let body = json!({
+        "usages": {
+            "limit_month_code": {"reset_time": "2026-10-01T00:00:00Z", "used_ratio": 0.42},
+            "limit_7d": {"reset_time": "2026-09-26T00:00:00Z", "used_ratio": 0.35},
+            "limit_month_total": {"reset_time": "2026-10-01T00:00:00Z", "used_ratio": 0.58},
+            "limit_5h": {"reset_time": "2026-09-20T12:00:00Z", "used_ratio": 0.12}
+        }
+    });
+    let rows = parse(Provider::Kimi, &body).unwrap();
+    let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(labels, vec!["5h 额度", "周额度", "月总额度", "月编程额度"]);
+    let windows: Vec<Option<u64>> = rows.iter().map(|r| r.window_secs).collect();
+    assert_eq!(
+        windows,
+        vec![
+            Some(18_000),
+            Some(604_800),
+            Some(2_592_000),
+            Some(2_592_000)
+        ]
+    );
+}
+
+#[test]
+fn route_balance_kind_distinguishes_balance_and_plan() {
+    let ds = route("https://api.deepseek.com/v1");
+    assert_eq!(route_balance_kind(&ds, &[]), "balance");
+    let kimi = route("https://api.kimi.com/coding/v1");
+    assert_eq!(route_balance_kind(&kimi, &[]), "plan");
+    let custom_balance = vec![QuotaRow {
+        label: "余额".to_string(),
+        pct: None,
+        reset: None,
+        reset_at_ms: None,
+        window_secs: None,
+        detail: Some("$10.00".to_string()),
+    }];
+    let generic = route("https://relay.example.invalid/v1");
+    assert_eq!(route_balance_kind(&generic, &custom_balance), "balance");
 }
 
 #[test]
@@ -597,6 +650,7 @@ fn tray_row_text_quota_balance_and_label_only() {
         pct: Some(60),
         reset: None,
         reset_at_ms: Some(now + 1540 * 60_000),
+        window_secs: Some(604_800),
         detail: Some("35/100".to_string()),
     };
     assert_eq!(tray_row_text(&quota, now), "7d: 60% ⌛1d1h40m");
@@ -606,6 +660,7 @@ fn tray_row_text_quota_balance_and_label_only() {
         pct: None,
         reset: None,
         reset_at_ms: None,
+        window_secs: None,
         detail: Some("¥12.34".to_string()),
     };
     assert_eq!(tray_row_text(&balance, now), "余额: ¥12.34");
@@ -615,6 +670,7 @@ fn tray_row_text_quota_balance_and_label_only() {
         pct: None,
         reset: None,
         reset_at_ms: None,
+        window_secs: None,
         detail: None,
     };
     assert_eq!(tray_row_text(&bare, now), "MCP");

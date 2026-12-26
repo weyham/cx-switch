@@ -405,6 +405,32 @@ impl fmt::Display for AggregatedError {
 
 impl std::error::Error for AggregatedError {}
 
+/// 用量展示口径：已用百分比（`used`）或剩余百分比（`left`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UsageDisplay {
+    #[default]
+    Used,
+    Left,
+}
+
+impl UsageDisplay {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Used => "used",
+            Self::Left => "left",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "used" => Some(Self::Used),
+            "left" => Some(Self::Left),
+            _ => None,
+        }
+    }
+}
+
 /// 配置文件。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -424,6 +450,9 @@ pub struct Config {
     pub image_slim_threshold_mb: u64,
     /// 图片瘦身时保留最近 N 张不替换。
     pub image_slim_keep_recent: usize,
+    /// 全局用量展示口径（缺省 `used`，兼容旧版配置）。
+    #[serde(default)]
+    pub usage_display: UsageDisplay,
 }
 
 impl Default for Config {
@@ -438,6 +467,7 @@ impl Default for Config {
             orphan_header: true,
             image_slim_threshold_mb: DEFAULT_IMAGE_SLIM_THRESHOLD_MB,
             image_slim_keep_recent: DEFAULT_IMAGE_SLIM_KEEP_RECENT,
+            usage_display: UsageDisplay::default(),
         }
     }
 }
@@ -454,6 +484,8 @@ pub struct ResolvedConfig {
     pub image_slim_threshold_mb: u64,
     /// 图片瘦身时保留最近 N 张不替换。
     pub image_slim_keep_recent: usize,
+    /// 全局用量展示口径。
+    pub usage_display: UsageDisplay,
 }
 
 impl ResolvedConfig {
@@ -666,6 +698,7 @@ impl TryFrom<Config> for ResolvedConfig {
             orphan_header: data.orphan_header,
             image_slim_threshold_mb: data.image_slim_threshold_mb,
             image_slim_keep_recent: data.image_slim_keep_recent,
+            usage_display: data.usage_display,
         })
     }
 }
@@ -886,5 +919,26 @@ mod tests {
         assert!(!is_provider_model_compatible("   ", "gpt-5"));
         assert!(!is_provider_model_compatible("openai", ""));
         assert!(!is_provider_model_compatible("halcyon", "   "));
+    }
+
+    #[test]
+    fn usage_display_defaults_to_used_and_round_trips() {
+        let old: Config = serde_json::from_str(r#"{"listen":"127.0.0.1:8788"}"#).unwrap();
+        assert_eq!(old.usage_display, UsageDisplay::Used);
+        assert_eq!(old.usage_display.as_str(), "used");
+        assert_eq!(UsageDisplay::parse("used"), Some(UsageDisplay::Used));
+        assert_eq!(UsageDisplay::parse(" LEFT "), Some(UsageDisplay::Left));
+        assert_eq!(UsageDisplay::parse("invalid"), None);
+
+        let left_cfg = Config {
+            usage_display: UsageDisplay::Left,
+            ..Default::default()
+        };
+        let encoded = serde_json::to_string(&left_cfg).unwrap();
+        assert!(encoded.contains(r#""usage_display":"left""#), "{encoded}");
+        let decoded: Config = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.usage_display, UsageDisplay::Left);
+        let resolved = ResolvedConfig::try_from(decoded).unwrap();
+        assert_eq!(resolved.usage_display, UsageDisplay::Left);
     }
 }

@@ -5,7 +5,7 @@
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Duration;
 
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 use halcyon_core::balance;
 
@@ -27,64 +27,86 @@ fn poll_loop(app: AppHandle, rx: Receiver<()>) {
     }
 }
 
-/// 使用受控托管 API Key 查一轮所有入口的余额/额度。
-fn poll_once(app: &AppHandle) {
+/// 查单个入口的余额/额度并写入缓存，同时推送 `balance-updated` 事件。
+/// 若入口不存在或未启用，返回 `None`。
+pub fn poll_entry(app: &AppHandle, entry_key: &str) -> Option<RouteBalance> {
     let state = app.state::<ShimState>();
-    let routes = state.routes.lock().unwrap().clone();
-    if routes.is_empty() {
-        return;
-    }
-    for route in &routes {
-        let Some(query) = balance::resolve_query(route) else {
-            continue; // 未识别 / template=none：不展示
-        };
-        let auth = state
-            .secrets
-            .lock()
-            .unwrap()
-            .get_plaintext(&route.name)
-            .ok()
-            .flatten()
-            .filter(|k| !k.trim().is_empty())
-            .map(|k| format!("Bearer {k}"));
-        let result = match auth {
-            None => RouteBalance {
-                rows: Vec::new(),
-                status: "未配置 API Key".to_string(),
-                raw: None,
-                fetched_at_ms: None,
-            },
-            Some(auth) => match balance::fetch_json(&query.url, &auth) {
-                Ok(body) => {
-                    let raw = serde_json::to_string_pretty(&body).ok();
-                    match balance::parse_custom(&query.spec, &body) {
-                        Ok(rows) => RouteBalance {
-                            rows,
-                            status: "ok".to_string(),
-                            raw,
-                            fetched_at_ms: Some(now_ms()),
-                        },
-                        Err(e) => RouteBalance {
-                            rows: Vec::new(),
-                            status: format!("解析失败：{e}"),
-                            raw,
-                            fetched_at_ms: None,
-                        },
-                    }
-                }
-                Err(e) => RouteBalance {
+    let route = state
+        .routes
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.name == entry_key && r.enabled)
+        .cloned()?;
+    let result = match balance::resolve_query(&route) {
+        None => RouteBalance {
+            rows: Vec::new(),
+            status: "未配置用量查询".to_string(),
+            raw: None,
+            fetched_at_ms: None,
+        },
+        Some(query) => {
+            let auth = state
+                .secrets
+                .lock()
+                .unwrap()
+                .get_plaintext(&route.name)
+                .ok()
+                .flatten()
+                .filter(|k| !k.trim().is_empty())
+                .map(|k| format!("Bearer {k}"));
+            match auth {
+                None => RouteBalance {
                     rows: Vec::new(),
-                    status: format!("查询失败：{e}"),
+                    status: "未配置 API Key".to_string(),
                     raw: None,
                     fetched_at_ms: None,
                 },
-            },
-        };
-        state
-            .balance_rows
-            .lock()
-            .unwrap()
-            .insert(route.name.clone(), result);
+                Some(auth) => match balance::fetch_json(&query.url, &auth) {
+                    Ok(body) => {
+                        let raw = serde_json::to_string_pretty(&body).ok();
+                        match balance::parse_custom(&query.spec, &body) {
+                            Ok(rows) => RouteBalance {
+                                rows,
+                                status: "ok".to_string(),
+                                raw,
+                                fetched_at_ms: Some(now_ms()),
+                            },
+                            Err(e) => RouteBalance {
+                                rows: Vec::new(),
+                                status: format!("解析失败：{e}"),
+                                raw,
+                                fetched_at_ms: None,
+                            },
+                        }
+                    }
+                    Err(e) => RouteBalance {
+                        rows: Vec::new(),
+                        status: format!("查询失败：{e}"),
+                        raw: None,
+                        fetched_at_ms: None,
+                    },
+                },
+            }
+        }
+    };
+    state
+        .balance_rows
+        .lock()
+        .unwrap()
+        .insert(route.name.clone(), result.clone());
+    let _ = app.emit(
+        "balance-updated",
+        serde_json::json!({ "entry_key": route.name }),
+    );
+    Some(result)
+}
+
+/// 使用受控托管 API Key 查一轮所有已启用入口的余额/额度。
+fn poll_once(app: &AppHandle) {
+    let routes = app.state::<ShimState>().routes.lock().unwrap().clone();
+    for route in routes.iter().filter(|r| r.enabled) {
+        let _ = poll_entry(app, &route.name);
     }
 }
 

@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [1.1.0]
+
 ## [1.0.0]
 
 Codex Switch (CXS) 首个正式版本。

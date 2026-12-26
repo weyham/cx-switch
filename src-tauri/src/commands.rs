@@ -414,30 +414,152 @@ pub fn get_status(app: AppHandle) -> Value {
     }
 }
 
+fn write_config_atomic(raw: &Config) -> Result<std::path::PathBuf, String> {
+    let path = config::default_config_path();
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("配置路径无效：{}", path.display()))?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败：{e}"))?;
+    let text = serde_json::to_string_pretty(raw).map_err(|e| e.to_string())?;
+    let tmp = parent.join(format!(
+        ".{}.tmp-{}",
+        config::DEFAULT_CONFIG_NAME,
+        uuid::Uuid::new_v4()
+    ));
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("创建临时配置文件失败：{e}"))?;
+        f.write_all(text.as_bytes())
+            .and_then(|_| f.sync_all())
+            .map_err(|e| format!("写入临时配置文件失败：{e}"))?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("替换 {} 失败：{e}", path.display()));
+    }
+    Ok(path)
+}
+
+fn route_balance_json(
+    route: &config::Route,
+    entry: Option<&crate::RouteBalance>,
+    has_key: bool,
+) -> Value {
+    let rows_slice = entry.map(|e| e.rows.as_slice()).unwrap_or(&[]);
+    let kind = halcyon_core::balance::route_balance_kind(route, rows_slice);
+    let status = entry.map(|e| e.status.clone()).unwrap_or_else(|| {
+        if !has_key {
+            "未配置 API Key".to_string()
+        } else if halcyon_core::balance::resolve_query(route).is_none() {
+            "未配置用量查询".to_string()
+        } else {
+            "查询中…".to_string()
+        }
+    });
+    let rows: Vec<Value> = rows_slice
+        .iter()
+        .map(|q| {
+            json!({
+                "label": q.label,
+                "pct": q.pct,
+                "reset": q.reset,
+                "reset_at_ms": q.reset_at_ms,
+                "window_secs": q.window_secs,
+                "detail": q.detail,
+                "text": q.menu_text(),
+            })
+        })
+        .collect();
+    json!({
+        "name": route.name,
+        "display_name": route.display_name,
+        "preset": route.preset,
+        "kind": kind,
+        "has_key": has_key,
+        "status": status,
+        "raw": entry.and_then(|e| e.raw.clone()),
+        "fetched_at_ms": entry.and_then(|e| e.fetched_at_ms),
+        "rows": rows,
+    })
+}
+
 /// 各路由余额/额度查询结果（设置面板用量卡用）。
+/// 返回全部已启用入口（不隐藏未配置 Key 或尚未轮询完成的入口）。
 #[tauri::command]
 pub fn get_balances(app: AppHandle) -> Value {
     let state = app.state::<ShimState>();
     let routes = state.routes.lock().unwrap().clone();
     let balances = state.balance_rows.lock().unwrap().clone();
+    let usage_display = state.usage_display.lock().unwrap().as_str();
+    let key_configured: std::collections::HashSet<String> = state
+        .secrets
+        .lock()
+        .unwrap()
+        .statuses()
+        .into_iter()
+        .filter(|(_, s)| s.configured)
+        .map(|(k, _)| k)
+        .collect();
     json!({
-        "routes": routes.iter().map(|r| {
-            let entry = balances.get(&r.name);
-            json!({
-                "name": r.name,
-                "status": entry.map(|e| e.status.clone()),
-                "raw": entry.and_then(|e| e.raw.clone()),
-                "rows": entry.map(|e| e.rows.iter().map(|q| json!({
-                    "label": q.label,
-                    "pct": q.pct,
-                    "reset": q.reset,
-                    "reset_at_ms": q.reset_at_ms,
-                    "detail": q.detail,
-                    "text": q.menu_text(),
-                })).collect::<Vec<_>>()),
-            })
-        }).collect::<Vec<_>>()
+        "usage_display": usage_display,
+        "routes": routes
+            .iter()
+            .filter(|r| r.enabled)
+            .map(|r| route_balance_json(r, balances.get(&r.name), key_configured.contains(&r.name)))
+            .collect::<Vec<_>>()
     })
+}
+
+/// 手动刷新单个入口的余额/额度（不阻塞主线程，返回最新路由余额对象）。
+#[tauri::command]
+pub async fn refresh_entry_balance(app: AppHandle, entry_key: String) -> Result<Value, String> {
+    let key = entry_key.trim().to_string();
+    let app_for_task = app.clone();
+    let key_for_task = key.clone();
+    let polled = tauri::async_runtime::spawn_blocking(move || {
+        crate::balance_poll::poll_entry(&app_for_task, &key_for_task)
+    })
+    .await
+    .map_err(|e| format!("刷新用量任务异常：{e}"))?;
+    let Some(result) = polled else {
+        return Err(format!("未找到已启用的入口：{key}"));
+    };
+    let state = app.state::<ShimState>();
+    let route = state
+        .routes
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.name == key)
+        .cloned()
+        .ok_or_else(|| format!("未找到已启用的入口：{key}"))?;
+    let has_key = state
+        .secrets
+        .lock()
+        .unwrap()
+        .statuses()
+        .into_iter()
+        .any(|(k, s)| k == key && s.configured);
+    Ok(route_balance_json(&route, Some(&result), has_key))
+}
+
+/// 更新全局用量展示口径（"used" / "left"），原子写入配置但不重启代理服务。
+#[tauri::command]
+pub fn set_usage_display(app: AppHandle, mode: String) -> Result<Value, String> {
+    use tauri::Emitter;
+    let parsed = config::UsageDisplay::parse(&mode)
+        .ok_or_else(|| format!("无效的用量展示口径：{mode}（仅支持 used 或 left）"))?;
+    let (mut raw, _) = config::load_default();
+    raw.usage_display = parsed;
+    write_config_atomic(&raw)?;
+    let state = app.state::<ShimState>();
+    *state.usage_display.lock().unwrap() = parsed;
+    let _ = app.emit("usage-display-changed", json!({ "mode": parsed.as_str() }));
+    Ok(json!({ "usage_display": parsed.as_str() }))
 }
 
 /// 试跑一次用量查询（设置页"用量查询"对话框的测试按钮）：
@@ -495,6 +617,8 @@ pub fn test_balance_query(
                         "label": q.label,
                         "pct": q.pct,
                         "reset": q.reset,
+                        "reset_at_ms": q.reset_at_ms,
+                        "window_secs": q.window_secs,
                         "detail": q.detail,
                         "text": q.menu_text(),
                     })).collect::<Vec<_>>(),

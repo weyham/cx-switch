@@ -113,6 +113,8 @@ pub struct ShimState {
     pub update_badge: Mutex<Option<UpdateBadge>>,
     /// 最近一次 Codex 兼容自检报告（纯只读、脱敏）。
     pub compat_report: Mutex<Option<halcyon_core::codex_compat_check::CompatReport>>,
+    /// 全局用量展示口径（"used" / "left"）。
+    pub usage_display: Mutex<config::UsageDisplay>,
 }
 
 impl Default for ShimState {
@@ -134,6 +136,7 @@ impl Default for ShimState {
             auto_repair_notice: Mutex::new(None),
             update_badge: Mutex::new(None),
             compat_report: Mutex::new(None),
+            usage_display: Mutex::new(config::UsageDisplay::Used),
         }
     }
 }
@@ -164,6 +167,7 @@ fn start_server_inner(app: &AppHandle) {
     }
 
     *state.routes.lock().unwrap() = resolved.routes.clone();
+    *state.usage_display.lock().unwrap() = resolved.usage_display;
     let listen = resolved.listen.clone();
     let secrets_map = state.secrets.lock().unwrap().resolved_map();
     match halcyon_core::server::start_with_secrets(
@@ -379,6 +383,8 @@ pub fn run() {
             commands::update_install,
             commands::get_balances,
             commands::refresh_balances,
+            commands::refresh_entry_balance,
+            commands::set_usage_display,
             commands::test_balance_query,
             commands::get_runtime_info,
             commands::get_auto_repair_queue,

@@ -33,7 +33,7 @@ pub enum Provider {
 /// 一档用量/余额，菜单与面板共用的最小展示单元。
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuotaRow {
-    /// 档位名：如 "5h"、"周额度"、"余额"
+    /// 档位名：如 "5h 额度"、"周额度"、"余额"
     pub label: String,
     /// 已用百分比（0-100）；余额制为 None
     pub pct: Option<i64>,
@@ -41,6 +41,8 @@ pub struct QuotaRow {
     pub reset: Option<String>,
     /// 原始重置时间的 Unix 毫秒时间戳；用于托盘显示剩余时间。
     pub reset_at_ms: Option<i64>,
+    /// 滚动窗口时长（秒）：如 5h=18000、周=604800、月=2592000；余额制或未知窗口为 None。
+    pub window_secs: Option<u64>,
     /// 额外文本：如 "¥110.00"、"45/100"
     pub detail: Option<String>,
 }
@@ -524,11 +526,14 @@ fn build_row(
     if pct.is_none() && detail.is_none() {
         return None;
     }
+    let label = resolve_label(spec, row, key, root, entry);
+    let window_secs = infer_window_secs(key, &label);
     Some(QuotaRow {
-        label: resolve_label(spec, row, key, root, entry),
+        label,
         pct,
         reset,
         reset_at_ms,
+        window_secs,
         detail,
     })
 }
@@ -676,8 +681,10 @@ pub fn builtin_spec(provider: Provider) -> CustomSpec {
             }],
             scale: Some(100.0),
             label_map: Some(map_of(&[
-                ("limit_5h", "5h"),
-                ("limit_7d", "周"),
+                ("limit_5h", "5h 额度"),
+                ("limit_7d", "周额度"),
+                ("limit_month_total", "月总额度"),
+                ("limit_month_code", "月编程额度"),
                 ("limit_30d", "月"),
                 ("limit_month", "月"),
                 ("limit_1m", "月"),
@@ -685,11 +692,19 @@ pub fn builtin_spec(provider: Provider) -> CustomSpec {
             label_strip_prefix: Some("limit_".to_string()),
             sort: vec![
                 SortRule {
-                    suffix: Some("h".to_string()),
+                    prefix: Some("5h".to_string()),
                     ..Default::default()
                 },
                 SortRule {
                     contains: Some("周".to_string()),
+                    ..Default::default()
+                },
+                SortRule {
+                    exact: Some("月总额度".to_string()),
+                    ..Default::default()
+                },
+                SortRule {
+                    exact: Some("月编程额度".to_string()),
                     ..Default::default()
                 },
                 SortRule {
@@ -760,15 +775,50 @@ pub fn parse(provider: Provider, body: &Value) -> Result<Vec<QuotaRow>, String> 
     parse_custom(&builtin_spec(provider), body)
 }
 
+/// 按原始响应键名与解析后档位标签推断窗口时长（秒）。
+pub fn infer_window_secs(raw_key: Option<&str>, label: &str) -> Option<u64> {
+    if let Some(key) = raw_key {
+        match key {
+            "limit_5h" => return Some(18_000),
+            "limit_7d" => return Some(604_800),
+            "limit_month_total" | "limit_month_code" | "limit_30d" | "limit_month" | "limit_1m" => {
+                return Some(2_592_000)
+            }
+            _ => {}
+        }
+    }
+    match label {
+        "5h" | "5h 额度" | "5 小时" => Some(18_000),
+        "周" | "周额度" | "7d" => Some(604_800),
+        "月总额度" | "月编程额度" | "MCP 月额度" | "月" | "30d" => Some(2_592_000),
+        _ => None,
+    }
+}
+
+/// 判断入口的用量展示类别：`"balance"`（余额制）或 `"plan"`（套餐额度制）。
+pub fn route_balance_kind(route: &Route, rows: &[QuotaRow]) -> &'static str {
+    if route.preset == crate::config::Preset::DeepSeek
+        || resolve_query(route).is_some_and(|q| q.provider == Provider::DeepSeek)
+        || (!rows.is_empty() && rows.iter().all(|r| r.pct.is_none()))
+    {
+        "balance"
+    } else {
+        "plan"
+    }
+}
+
 /// 摘要行：用量百分比最高的一档（最紧的窗口）；余额制取唯一行。
 pub fn summary_row(rows: &[QuotaRow]) -> Option<&QuotaRow> {
     rows.iter().max_by_key(|r| r.pct.unwrap_or(-1))
 }
 
-/// 托盘菜单的档位标签：周/月在托盘显示层压缩为 7d/30d，其余原样（5h、余额、自定义）。
+/// 托盘菜单的档位标签：常见长标签在托盘显示层压缩，其余原样（余额、自定义）。
 pub fn tray_label(label: &str) -> String {
     match label {
-        "周" => "7d".to_string(),
+        "5h 额度" => "5h".to_string(),
+        "周" | "周额度" => "7d".to_string(),
+        "月总额度" => "月总".to_string(),
+        "月编程额度" => "月编程".to_string(),
         "月" => "30d".to_string(),
         other => other.to_string(),
     }
