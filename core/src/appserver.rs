@@ -183,7 +183,7 @@ impl AppServerClient {
             || provider
                 .is_some_and(|p| result.get("modelProvider").and_then(Value::as_str) != Some(p))
         {
-            return Err("app-server 返回的任务、供应商或模型与目标不一致".into());
+            return Err("app-server 返回的任务、提供商或模型与目标不一致".into());
         }
         Ok(())
     }

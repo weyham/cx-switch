@@ -742,17 +742,17 @@ fn evaluate_migration_eligibility(
     let Some(info) = info else {
         return (
             false,
-            Some("未检测到当前 Codex 默认供应商/模型配置".to_string()),
+            Some("未检测到当前 Codex 默认提供商/模型配置".to_string()),
         );
     };
     let Some(src) = provider_mismatch else {
         return (
             false,
-            Some("供应商已与当前活跃供应商一致，无需迁移".to_string()),
+            Some("提供商已与当前活跃提供商一致，无需迁移".to_string()),
         );
     };
     if !crate::config::is_supported_migration_pair(src, info.default_provider.as_str()) {
-        return (false, Some("源供应商与目标供应商须非空且不同".to_string()));
+        return (false, Some("源提供商与目标提供商须非空且不同".to_string()));
     }
     (true, None)
 }

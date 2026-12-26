@@ -323,7 +323,7 @@ fn target_settings(
     settings["model"] = json!(info.default_model);
     settings["model_provider_id"] = json!(info.default_provider);
     settings["reasoning_effort"] = json!(effort);
-    // 服务等级是上游专属的配置，保留旧快照中的完整历史，目标快照使用供应商默认值。
+    // 服务等级是上游专属的配置，保留旧快照中的完整历史，目标快照使用提供商默认值。
     settings
         .as_object_mut()
         .ok_or(SETTINGS)?
@@ -582,7 +582,7 @@ impl BatchSnapshot {
     }
 }
 
-/// 同供应商模型修复快路径结果：成功直写 / 跳过 / 自动回退 `app-server`。
+/// 同提供商模型修复快路径结果：成功直写 / 跳过 / 自动回退 `app-server`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FastRepairOutcome {
     Done(Vec<String>),
@@ -790,7 +790,7 @@ fn scan_fast_repair_plan(path: &Path, id: &str, baseline: &Row) -> Result<FastPl
     })
 }
 
-/// 同供应商模型修复「直写快路径」：仅追加官方格式 `thread_settings_applied` 并更新 `threads.model`。
+/// 同提供商模型修复「直写快路径」：仅追加官方格式 `thread_settings_applied` 并更新 `threads.model`。
 ///
 /// 遇未知 schema、非叶子压缩分片、绑定不一致、缺模板字段等情况返回 `Fallback(reason)`，
 /// 由调用方平滑回退到 `app-server` `thread/resume` 官方路径。
@@ -852,7 +852,7 @@ fn fast_repair_model_inner(
     }
     if baseline.provider != info.default_provider {
         return Ok(FastRepairOutcome::Skipped(
-            "供应商不一致，需要单独迁移。未切换模型".into(),
+            "提供商不一致，需要单独迁移。未切换模型".into(),
         ));
     }
     if baseline.model == info.default_model {
@@ -1118,7 +1118,7 @@ fn prepare(home: &Path, id: &str, source: &str, info: &ModelInfo) -> Outcome<Opt
         || info.default_model.trim().is_empty()
         || !info.available_models.contains(&info.default_model)
     {
-        return Err("源供应商与目标供应商须非空且不同，且需切换到已识别的目标模型".into());
+        return Err("源提供商与目标提供商须非空且不同，且需切换到已识别的目标模型".into());
     }
     let id = uuid::Uuid::parse_str(id)
         .map_err(|_| "任务标识无效")?
@@ -1244,7 +1244,7 @@ fn execute(
         append_bytes,
     }) = prepare(home, id, source, info)?
     else {
-        return Ok(vec!["任务已使用目标供应商和模型".into()]);
+        return Ok(vec!["任务已使用目标提供商和模型".into()]);
     };
 
     allow(guard)?;
@@ -1394,7 +1394,7 @@ fn execute(
         return Err(error);
     }
     clear_marker(&marker)?;
-    let mut summary = vec!["供应商和模型已迁移，原任务及历史前缀已保留".into()];
+    let mut summary = vec!["提供商和模型已迁移，原任务及历史前缀已保留".into()];
     if omitted > 0 {
         summary.push(format!("已从新回放隔离 {omitted} 条推理或不完整工具记录"));
     }
@@ -2098,7 +2098,7 @@ mod tests {
         assert_eq!(fs::read(&zst_path).unwrap(), compressed);
         assert!(!non_leaf.marker().exists());
 
-        // 允许任意非空且不同的源/目标供应商迁移（如 custom -> halcyon、other-vendor -> halcyon）
+        // 允许任意非空且不同的源/目标提供商迁移（如 custom -> halcyon、other-vendor -> halcyon）
         let legacy_src = fixture("custom", "halcyon");
         legacy_src.run("custom").unwrap();
         assert_eq!(
@@ -2114,7 +2114,7 @@ mod tests {
             "halcyon"
         );
 
-        // 拒绝同供应商迁移及空供应商
+        // 拒绝同提供商迁移及空提供商
         let same_provider = fixture("halcyon", "halcyon");
         let err = same_provider.run("halcyon").unwrap_err();
         assert!(err.contains("非空且不同"), "unexpected error: {err}");
@@ -2124,7 +2124,7 @@ mod tests {
     }
 
     fn exercise_fast_repair_and_batch_snapshot() {
-        // 1) 同供应商快路径：明文 .jsonl + 幂等 + 故障回滚
+        // 1) 同提供商快路径：明文 .jsonl + 幂等 + 故障回滚
         let plain = fixture("halcyon", "halcyon");
         let home = plain.home.path();
         let snap = create_state_db_snapshot(home, &|| true).unwrap();
@@ -2167,7 +2167,7 @@ mod tests {
         assert!(matches!(res2, FastRepairOutcome::Done(_)));
         assert_eq!(fs::read(&plain.path).unwrap(), after_plain);
 
-        // 2) 同供应商快路径：压缩 .jsonl.zst 叶子分片（共享快照只保留 1 份 sqlite 备份）
+        // 2) 同提供商快路径：压缩 .jsonl.zst 叶子分片（共享快照只保留 1 份 sqlite 备份）
         let zst_fx = fixture("halcyon", "halcyon");
         let zhome = zst_fx.home.path();
         let compressed = zstd::stream::encode_all(zst_fx.original.as_slice(), 3).unwrap();

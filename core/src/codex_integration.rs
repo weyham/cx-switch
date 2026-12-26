@@ -20,9 +20,9 @@ pub const DEFAULT_REASONING_LEVELS: [&str; 3] = ["low", "medium", "high"];
 pub const DEFAULT_BASE_INSTRUCTIONS: &str =
     "You are Codex, a coding agent. You and the user share the same workspace and collaborate to achieve the user's goals.";
 
-/// `multi_agent_v2` 跨供应商已知限制（仅文档与界面提示，不在引擎层拦截）。
+/// `multi_agent_v2` 跨提供商已知限制（仅文档与界面提示，不在引擎层拦截）。
 pub const MULTI_AGENT_V2_LIMITATION_NOTE: &str =
-    "已知限制：multi_agent_v2 跨供应商子 agent 加密任务不可解密；切换供应商后，此类子任务需在原供应商完成或重新发起。";
+    "已知限制：multi_agent_v2 跨提供商子 agent 加密任务不可解密；切换提供商后，此类子任务需在原提供商完成或重新发起。";
 
 /// 聚合模型预览项（供设置页与接入指引展示）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,7 +191,7 @@ fn is_assignment_for(trimmed: &str, key: &str) -> bool {
     rest.starts_with('=')
 }
 
-/// 在保留用户注释、排版与其他节的前提下，更新 `~/.codex/config.toml` 的 Halcyon 供应商配置。
+/// 在保留用户注释、排版与其他节的前提下，更新 `~/.codex/config.toml` 的 Halcyon 提供商配置。
 /// 写回前通过 `toml::from_str` 校验合法性，避免损坏用户配置。
 pub fn patch_codex_config_toml(
     original: &str,
@@ -252,7 +252,7 @@ pub fn patch_codex_config_toml(
         }
     }
 
-    // 更新或追加 `[model_providers.halcyon]` 节，绝不碰其他节（包括其他供应商、MCP、插件、项目）。
+    // 更新或追加 `[model_providers.halcyon]` 节，绝不碰其他节（包括其他提供商、MCP、插件、项目）。
     let section_header = format!("[model_providers.{HALCYON_PROVIDER_ID}]");
     let section_lines = vec![
         section_header.clone(),

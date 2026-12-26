@@ -198,7 +198,7 @@ function openConfirmation() {
 const task = (id, extra = {}) => ({ threadId: id, staleRoots: [], lineageBreaks: [], oversizedImages: 0, ...extra });
 const conflict = { providerMismatch: 'custom' };
 const allowed = { ...conflict, canMigrate: true };
-test('供应商迁移确认、队列、预检和历史', async (context) => {
+test('提供商迁移确认、队列、预检和历史', async (context) => {
     render();
     await tick();
     navigate('任务中心');
@@ -299,8 +299,8 @@ test('供应商迁移确认、队列、预检和历史', async (context) => {
     assert.equal(callArgs('execute_auto_repair_now').length, 0);
     context.diagnostic('通过空入队结果检查');
     await setQueue([{ threadId: 'queued', status: 'pending', migrationFrom: 'custom' }]);
-    assert.match(html, /含 1 个供应商迁移/);
-    assert.match(html, /供应商迁移：custom → openai/);
+    assert.match(html, /含 1 个提供商迁移/);
+    assert.match(html, /提供商迁移：custom → openai/);
     assert.equal(button('执行队列').disabled, true);
     await button('取消').onClick();
     await tick();
@@ -334,7 +334,7 @@ test('供应商迁移确认、队列、预检和历史', async (context) => {
     assert.match(html, /真实请求需在 Codex 中继续对话验证/);
     assert.match(html, /耗时 0 ms/);
     assert.match(html, /耗时 57 ms/);
-    nodes.find(e => e.type === 'input').props.onChange({ target: { value: '供应商迁移' } });
+    nodes.find(e => e.type === 'input').props.onChange({ target: { value: '提供商迁移' } });
     render();
     assert.match(html, /migrated/);
     assert.match(html, /已跳过/);

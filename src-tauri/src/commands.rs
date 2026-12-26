@@ -588,7 +588,7 @@ pub fn test_balance_query(
         compat: config::EffectiveCompat::default(),
     };
     let query = halcyon_core::balance::resolve_query(&route)
-        .ok_or_else(|| "未识别供应商，且未配置 custom 规则（或 custom 缺 url/规则）".to_string())?;
+        .ok_or_else(|| "未识别提供商，且未配置 custom 规则（或 custom 缺 url/规则）".to_string())?;
     if let Err(e) = halcyon_core::balance::validate_custom(&query.spec) {
         return Ok(json!({ "url": query.url, "status": format!("规则不合法：{e}") }));
     }
@@ -809,7 +809,7 @@ pub async fn preview_migration(
         if info.default_provider != latest.default_provider
             || info.default_model != latest.default_model
         {
-            return Err("预检期间模型或供应商已切换，请重新检查".to_string());
+            return Err("预检期间模型或提供商已切换，请重新检查".to_string());
         }
         Ok(report)
     })
@@ -1059,7 +1059,7 @@ pub async fn get_codex_task_detail(thread_id: String) -> Result<Value, String> {
     serde_json::to_value(detail).map_err(|e| e.to_string())
 }
 
-/// 解析当前 Codex 活跃供应商对应的默认迁移目标模型与候选列表。
+/// 解析当前 Codex 活跃提供商对应的默认迁移目标模型与候选列表。
 #[tauri::command]
 pub async fn get_migration_target_options(app: AppHandle) -> Result<Value, String> {
     let home = crate::auto_repair_loop::codex_home()

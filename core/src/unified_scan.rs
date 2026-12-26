@@ -1,4 +1,4 @@
-//! 修复页统一扫描：汇总离线修复项与阻止模型修复的供应商冲突。
+//! 修复页统一扫描：汇总离线修复项与阻止模型修复的提供商冲突。
 //!
 //! 内容形态问题由请求出口实时保护，不在此处重复列出；这里保留模型、目录、
 //! 血缘和图片瘦身等需要处理本地状态或 rollout 的类别。Codex 自动审查线程
@@ -154,7 +154,7 @@ pub fn scan_selected_with_options(
     let mut map: HashMap<String, Entry> = HashMap::new();
     let mut guardian_threads = HashSet::new();
 
-    // 1) 模型与供应商独立判定，供应商冲突不等于模型非法。
+    // 1) 模型与提供商独立判定，提供商冲突不等于模型非法。
     for task in scan_for_threads_with_options(sessions_root, info, selected, include_archived) {
         let entry = map.entry(task.thread_id.clone()).or_default();
         entry.model_mismatch =

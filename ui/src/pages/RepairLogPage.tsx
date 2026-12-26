@@ -14,7 +14,7 @@ function repairOutcome(record: RepairRecord) {
 
 function repairKindLabel(r: RepairRecord) {
   const parts: string[] = [];
-  if (r.kinds.migration) parts.push("供应商迁移");
+  if (r.kinds.migration) parts.push("提供商迁移");
   if (r.kinds.model) parts.push("模型");
   if (r.kinds.roots) parts.push("目录失效");
   if (r.kinds.lineage) parts.push("血缘断链");
@@ -86,7 +86,7 @@ export default function RepairLogPage({
             </button>
           </div>
           {r.kinds.migration && r.outcome === "done" && (
-            <div className="hint">目标供应商的真实请求需在 Codex 中继续对话验证。</div>
+            <div className="hint">目标提供商的真实请求需在 Codex 中继续对话验证。</div>
           )}
           {r.details.map((d, j) => (
             <div className="repair-log" key={j}>

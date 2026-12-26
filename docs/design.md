@@ -155,8 +155,8 @@ multimodal 形状。其他 provider 保持原始形状。
 
 ### 2.4.2 实时修正与静态修复的分野
 
-常规内容兼容由请求出口处理。跨供应商迁移可追加新的有效上下文和设置记录，
-保留原始历史前缀。供应商迁移与常规模型修复共用离线队列。
+常规内容兼容由请求出口处理。跨提供商迁移可追加新的有效上下文和设置记录，
+保留原始历史前缀。提供商迁移与常规模型修复共用离线队列。
 
 **分野表**：
 
@@ -168,7 +168,7 @@ multimodal 形状。其他 provider 保持原始形状。
 | 血缘偏移回填 | Codex 启动校验元数据 | 静态（只改首行偏移字段） |
 | 目录失效 roots | 应用配置状态 | 静态（全局状态，备份+原子写） |
 
-修复页显示可执行项和仅供诊断的冲突。可迁移项手动提交前需要确认任务和目标供应商。
+修复页显示可执行项和仅供诊断的冲突。可迁移项手动提交前需要确认任务和目标提供商。
 
 ### 2.4.4 桌面进程与模型修复协议
 
@@ -176,40 +176,40 @@ multimodal 形状。其他 provider 保持原始形状。
 app-server，等待会话写入者退出。ChatGPT 辅助进程按启动参数过滤，Halcyon 自己启动的
 app-server 按 PID 排除。每项执行前重新检测。
 
-模型和供应商共同确定队列目标。缺省供应商为 `openai`。同供应商的模型修复使用
-`thread/resume` 与 `excludeTurns: true`，核对返回的任务、模型与供应商。
+模型和提供商共同确定队列目标。缺省提供商为 `openai`。同提供商的模型修复使用
+`thread/resume` 与 `excludeTurns: true`，核对返回的任务、模型与提供商。
 写入者冲突时仅推迟该任务 30 秒，其余任务继续。结果和耗时进入修复记录。
 
-### 2.4.5 供应商迁移
+### 2.4.5 提供商迁移
 
-- 跨供应商迁移允许任意非空且不同的源/目标供应商（`source != target`），保留复杂检查点
+- 跨提供商迁移允许任意非空且不同的源/目标提供商（`source != target`），保留复杂检查点
   （`retained_context` / `guardian_history` / `resume_metadata`）、归档、自动审查、
-  非叶子 `.jsonl.zst` 分片及 Codex 运行态全部安全守卫；默认目标模型按当前活跃供应商解析
-  （`halcyon` 按 `entry_order` 优先选择已配置 API Key 的首个模型，其他供应商沿用兼容的
+  非叶子 `.jsonl.zst` 分片及 Codex 运行态全部安全守卫；默认目标模型按当前活跃提供商解析
+  （`halcyon` 按 `entry_order` 优先选择已配置 API Key 的首个模型，其他提供商沿用兼容的
   `config.toml` 模型并只读合并 `models_cache.json` 候选）。
 - 任务中心对本地 `state_5.sqlite`、`.codex-global-state.sqlite` 与会话分片保持纯只读盘点，
   精确区分跨任务父分片引用与同线程续写引用；归档、取消归档、重命名与删除统一通过官方
   `codex.exe app-server` JSON-RPC（`thread/archive`、`thread/unarchive`、`thread/delete`、
   `thread/name/set`）在 Codex 完全退出后执行，批处理每项前重测进程，支持可选的 SHA-256
   校验删前备份（`deleted-backups/`）及脱敏 JSON/CSV 报告导出。
-- 队列保留源供应商，写入前复核当前配置和进程。迁移先于同批模型修复，按任务串行执行。
-  继续对话时，Codex 会把有效回放发往目标供应商。迁移本身在本地完成。
+- 队列保留源提供商，写入前复核当前配置和进程。迁移先于同批模型修复，按任务串行执行。
+  继续对话时，Codex 会把有效回放发往目标提供商。迁移本身在本地完成。
 - 预检从只读状态索引定位活动分片，校验分片归属，沿血缘边界读取普通和 Zstandard 压缩的
   历史前缀。遇到压缩事件按替换历史重新统计消息、推理和工具配对。
   回放重建识别 Codex 内部的 `additional_tools`、`configuration_update` 和
-  `inter_agent_communication_metadata` 记录，但不将响应项目中的内部记录发送给模型供应商。
+  `inter_agent_communication_metadata` 记录，但不将响应项目中的内部记录发送给模型提供商。
   旧格式设置快照可由后续有效权威设置取代；最新设置无法识别时仍中止迁移。
   血缘字节偏移落在记录中间时，仅在 ordinal 连续且边界唯一可证的情况下按 ordinal 校准；
   序号缺失、真正回退或边界不连续仍中止，不改写旧分片；工具调用与结果可共享 ordinal。
   历史通过回放检查后，预检复用迁移计划校验并显示具体阻塞原因。窗口 ID 保留原有字符串或对象格式。
 - 写入限定为已识别的 `state_5.sqlite` 索引和活动分片结构。在原文件旁生成带时间戳的
   一致数据库快照及分片备份，保留原任务 ID 和项目归属。目录失效时要求唯一有效的项目根。
-- 迁移保留有效历史中的消息及完整工具对。需要隔离原供应商推理或不完整工具记录时，
+- 迁移保留有效历史中的消息及完整工具对。需要隔离原提供商推理或不完整工具记录时，
   追加 `compacted` 检查点，再追加 `thread_settings_applied`。旧记录在原始历史中保留。
   结构未知、历史链异常、超出资源上限时停止该项。
 - SQLite 事务和文件追加通过迁移标记协调。若发生错误，仅在原始前缀和追加部分均可核实、
   写入条件仍满足时回滚。无法确认安全恢复时保留标记并暂停后续写入。迁移记录反映本地校验，
-  真实请求结果以目标供应商响应为准。
+  真实请求结果以目标提供商响应为准。
 
 ### 2.4.1 agent_message 归一
 
@@ -223,11 +223,11 @@ content 各文本 part 原样映射为 `output_text`（正文逐字保留；协�
 复制在正文文本里，不带入上游）。请求日志与 `/health` 计数：`agent_msg` /
 `agent_messages_normalized`。
 
-### 2.5 模型与供应商诊断
+### 2.5 模型与提供商诊断
 
 扫描按线程聚合。优先使用状态索引指定的活动分片，缺失时仅在诊断中回退到修改时间最新的分片。
 模型取活动分片最后一条可解析的 `thread_settings_applied`，缺失时取最后一条
-`turn_context.model`。供应商单独对照索引与设置记录，创建时的供应商只作后备。
+`turn_context.model`。提供商单独对照索引与设置记录，创建时的提供商只作后备。
 索引和活动分片的绑定冲突时停止自动迁移。
 
 扫描范围由修复页手动触发（按项目筛选或全量扫描），仅读取所选任务的详细问题。
@@ -406,8 +406,8 @@ app 侧只做 PowerShell 读写，不再自带判定分支。
 - 只能修**请求出口**能看到的东西：需要用户干预的会话级状态（例如客户端内存态缓存）不在此列；
 - 代理是关键路径：它没跑而 `base_url` 又指向它，请求会连接失败——因此用 `SessionStart` hook 兜住；
 - 未知形状一律"原样透传 + 记日志"，不猜、不拦。
-- **聚合接入与头隔离**：Codex Switch 作为本地供应商集成商，默认不改写用户 `~/.codex/config.toml`；用户在 Codex 中按面板提供的接入参数（名称 `Codex Switch`、Provider ID `halcyon`、基础 URL `http://<host:port>/v1`、身份验证「无」）自行添加并切换 `OpenAI` / `Codex Switch`。`GET /v1/models`（忽略 `client_version` 等查询参数）直接返回 Codex 目录格式 `{ "models": [...] }`（仅含启用入口，按 `entry_order` 分配 `priority`，零凭据）；命中 `hcy-*` 转发第三方时强制替换 `Authorization` 并剥离 `chatgpt-account-id` / `x-api-key` / `api-key`；访问与拒收日志仅记录脱敏后的元信息（不含正文与凭据）。保留「仅生成模型目录文件」作为可选兜底（不改写 `config.toml`），保留官方 `auth.json`。
-- **已知限制**：`multi_agent_v2` 跨供应商子 agent 加密任务不可解密；切换供应商后，此类子任务需在原供应商完成或重新发起（仅提示，不在引擎层拦截）。
+- **聚合接入与头隔离**：Codex Switch 作为本地提供商集成商，默认不改写用户 `~/.codex/config.toml`；用户在 Codex 中按面板提供的接入参数（名称 `Codex Switch`、Provider ID `halcyon`、基础 URL `http://<host:port>/v1`、身份验证「无」）自行添加并切换 `OpenAI` / `Codex Switch`。`GET /v1/models`（忽略 `client_version` 等查询参数）直接返回 Codex 目录格式 `{ "models": [...] }`（仅含启用入口，按 `entry_order` 分配 `priority`，零凭据）；命中 `hcy-*` 转发第三方时强制替换 `Authorization` 并剥离 `chatgpt-account-id` / `x-api-key` / `api-key`；访问与拒收日志仅记录脱敏后的元信息（不含正文与凭据）。保留「仅生成模型目录文件」作为可选兜底（不改写 `config.toml`），保留官方 `auth.json`。
+- **已知限制**：`multi_agent_v2` 跨提供商子 agent 加密任务不可解密；切换提供商后，此类子任务需在原提供商完成或重新发起（仅提示，不在引擎层拦截）。
 
 | 契约类别 | 处理时机 | 允许修改范围 | 典型能力 |
 |---|---|---|---|
@@ -417,8 +417,8 @@ app 侧只做 PowerShell 读写，不再自带判定分支。
 
 ## 9. 余额/额度查询（声明式规则引擎）
 
-托盘与面板的用量数据来自各供应商的余额/额度接口。解析走**统一声明式规则引擎**
-（`balance::parse_custom`）：内置三家供应商模板只是内置 `CustomSpec` 等价物，
+托盘与面板的用量数据来自各提供商的余额/额度接口。解析走**统一声明式规则引擎**
+（`balance::parse_custom`）：内置三家提供商模板只是内置 `CustomSpec` 等价物，
 与用户自配的 `template = "custom"` 走**同一条解析路径**，不存在两套逻辑。
 
 路由配置：
@@ -432,7 +432,7 @@ app 侧只做 PowerShell 读写，不再自带判定分支。
 ```
 
 - 不写 `balance`：按上游 host 自动识别（deepseek / kimi / glm）；
-- `template = "custom"`：用户声明式规则生效，接新供应商**零开发**（设置页
+- `template = "custom"`：用户声明式规则生效，接新提供商**零开发**（设置页
   每条路由的「用量查询」按钮 → 对话框配置 + 即时测试）；
 - `template = "none"`：关闭该路由的查询。
 
@@ -646,7 +646,7 @@ apply 三个入口都是 async，不阻塞 UI 线程。
 - 项目名优先级：global-state SQLite 用户归属（仅读 `.codex-global-state.sqlite`，侧边栏分组依据）→ 状态库 `projects` 连表 →
   cwd 目录名兜底。
 - **历史备份安全清理**：仅扫描并管理 Codex Switch 自身生成的白名单备份（`state_5.sqlite.bak-migration-*`、`thread_history_1.sqlite.bak-projection-*` 以及 `sessions`/`archived_sessions` 下的 `*.bak-migration-*`、`*.bak-slim-*`），不触碰外部备份与符号链接。支持按原文件保留最近 N 份（`0` 为全部清理）与清理早于 N 天的备份，删除前服务端重新扫描校验且在自动修复执行中或存在未完成迁移标记时 fail closed；修复页提供策略预览与不可恢复二次确认。
-- **任务修复为按需工具**：由用户在修复页手动扫描并勾选入队；加载持久化队列时丢弃非手动（`automatic: true`）条目并立即落盘。手动入队与执行前校验供应商与模型前缀一致性（`halcyon` 仅允许 `hcy-*`，非 `halcyon` 禁止 `hcy-*`），不匹配时跳过并清理待执行的模型/迁移项（保留独立修复项）。
+- **任务修复为按需工具**：由用户在修复页手动扫描并勾选入队；加载持久化队列时丢弃非手动（`automatic: true`）条目并立即落盘。手动入队与执行前校验提供商与模型前缀一致性（`halcyon` 仅允许 `hcy-*`，非 `halcyon` 禁止 `hcy-*`），不匹配时跳过并清理待执行的模型/迁移项（保留独立修复项）。
 
 ## 16. Codex 兼容自检
 

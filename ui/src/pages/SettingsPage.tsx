@@ -464,7 +464,7 @@ export default function SettingsPage({
                 {keyTrimmed && (
                   <span
                     className="entry-prefix"
-                    title="该入口暴露给 Codex 的模型 ID 前缀，用于精准区分供应商与 API Key"
+                    title="该入口暴露给 Codex 的模型 ID 前缀，用于精准区分提供商与 API Key"
                   >
                     前缀 <code>hcy-{keyTrimmed}/</code>
                   </span>

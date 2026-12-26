@@ -145,7 +145,7 @@ export default function TaskDetailDrawer({
               <div className="drawer-section">
                 <div className="drawer-sec-title">模型与分片</div>
                 <dl className="drawer-dl">
-                  <dt>供应商</dt>
+                  <dt>提供商</dt>
                   <dd>{s.modelProvider || "未知"}</dd>
                   <dt>模型</dt>
                   <dd className="mono">{s.model || "未知"}</dd>
@@ -165,7 +165,7 @@ export default function TaskDetailDrawer({
                       <span className="chip provider-conflict">被其他任务引用</span>
                     )}
                     {s.providerMismatch && (
-                      <span className="chip provider-conflict">供应商冲突</span>
+                      <span className="chip provider-conflict">提供商冲突</span>
                     )}
                     {s.modelMismatch && <span className="chip">模型不匹配</span>}
                     {s.canMigrate && <span className="pill pill-ok">可迁移</span>}
@@ -213,7 +213,7 @@ export default function TaskDetailDrawer({
 
               {targetOptions && (
                 <div className="drawer-section">
-                  <div className="drawer-sec-title">迁入当前供应商（{targetOptions.targetProvider}）</div>
+                  <div className="drawer-sec-title">迁入当前提供商（{targetOptions.targetProvider}）</div>
                   <p className="hint">{targetOptions.sourceNote}</p>
                   {targetOptions.missingKeyWarning && (
                     <div className="msg err">{targetOptions.missingKeyWarning}</div>
@@ -245,7 +245,7 @@ export default function TaskDetailDrawer({
                       title={!s.canMigrate ? (s.migrateBlockReason ?? "不可迁移") : undefined}
                       onClick={() => onMigrateSingle(s.threadId, selectedModel || null)}
                     >
-                      迁入当前供应商
+                      迁入当前提供商
                     </button>
                   </div>
                 </div>

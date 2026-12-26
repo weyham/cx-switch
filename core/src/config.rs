@@ -18,7 +18,7 @@ pub const DEFAULT_WEB_SEARCH_NOTE_MAX: usize = 20;
 pub const AGGREGATED_PREFIX: &str = "hcy-";
 /// Codex 侧 `experimental_bearer_token` 占位符；代理收到时绝不发往上游。
 pub const PROXY_MANAGED_TOKEN: &str = "PROXY_MANAGED";
-/// Codex 桌面版中 Halcyon 聚合供应商的固定标识。
+/// Codex 桌面版中 Halcyon 聚合提供商的固定标识。
 pub const HALCYON_PROVIDER_ID: &str = "halcyon";
 
 /// 校验 `(provider, model)` 是否符合 Halcyon 聚合前缀约束：
@@ -38,8 +38,8 @@ pub fn is_provider_model_compatible(provider: &str, model: &str) -> bool {
     }
 }
 
-/// 判定跨供应商任务迁移与模型修复是否允许在 `(source, target)` 之间切换。
-/// 允许任意非空且不同的源/目标供应商迁移（具体安全边界由迁移预检与写入守卫保障）。
+/// 判定跨提供商任务迁移与模型修复是否允许在 `(source, target)` 之间切换。
+/// 允许任意非空且不同的源/目标提供商迁移（具体安全边界由迁移预检与写入守卫保障）。
 pub fn is_supported_migration_pair(source: &str, target: &str) -> bool {
     let s = source.trim();
     let t = target.trim();
@@ -52,7 +52,7 @@ pub const DEFAULT_IMAGE_SLIM_THRESHOLD_MB: u64 = 50;
 pub const DEFAULT_IMAGE_SLIM_KEEP_RECENT: usize = 5;
 pub const WEB_SEARCH_MODES: [&str; 3] = ["drop", "note", "normalize"];
 
-/// 供应商兼容预设（驱动实时 compat 改写与用量模板默认识别的单一事实源）。
+/// 提供商兼容预设（驱动实时 compat 改写与用量模板默认识别的单一事实源）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Preset {
@@ -113,7 +113,7 @@ pub struct CompatOverrides {
     /// 单入口覆盖图片瘦身阈值（MB）；`Some(0)` 表示该入口禁用瘦身。
     pub image_slim_threshold_mb: Option<u64>,
     pub image_slim_keep_recent: Option<usize>,
-    /// 是否剥离跨供应商无法验证的 opaque `encrypted_content`（默认保守关闭）。
+    /// 是否剥离跨提供商无法验证的 opaque `encrypted_content`（默认保守关闭）。
     pub strip_encrypted_reasoning: Option<bool>,
     pub web_search: Option<String>,
     pub web_search_note_max: Option<usize>,
@@ -207,9 +207,9 @@ impl Default for UpstreamEntry {
         }
     }
 }
-/// 余额/额度查询覆盖配置（可选）：不写则按上游地址自动识别供应商。
+/// 余额/额度查询覆盖配置（可选）：不写则按上游地址自动识别提供商。
 /// `template`: deepseek / kimi / glm / custom / none（none 关闭该路由的查询）；
-/// `url`: 查询地址覆盖（template=custom 时必填；其余场景不常用，供应商改地址时免发包）；
+/// `url`: 查询地址覆盖（template=custom 时必填；其余场景不常用，提供商改地址时免发包）；
 /// `custom`: template=custom 时的声明式解析规则（见 [`CustomSpec`]）。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -219,7 +219,7 @@ pub struct BalanceCfg {
     pub custom: Option<CustomSpec>,
 }
 
-/// 用量查询声明式规则：从供应商响应 JSON 提取结构化档位行（QuotaRow）。
+/// 用量查询声明式规则：从提供商响应 JSON 提取结构化档位行（QuotaRow）。
 /// 规则只接触**响应体**，永远不接触 Authorization 头。
 ///
 /// 字段路径语法：`a.b[0].c`（`.` 分段、`[n]` 数组下标）；

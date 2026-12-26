@@ -263,7 +263,7 @@ function AutoRepairSection({
         </button>
       </div>
       <p className="hint">
-        切换模型或供应商时不再自动扫描或入队。请在下方任务列表中运行「深度诊断」并勾选入队；
+        切换模型或提供商时不再自动扫描或入队。请在下方任务列表中运行「深度诊断」并勾选入队；
         排队任务会在 Codex 完全退出后执行，执行前可取消。
         {queue?.targetModel ? ` 当前目标模型：${queue.targetModel}` : ""}
       </p>
@@ -272,7 +272,7 @@ function AutoRepairSection({
           <div className="repair-file">
             <div className="repair-file-path">
               待执行 {pending.length} 个任务
-              {pendingMigrations > 0 && ` · 含 ${pendingMigrations} 个供应商迁移`}
+              {pendingMigrations > 0 && ` · 含 ${pendingMigrations} 个提供商迁移`}
             </div>
             <div className="repair-file-meta">
               Codex 完全退出后执行
@@ -282,7 +282,7 @@ function AutoRepairSection({
             </div>
           </div>
           {pendingMigrations > 0 && (
-            <p className="hint">迁移前会备份。迁移后继续对话时，任务历史会发送给 {queue?.targetProvider || "目标供应商"}。</p>
+            <p className="hint">迁移前会备份。迁移后继续对话时，任务历史会发送给 {queue?.targetProvider || "目标提供商"}。</p>
           )}
           {expanded &&
             pending.map((item) => (
@@ -293,7 +293,7 @@ function AutoRepairSection({
                 </div>
                 <div className="repair-file-meta">
                   {item.migrationFrom
-                    ? `供应商迁移：${item.migrationFrom} → ${queue?.targetProvider || "目标供应商"}`
+                    ? `提供商迁移：${item.migrationFrom} → ${queue?.targetProvider || "目标提供商"}`
                     : "待执行"}
                   <button className="link-btn" disabled={executing} onClick={() => onCancel(item.threadId)}>
                     取消
@@ -373,7 +373,7 @@ function MigrationDetails({ result }: { result: MigrationPreview }) {
       <div className="card">
         <div className="card-title">本地检查</div>
         <dl>
-          <dt>供应商</dt>
+          <dt>提供商</dt>
           <dd>{result.currentProvider || "未知"} → {result.targetProvider || "未知"}</dd>
           <dt>模型</dt>
           <dd>{result.currentModel || "未知"} → {result.targetModel || "未知"}</dd>
@@ -385,7 +385,7 @@ function MigrationDetails({ result }: { result: MigrationPreview }) {
           <dd className={result.staleRoots > 0 ? "status-err" : undefined}>{result.staleRoots} 个</dd>
         </dl>
         {result.providerConflict && (
-          <div className="msg status-queue">当前供应商与目标不同。可在任务列表中查看迁移资格。</div>
+          <div className="msg status-queue">当前提供商与目标不同。可在任务列表中查看迁移资格。</div>
         )}
       </div>
       <div className="card">
@@ -411,7 +411,7 @@ function MigrationDetails({ result }: { result: MigrationPreview }) {
               </p>
             )}
             {replay.encryptedReasoning > 0 && (
-              <p className="hint">加密推理需复核目标供应商能否读取。</p>
+              <p className="hint">加密推理需复核目标提供商能否读取。</p>
             )}
             {(replay.completeToolPairs > 0 || replay.incompleteTools > 0) && (
               <p className="hint">工具调用与结果的配对情况需复核。</p>
@@ -986,11 +986,11 @@ export default function RepairPage({
             onChange={(e) => setSearchQuery(e.target.value)}
           />
           <select
-            aria-label="供应商筛选"
+            aria-label="提供商筛选"
             value={providerFilter}
             onChange={(e) => setProviderFilter(e.target.value)}
           >
-            <option value="all">全部供应商</option>
+            <option value="all">全部提供商</option>
             {providers.map((p) => (
               <option key={p} value={p}>{p}</option>
             ))}
@@ -1003,7 +1003,7 @@ export default function RepairPage({
             <option value="all">全部状态</option>
             <option value="healthy">正常</option>
             <option value="needs_repair">有可修复项</option>
-            <option value="provider_conflict">供应商冲突</option>
+            <option value="provider_conflict">提供商冲突</option>
             <option value="complex">复杂检查点</option>
           </select>
         </div>
@@ -1190,7 +1190,7 @@ export default function RepairPage({
                                 {r.archived && <span className="chip">已归档（只读）</span>}
                                 {conflict && (
                                   <span className="chip provider-conflict">
-                                    供应商冲突：{r.providerMismatch || "未知"} → {defaultProvider || "未知"}
+                                    提供商冲突：{r.providerMismatch || "未知"} → {defaultProvider || "未知"}
                                   </span>
                                 )}
                                 {r.modelMismatch != null && <span className="chip">模型不匹配</span>}
@@ -1212,8 +1212,8 @@ export default function RepairPage({
                               {conflict && r.diag && (
                                 <div className="hint">
                                   {migratable
-                                    ? "可迁移供应商，手动提交前需确认。"
-                                    : "此任务的供应商冲突无法通过迁移处理。"}
+                                    ? "可迁移提供商，手动提交前需确认。"
+                                    : "此任务的提供商冲突无法通过迁移处理。"}
                                   {!migratable && !diagnosticOnly && "仅修复其他问题，模型保持不变。"}
                                 </div>
                               )}
@@ -1249,7 +1249,7 @@ export default function RepairPage({
 
       {preview && preview !== "loading" && (
         <MigrationDialog title="迁移预检" titleId="migration-title" onClose={onClosePreview}>
-          <p className="hint">仅在本地只读检查，未向供应商发送请求，也未迁移任务。</p>
+          <p className="hint">仅在本地只读检查，未向提供商发送请求，也未迁移任务。</p>
           {preview === "error" ? (
             <div className="msg err" role="alert">无法完成预检。请检查任务 ID 或深链，确认本地任务可用后重试。</div>
           ) : (
@@ -1259,7 +1259,7 @@ export default function RepairPage({
       )}
 
       {migrationConfirmation && (
-        <MigrationDialog title="确认跨供应商迁移" titleId="migration-confirm-title" onClose={onCancelMigration}>
+        <MigrationDialog title="确认跨提供商迁移" titleId="migration-confirm-title" onClose={onCancelMigration}>
           <p>
             所选 {migrationConfirmation.threadIds.length} 个任务将重新检查，
             其中 {migrationConfirmation.migrationIds.length} 个当前可迁移。

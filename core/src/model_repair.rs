@@ -1,8 +1,8 @@
-//! 只读诊断线程的模型与供应商是否匹配。
+//! 只读诊断线程的模型与提供商是否匹配。
 //!
 //! 扫描全量 `~/.codex/sessions\**\*.jsonl`，按 thread 聚合（同 thread 多分片
 //! 合并到同一 task 的 files）。以状态库指向的活动分片为准，缺失时回退到
-//! 修改时间最新的分片。供应商冲突独立于模型目录，不能通过 resume 切换。
+//! 修改时间最新的分片。提供商冲突独立于模型目录，不能通过 resume 切换。
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -56,7 +56,7 @@ pub struct TaskModelReport {
     pub project: Option<String>,
     /// 线程来源（state DB `thread_source`，如 `guardian_review`）。
     pub thread_source: Option<String>,
-    /// 跨供应商必须经过迁移流程。
+    /// 跨提供商必须经过迁移流程。
     pub provider_mismatch: Option<String>,
     pub can_migrate: bool,
     /// 是否属于已归档任务（只读诊断，禁止自动修复或迁移）。
@@ -218,7 +218,7 @@ fn nonempty(value: &str) -> Option<&str> {
 }
 
 /// 全量扫描与执行前复核共用同一判定。只在当前分片内取最后一个有效字段，
-/// session_meta 的创建时供应商仅作后备，不与后续权威设置重复比较。
+/// session_meta 的创建时提供商仅作后备，不与后续权威设置重复比较。
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RolloutAuthority {
     pub(crate) model: Option<String>,
@@ -683,7 +683,7 @@ fn active_shard<'a>(files: &'a [ScannedFile], preferred: Option<&Path>) -> Optio
     files.iter().max_by_key(|f| (f.modified, &f.path))
 }
 
-/// 扫描会话目录，返回模型或供应商不匹配的线程。历史分片只参与明细展示。
+/// 扫描会话目录，返回模型或提供商不匹配的线程。历史分片只参与明细展示。
 pub fn scan_model_mismatches(sessions_root: &Path, info: &ModelInfo) -> Vec<TaskModelReport> {
     scan_for_threads(sessions_root, info, None)
 }

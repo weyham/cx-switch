@@ -1,14 +1,14 @@
-//! 余额/额度查询：按上游地址识别供应商，构造查询 URL，解析响应为结构化档位行。
+//! 余额/额度查询：按上游地址识别提供商，构造查询 URL，解析响应为结构化档位行。
 //!
-//! 供应商语义不同：DeepSeek 是余额制（¥），Kimi coding 与 GLM 是套餐额度制
+//! 提供商语义不同：DeepSeek 是余额制（¥），Kimi coding 与 GLM 是套餐额度制
 //! （5 小时滚动窗口 / 周 / 月等多档，各带重置时间）。统一解析为 [`QuotaRow`] 列表，
 //! 托盘菜单显示最紧一档 + 子菜单看全部，设置面板看完整表格。
 //!
-//! 解析走**统一声明式规则引擎**（[`parse_custom`]）：内置三家供应商模板只是内置的
+//! 解析走**统一声明式规则引擎**（[`parse_custom`]）：内置三家提供商模板只是内置的
 //! [`CustomSpec`] 等价物，与用户配置的 `template = "custom"` 走同一条解析路径，
 //! 不存在两套逻辑。路由配置 `balance = { url, template, custom }`：
 //! template: deepseek / kimi / glm / custom / none；不写则按上游地址自动识别——
-//! 换 URL、新增同形状供应商、接入全新形状供应商都只需要改配置，不用发包。
+//! 换 URL、新增同形状提供商、接入全新形状提供商都只需要改配置，不用发包。
 //!
 //! 调研证据：
 //! - DeepSeek：官方文档 `GET /user/balance`（无 key 探测 401）
@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 
 use crate::config::{CustomSpec, FlagSuffix, Route, RowSource, RowSpec, SortRule};
 
-/// 解析器模板（= 供应商响应形状）。
+/// 解析器模板（= 提供商响应形状）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provider {
     DeepSeek,
@@ -62,7 +62,7 @@ impl QuotaRow {
     }
 }
 
-/// 按上游 URL 的 host 识别供应商。
+/// 按上游 URL 的 host 识别提供商。
 pub fn detect(upstream: &str) -> Provider {
     let host = upstream
         .split("://")
@@ -103,7 +103,7 @@ fn builtin_url(provider: Provider, upstream: &str) -> Option<String> {
     }
 }
 
-/// 一个路由最终生效的查询：供应商标识 + URL + 解析规则。
+/// 一个路由最终生效的查询：提供商标识 + URL + 解析规则。
 #[derive(Debug, Clone)]
 pub struct ResolvedQuery {
     pub provider: Provider,
@@ -591,7 +591,7 @@ fn collect_source(spec: &CustomSpec, src: &RowSource, root: &Value) -> Vec<Quota
     rows
 }
 
-/// 统一解析入口：按声明式规则把供应商响应解析为档位行列表。
+/// 统一解析入口：按声明式规则把提供商响应解析为档位行列表。
 /// 提取不到任何行 → Err（面板显示"解析失败"，原始响应仍可见，不崩溃、不显假零）。
 pub fn parse_custom(spec: &CustomSpec, body: &Value) -> Result<Vec<QuotaRow>, String> {
     validate_custom(spec)?;
@@ -621,7 +621,7 @@ pub fn parse_custom(spec: &CustomSpec, body: &Value) -> Result<Vec<QuotaRow>, St
     Ok(rows)
 }
 
-// ---------- 内置供应商模板（= 内置 CustomSpec，与用户规则走同一解析路径） ----------
+// ---------- 内置提供商模板（= 内置 CustomSpec，与用户规则走同一解析路径） ----------
 
 fn map_of(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs
@@ -630,7 +630,7 @@ fn map_of(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// 内置供应商模板的声明式等价物。
+/// 内置提供商模板的声明式等价物。
 ///
 /// DeepSeek：单行余额（currency 经 field_map 转符号；is_available=false 追加"（不可用）"）。
 /// Kimi：usages 键→窗口映射（label 取键名，used_ratio ×100；周档绝对值取根 usage，
@@ -779,7 +779,7 @@ pub fn parse_resolved(query: &ResolvedQuery, body: &Value) -> Result<Vec<QuotaRo
     }
 }
 
-/// 按内置供应商模板解析响应。
+/// 按内置提供商模板解析响应。
 pub fn parse(provider: Provider, body: &Value) -> Result<Vec<QuotaRow>, String> {
     if provider == Provider::Kimi {
         parse_kimi(body)

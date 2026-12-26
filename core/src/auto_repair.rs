@@ -154,7 +154,7 @@ pub struct AutoRepairQueue {
     /// 本队列的目标模型（触发时的默认模型）。
     #[serde(default)]
     pub target_model: String,
-    /// 旧队列没有供应商信息，启动时重新评估模型项。
+    /// 旧队列没有提供商信息，启动时重新评估模型项。
     #[serde(default)]
     pub target_provider: String,
     /// 写入者冲突后的最早重试时间（epoch 毫秒）；0 表示可立即执行。
@@ -242,7 +242,7 @@ fn resume_skip_reason(message: &str) -> Option<&'static str> {
     if error.contains("cannot change this thread's model provider")
         || (error.contains("this chat uses") && error.contains("current provider is"))
     {
-        Some("供应商不一致，需要单独迁移。未切换模型")
+        Some("提供商不一致，需要单独迁移。未切换模型")
     } else if error.contains("unloaded multi-agent v2 sub-agent") {
         Some("子任务无法单独恢复")
     } else if error.contains("no rollout found")
@@ -603,7 +603,7 @@ impl AutoRepair {
                             Err(e) => errors.push(format!("迁移失败：{e}")),
                         }
                     }
-                    _ => errors.push("供应商或目标模型已变化，请重新扫描".to_string()),
+                    _ => errors.push("提供商或目标模型已变化，请重新扫描".to_string()),
                 }
             }
             if kinds.roots && errors.is_empty() && kinds.migration && running(&[]) {
@@ -707,7 +707,7 @@ impl AutoRepair {
                 );
                 if conflict.is_some() {
                     skipped = true;
-                    details.push("模型：供应商不一致，需要单独迁移。未切换模型".into());
+                    details.push("模型：提供商不一致，需要单独迁移。未切换模型".into());
                 } else {
                     let target_info = ModelInfo::load(codex_home);
                     if !target_info.as_ref().is_some_and(|info| {
@@ -879,7 +879,7 @@ fn warn_provider_model_mismatch(provider: &str, model: &str) {
     let safe_provider = crate::server::redact_secret_like_tokens(provider);
     let safe_model = crate::server::redact_secret_like_tokens(model);
     log::warn!(
-        "默认模型与当前供应商不匹配，跳过入队与执行 provider={safe_provider} model={safe_model}"
+        "默认模型与当前提供商不匹配，跳过入队与执行 provider={safe_provider} model={safe_model}"
     );
 }
 

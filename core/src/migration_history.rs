@@ -291,7 +291,7 @@ impl Replay {
                 }
             }
             "web_search_call" | "image_generation_call" | "mcp_call" => {}
-            // Codex 本地状态记录，不属于可发送给模型供应商的回放内容。
+            // Codex 本地状态记录，不属于可发送给模型提供商的回放内容。
             "additional_tools" | "configuration_update" => {}
             _ => return Err(INVALID),
         }

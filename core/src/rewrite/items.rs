@@ -198,7 +198,7 @@ pub fn is_empty_reasoning(item: &Value) -> bool {
 ///
 /// 真实 provider 加密内容是不透明长 blob；`UUID-0` 这种形态是部分
 /// provider 在 Responses 兼容响应里返回的 response-id 式引用。它只有
-/// 原 provider 能理解，切换模型/供应商后再回放会触发校验失败。
+/// 原 provider 能理解，切换模型/提供商后再回放会触发校验失败。
 fn is_unverifiable_encrypted_content(value: &str) -> bool {
     let Some((candidate, ordinal)) = value.rsplit_once('-') else {
         return false;
@@ -219,7 +219,7 @@ pub fn strip_unverifiable_encrypted_content(item: &Value) -> Option<Value> {
 /// 删除跨 provider 不可验证的 `encrypted_content`。
 ///
 /// 当 `strip_opaque` 为 `true` 时，带有可读明文（`content` / `summary`）的
-/// reasoning 上任意非空 `encrypted_content` 都会被移除（用于严格跨供应商回放）。
+/// reasoning 上任意非空 `encrypted_content` 都会被移除（用于严格跨提供商回放）。
 pub fn strip_unverifiable_encrypted_content_with_opaque(
     item: &Value,
     strip_opaque: bool,

@@ -258,7 +258,7 @@ fn regression_glm_quota() {
     );
 }
 
-// ---------- 异常退化（供应商改形状） ----------
+// ---------- 异常退化（提供商改形状） ----------
 
 #[test]
 fn degraded_shape_errors_but_does_not_crash() {

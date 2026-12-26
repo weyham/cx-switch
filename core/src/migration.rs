@@ -257,7 +257,7 @@ pub fn preview(home: &Path, input: &str, info: &ModelInfo) -> Result<MigrationPr
     })
 }
 
-/// 目标迁移供应商的默认模型与候选清单（供任务中心与迁移对话框展示）。
+/// 目标迁移提供商的默认模型与候选清单（供任务中心与迁移对话框展示）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MigrationTargetOptions {
@@ -347,7 +347,7 @@ fn read_models_cache_candidates(codex_home: &Path, target_provider: &str) -> Vec
     out
 }
 
-/// 按当前 Codex 活跃供应商解析默认迁移目标模型与候选列表（仅接受已配置 API Key 的入口 key 集合，不传递明文密钥）。
+/// 按当前 Codex 活跃提供商解析默认迁移目标模型与候选列表（仅接受已配置 API Key 的入口 key 集合，不传递明文密钥）。
 pub fn resolve_migration_target_options_with_keys(
     codex_home: &Path,
     resolved: &crate::config::ResolvedConfig,
@@ -412,9 +412,9 @@ pub fn resolve_migration_target_options_with_keys(
         }
     }
     let source_note = if default_model.is_some() {
-        "默认沿用 config.toml 中与目标供应商兼容的模型".to_string()
+        "默认沿用 config.toml 中与目标提供商兼容的模型".to_string()
     } else {
-        "config.toml 当前模型与目标供应商不兼容，请手动选择目标模型".to_string()
+        "config.toml 当前模型与目标提供商不兼容，请手动选择目标模型".to_string()
     };
     MigrationTargetOptions {
         target_provider,
@@ -425,7 +425,7 @@ pub fn resolve_migration_target_options_with_keys(
     }
 }
 
-/// 按当前 Codex 活跃供应商解析默认迁移目标模型与候选列表。
+/// 按当前 Codex 活跃提供商解析默认迁移目标模型与候选列表。
 pub fn resolve_migration_target_options(
     codex_home: &Path,
     resolved: &crate::config::ResolvedConfig,
