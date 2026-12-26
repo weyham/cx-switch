@@ -17,6 +17,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use serde_json::{json, Value};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -186,6 +187,155 @@ impl AppServerClient {
         }
         Ok(())
     }
+
+    /// 官方 `thread/archive`：`{"threadId": "<string>"}`。
+    pub fn archive_thread(&mut self, thread_id: &str) -> Result<(), String> {
+        self.request("thread/archive", archive_params(thread_id))
+            .map(|_| ())
+    }
+
+    /// 官方 `thread/unarchive`：`{"threadId": "<string>"}`。
+    pub fn unarchive_thread(&mut self, thread_id: &str) -> Result<(), String> {
+        self.request("thread/unarchive", unarchive_params(thread_id))
+            .map(|_| ())
+    }
+
+    /// 官方 `thread/delete`：`{"threadId": "<string>"}`。
+    pub fn delete_thread(&mut self, thread_id: &str) -> Result<(), String> {
+        self.request("thread/delete", delete_params(thread_id))
+            .map(|_| ())
+    }
+
+    /// 官方 `thread/name/set`：`{"threadId": "<string>", "name": "<string>"}`。
+    pub fn set_thread_name(&mut self, thread_id: &str, name: &str) -> Result<(), String> {
+        self.request("thread/name/set", set_name_params(thread_id, name))
+            .map(|_| ())
+    }
+}
+
+/// 构造 `thread/archive` 参数（schema required: `["threadId"]`）。
+pub fn archive_params(thread_id: &str) -> Value {
+    json!({ "threadId": thread_id })
+}
+
+/// 构造 `thread/unarchive` 参数（schema required: `["threadId"]`）。
+pub fn unarchive_params(thread_id: &str) -> Value {
+    json!({ "threadId": thread_id })
+}
+
+/// 构造 `thread/delete` 参数（schema required: `["threadId"]`）。
+pub fn delete_params(thread_id: &str) -> Value {
+    json!({ "threadId": thread_id })
+}
+
+/// 构造 `thread/name/set` 参数（schema required: `["name", "threadId"]`）。
+pub fn set_name_params(thread_id: &str, name: &str) -> Value {
+    json!({ "threadId": thread_id, "name": name })
+}
+
+/// 任务中心支持的官方批处理动作。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskBatchAction {
+    Archive,
+    Unarchive,
+    Delete,
+    Rename(String),
+}
+
+/// 单条批处理结果状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BatchItemStatus {
+    Done,
+    Failed,
+    Aborted,
+}
+
+/// 单条批处理结果明细。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchItemOutcome {
+    pub thread_id: String,
+    pub status: BatchItemStatus,
+    pub error: Option<String>,
+    pub backup_path: Option<String>,
+}
+
+/// 批处理执行器：每项执行前都重新调用 `is_busy`；
+/// 一旦检测到 Codex 桌面版启动，立即将当前及剩余所有项标记为 `Aborted`。
+pub fn run_batch_with_probe<P, F>(
+    thread_ids: &[String],
+    mut is_busy: P,
+    mut run_one: F,
+) -> Vec<BatchItemOutcome>
+where
+    P: FnMut() -> bool,
+    F: FnMut(&str) -> Result<Option<String>, String>,
+{
+    let mut outcomes = Vec::with_capacity(thread_ids.len());
+    let mut aborted = false;
+    for id in thread_ids {
+        if !aborted && is_busy() {
+            aborted = true;
+        }
+        if aborted {
+            outcomes.push(BatchItemOutcome {
+                thread_id: id.clone(),
+                status: BatchItemStatus::Aborted,
+                error: Some("检测到 Codex 已启动，已中止剩余操作".to_string()),
+                backup_path: None,
+            });
+            continue;
+        }
+        match run_one(id) {
+            Ok(backup_path) => outcomes.push(BatchItemOutcome {
+                thread_id: id.clone(),
+                status: BatchItemStatus::Done,
+                error: None,
+                backup_path,
+            }),
+            Err(err) => outcomes.push(BatchItemOutcome {
+                thread_id: id.clone(),
+                status: BatchItemStatus::Failed,
+                error: Some(err),
+                backup_path: None,
+            }),
+        }
+    }
+    outcomes
+}
+
+/// 复用单个 `AppServerClient` 串行执行官方任务管理批处理，每项前重新探测桌面版进程。
+pub fn execute_batch_actions<B>(
+    codex_exe: &Path,
+    cwd: &Path,
+    action: &TaskBatchAction,
+    thread_ids: &[String],
+    mut before_item: B,
+) -> Result<Vec<BatchItemOutcome>, String>
+where
+    B: FnMut(&str) -> Result<Option<String>, String>,
+{
+    if crate::auto_repair::is_codex_running(&[]) {
+        return Err("Codex 正在运行，请先完全退出 Codex 后再执行任务管理操作".to_string());
+    }
+    let mut client = AppServerClient::spawn(codex_exe, cwd)?;
+    let self_pid = client.pid();
+    let outcomes = run_batch_with_probe(
+        thread_ids,
+        || crate::auto_repair::is_codex_running(&[self_pid]),
+        |thread_id| {
+            let backup_path = before_item(thread_id)?;
+            match action {
+                TaskBatchAction::Archive => client.archive_thread(thread_id)?,
+                TaskBatchAction::Unarchive => client.unarchive_thread(thread_id)?,
+                TaskBatchAction::Delete => client.delete_thread(thread_id)?,
+                TaskBatchAction::Rename(name) => client.set_thread_name(thread_id, name)?,
+            }
+            Ok(backup_path)
+        },
+    );
+    Ok(outcomes)
 }
 
 /// 只请求恢复状态和元数据，省略响应中的 thread.turns。
@@ -219,4 +369,63 @@ impl Drop for AppServerClient {
 pub fn response_matches(msg: &Value, id: u64) -> bool {
     msg.get("id").and_then(Value::as_u64) == Some(id)
         && (msg.get("result").is_some() || msg.get("error").is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_action_params_match_verified_app_server_schemas() {
+        assert_eq!(archive_params("tid-1"), json!({ "threadId": "tid-1" }));
+        assert_eq!(unarchive_params("tid-2"), json!({ "threadId": "tid-2" }));
+        assert_eq!(delete_params("tid-3"), json!({ "threadId": "tid-3" }));
+        assert_eq!(
+            set_name_params("tid-4", "新标题"),
+            json!({ "threadId": "tid-4", "name": "新标题" })
+        );
+    }
+
+    #[test]
+    fn batch_runner_aborts_remaining_items_when_probe_flips_busy() {
+        let ids = vec!["t1".to_string(), "t2".to_string(), "t3".to_string()];
+        let mut checks = 0usize;
+        let outcomes = run_batch_with_probe(
+            &ids,
+            || {
+                checks += 1;
+                checks >= 2
+            },
+            |id| Ok(Some(format!("backup-{id}"))),
+        );
+        assert_eq!(outcomes.len(), 3);
+        assert_eq!(outcomes[0].status, BatchItemStatus::Done);
+        assert_eq!(outcomes[0].backup_path.as_deref(), Some("backup-t1"));
+        assert_eq!(outcomes[1].status, BatchItemStatus::Aborted);
+        assert_eq!(outcomes[2].status, BatchItemStatus::Aborted);
+        assert!(outcomes[1]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("Codex 已启动")));
+    }
+
+    #[test]
+    fn batch_runner_continues_after_single_item_failure() {
+        let ids = vec!["t1".to_string(), "t2".to_string(), "t3".to_string()];
+        let outcomes = run_batch_with_probe(
+            &ids,
+            || false,
+            |id| {
+                if id == "t2" {
+                    Err("备份失败".to_string())
+                } else {
+                    Ok(None)
+                }
+            },
+        );
+        assert_eq!(outcomes[0].status, BatchItemStatus::Done);
+        assert_eq!(outcomes[1].status, BatchItemStatus::Failed);
+        assert_eq!(outcomes[1].error.as_deref(), Some("备份失败"));
+        assert_eq!(outcomes[2].status, BatchItemStatus::Done);
+    }
 }

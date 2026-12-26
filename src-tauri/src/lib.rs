@@ -400,6 +400,12 @@ pub fn run() {
             commands::run_compat_check_now,
             commands::scan_repair_backups,
             commands::cleanup_repair_backups,
+            commands::list_codex_tasks,
+            commands::get_codex_task_detail,
+            commands::get_migration_target_options,
+            commands::manage_codex_tasks,
+            commands::open_task_folder,
+            commands::export_tasks_report,
         ])
         .on_window_event(|window, event| {
             // 托盘应用惯例：关闭主窗口 = 隐藏到托盘，而不是退出

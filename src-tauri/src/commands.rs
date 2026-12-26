@@ -1026,3 +1026,217 @@ pub async fn cleanup_repair_backups(
     .await
     .map_err(|e| format!("清理历史备份失败：{e}"))?
 }
+
+/// 列出 Codex 任务中心的任务摘要（纯只读）。
+#[tauri::command]
+pub async fn list_codex_tasks(
+    filter: Option<halcyon_core::task_center::TaskFilter>,
+) -> Result<Value, String> {
+    let home = crate::auto_repair_loop::codex_home()
+        .ok_or_else(|| "找不到用户主目录，无法读取任务列表".to_string())?;
+    let f = filter.unwrap_or_default();
+    let tasks = tauri::async_runtime::spawn_blocking(move || {
+        let info = halcyon_core::rewrite::ModelInfo::load(&home);
+        halcyon_core::task_center::list_tasks(&home, info.as_ref(), &f)
+    })
+    .await
+    .map_err(|e| format!("读取任务列表失败：{e}"))?;
+    let codex_running = halcyon_core::auto_repair::is_codex_running(&[]);
+    Ok(json!({ "tasks": tasks, "codex_running": codex_running }))
+}
+
+/// 获取单个 Codex 任务的只读详情（分片明细、失效目录、血缘断链与回放错误）。
+#[tauri::command]
+pub async fn get_codex_task_detail(thread_id: String) -> Result<Value, String> {
+    let home = crate::auto_repair_loop::codex_home()
+        .ok_or_else(|| "找不到用户主目录，无法读取任务详情".to_string())?;
+    let detail = tauri::async_runtime::spawn_blocking(move || {
+        let info = halcyon_core::rewrite::ModelInfo::load(&home);
+        halcyon_core::task_center::get_task_detail(&home, info.as_ref(), &thread_id)
+    })
+    .await
+    .map_err(|e| format!("读取任务详情失败：{e}"))??;
+    serde_json::to_value(detail).map_err(|e| e.to_string())
+}
+
+/// 解析当前 Codex 活跃供应商对应的默认迁移目标模型与候选列表。
+#[tauri::command]
+pub async fn get_migration_target_options(app: AppHandle) -> Result<Value, String> {
+    let home = crate::auto_repair_loop::codex_home()
+        .ok_or_else(|| "找不到用户主目录，无法解析迁移目标".to_string())?;
+    let (raw, _) = config::load_default();
+    let resolved = config::ResolvedConfig::try_from(raw).unwrap_or(config::ResolvedConfig {
+        listen: config::DEFAULT_LISTEN.to_string(),
+        log_level: "info".to_string(),
+        log_file: String::new(),
+        routes: Vec::new(),
+        orphan_header: true,
+        image_slim_threshold_mb: config::DEFAULT_IMAGE_SLIM_THRESHOLD_MB,
+        image_slim_keep_recent: config::DEFAULT_IMAGE_SLIM_KEEP_RECENT,
+        usage_display: config::UsageDisplay::Used,
+    });
+    let state = app.state::<ShimState>();
+    let configured_keys: std::collections::HashSet<String> = state
+        .secrets
+        .lock()
+        .unwrap()
+        .statuses()
+        .into_iter()
+        .filter(|(_, s)| s.configured)
+        .map(|(k, _)| k)
+        .collect();
+    let opts = tauri::async_runtime::spawn_blocking(move || {
+        halcyon_core::migration::resolve_migration_target_options_with_keys(
+            &home,
+            &resolved,
+            &configured_keys,
+        )
+    })
+    .await
+    .map_err(|e| format!("解析迁移目标失败：{e}"))?;
+    serde_json::to_value(opts).map_err(|e| e.to_string())
+}
+
+/// 通过官方 `codex.exe app-server` 批量执行任务归档 / 取消归档 / 删除 / 重命名。
+/// Codex 运行中或自动修复执行中一律硬拒绝；每项执行前重新探测 Codex 进程。
+#[tauri::command]
+pub async fn manage_codex_tasks(
+    app: AppHandle,
+    action: String,
+    thread_ids: Vec<String>,
+    new_name: Option<String>,
+    backup_before_delete: Option<bool>,
+) -> Result<Value, String> {
+    use halcyon_core::appserver::{self, TaskBatchAction};
+
+    if thread_ids.is_empty() {
+        return Err("请至少选择一个任务".to_string());
+    }
+    let parsed_action = match action.trim() {
+        "archive" => TaskBatchAction::Archive,
+        "unarchive" => TaskBatchAction::Unarchive,
+        "delete" => TaskBatchAction::Delete,
+        "rename" => {
+            let trimmed = new_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "重命名时请输入非空标题".to_string())?;
+            TaskBatchAction::Rename(trimmed.to_string())
+        }
+        other => return Err(format!("不支持的任务操作：{other}")),
+    };
+    {
+        let state = app.state::<ShimState>();
+        if *state.auto_repair_executing.lock().unwrap() {
+            return Err("自动修复正在执行，请等待本轮结束后再操作".to_string());
+        }
+    }
+    if halcyon_core::auto_repair::is_codex_running(&[]) {
+        return Err("Codex 正在运行，请先完全退出 Codex 后再执行任务管理操作".to_string());
+    }
+    let home = crate::auto_repair_loop::codex_home()
+        .ok_or_else(|| "找不到用户主目录，无法执行任务管理操作".to_string())?;
+    let codex_exe = appserver::default_install_root()
+        .and_then(|root| appserver::find_codex_exe(&root))
+        .ok_or_else(|| "未找到本地捆绑的 codex.exe（app-server）".to_string())?;
+    let data_dir = crate::auto_repair_loop::data_dir();
+    let do_backup =
+        matches!(parsed_action, TaskBatchAction::Delete) && backup_before_delete.unwrap_or(false);
+
+    let outcomes = tauri::async_runtime::spawn_blocking(move || {
+        appserver::execute_batch_actions(&codex_exe, &home, &parsed_action, &thread_ids, |tid| {
+            if !do_backup {
+                return Ok(None);
+            }
+            let shards = halcyon_core::task_center::collect_thread_shard_paths(&home, tid);
+            let backup_dir =
+                halcyon_core::task_center::backup_thread_shards(&data_dir, &home, tid, &shards)?;
+            Ok(Some(backup_dir.display().to_string()))
+        })
+    })
+    .await
+    .map_err(|e| format!("任务批处理执行异常：{e}"))??;
+    Ok(json!({ "outcomes": outcomes }))
+}
+
+/// 打开指定任务的工作目录（不存在时回退至其会话分片所在目录）。不接受前端任意路径。
+#[tauri::command]
+pub async fn open_task_folder(thread_id: String) -> Result<Value, String> {
+    let home =
+        crate::auto_repair_loop::codex_home().ok_or_else(|| "找不到用户主目录".to_string())?;
+    let target_dir = tauri::async_runtime::spawn_blocking(move || {
+        let info = halcyon_core::rewrite::ModelInfo::load(&home);
+        let detail = halcyon_core::task_center::get_task_detail(&home, info.as_ref(), &thread_id)?;
+        if let Some(cwd) = detail.summary.cwd.as_deref() {
+            let p = std::path::Path::new(cwd);
+            if p.is_absolute() && p.is_dir() {
+                return Ok::<std::path::PathBuf, String>(p.to_path_buf());
+            }
+        }
+        let shards = halcyon_core::task_center::collect_thread_shard_paths(&home, &thread_id);
+        if let Some(parent) = shards.first().and_then(|s| s.parent()) {
+            return Ok(parent.to_path_buf());
+        }
+        Err("该任务的工作目录不存在，且未找到本地分片文件".to_string())
+    })
+    .await
+    .map_err(|e| format!("定位任务目录失败：{e}"))??;
+
+    #[cfg(target_os = "windows")]
+    let spawn_res = std::process::Command::new("explorer.exe")
+        .arg(&target_dir)
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let spawn_res = std::process::Command::new("open").arg(&target_dir).spawn();
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let spawn_res = std::process::Command::new("xdg-open")
+        .arg(&target_dir)
+        .spawn();
+    spawn_res.map_err(|e| format!("打开目录失败：{e}"))?;
+    Ok(json!({ "opened": true }))
+}
+
+/// 导出脱敏任务报告（弹原生保存对话框，仅写元数据与诊断标志）。
+#[tauri::command]
+pub async fn export_tasks_report(
+    format: String,
+    filter: Option<halcyon_core::task_center::TaskFilter>,
+) -> Result<Option<String>, String> {
+    let fmt = format.trim().to_ascii_lowercase();
+    if fmt != "json" && fmt != "csv" {
+        return Err(format!("不支持的导出格式：{format}（仅支持 json 或 csv）"));
+    }
+    let home =
+        crate::auto_repair_loop::codex_home().ok_or_else(|| "找不到用户主目录".to_string())?;
+    let f = filter.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        let info = halcyon_core::rewrite::ModelInfo::load(&home);
+        let tasks = halcyon_core::task_center::list_tasks(&home, info.as_ref(), &f);
+        let (default_name, filter_label, contents) = if fmt == "json" {
+            (
+                "cx-switch-tasks.json",
+                "JSON",
+                halcyon_core::task_center::export_tasks_report_json(&tasks)?,
+            )
+        } else {
+            (
+                "cx-switch-tasks.csv",
+                "CSV",
+                halcyon_core::task_center::export_tasks_report_csv(&tasks),
+            )
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("导出脱敏任务报告")
+            .set_file_name(default_name)
+            .add_filter(filter_label, &[fmt.as_str()])
+            .save_file()
+        else {
+            return Ok(None);
+        };
+        std::fs::write(&path, contents).map_err(|e| format!("写入报告失败：{e}"))?;
+        Ok(Some(path.display().to_string()))
+    })
+    .await
+    .map_err(|e| format!("导出任务报告失败：{e}"))?
+}

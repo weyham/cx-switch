@@ -347,11 +347,11 @@ fn read_models_cache_candidates(codex_home: &Path, target_provider: &str) -> Vec
     out
 }
 
-/// 按当前 Codex 活跃供应商解析默认迁移目标模型与候选列表。
-pub fn resolve_migration_target_options(
+/// 按当前 Codex 活跃供应商解析默认迁移目标模型与候选列表（仅接受已配置 API Key 的入口 key 集合，不传递明文密钥）。
+pub fn resolve_migration_target_options_with_keys(
     codex_home: &Path,
     resolved: &crate::config::ResolvedConfig,
-    secrets: &crate::secrets::SecretsStore,
+    configured_keys: &std::collections::HashSet<String>,
 ) -> MigrationTargetOptions {
     let (target_provider, config_model) = read_codex_target_config(codex_home);
     if target_provider == crate::config::HALCYON_PROVIDER_ID {
@@ -362,11 +362,7 @@ pub fn resolve_migration_target_options(
             if route.models.is_empty() {
                 continue;
             }
-            let has_key = secrets
-                .get_plaintext(&route.name)
-                .ok()
-                .flatten()
-                .is_some_and(|k| !k.trim().is_empty());
+            let has_key = configured_keys.contains(&route.name);
             for model in &route.models {
                 let id = crate::config::format_aggregated_model(&route.name, &model.id);
                 if seen.insert(id.clone()) {
@@ -427,6 +423,21 @@ pub fn resolve_migration_target_options(
         missing_key_warning: None,
         source_note,
     }
+}
+
+/// 按当前 Codex 活跃供应商解析默认迁移目标模型与候选列表。
+pub fn resolve_migration_target_options(
+    codex_home: &Path,
+    resolved: &crate::config::ResolvedConfig,
+    secrets: &crate::secrets::SecretsStore,
+) -> MigrationTargetOptions {
+    let configured_keys: std::collections::HashSet<String> = secrets
+        .statuses()
+        .into_iter()
+        .filter(|(_, s)| s.configured)
+        .map(|(k, _)| k)
+        .collect();
+    resolve_migration_target_options_with_keys(codex_home, resolved, &configured_keys)
 }
 
 #[cfg(test)]

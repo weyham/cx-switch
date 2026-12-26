@@ -1,0 +1,1390 @@
+//! Codex 任务中心只读盘点、安全备份与脱敏导出。
+//!
+//! 纪律边界：
+//! - 本模块对 `state_5.sqlite`、`.codex-global-state.sqlite`、`sessions/` 与
+//!   `archived_sessions/` 一律**只读**，绝不直接 `DELETE FROM state_5.sqlite`
+//!   或手删会话分片；一切归档 / 取消归档 / 删除 / 重命名必须走官方
+//!   `codex.exe app-server` JSON-RPC。
+//! - 导出报告只包含元数据与诊断计数，绝不包含对话正文、凭据或本机用户主目录前缀。
+
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::model_repair::{
+    conflicting_provider, is_guardian_review_payload, load_display_index, model_mismatches,
+    open_state_db, GUARDIAN_REVIEW_SOURCE,
+};
+use crate::repair::{
+    is_compressed_shard, is_rollout_shard, read_history_base, shard_ref_id, shard_uncompressed_len,
+};
+use crate::rewrite::ModelInfo;
+
+/// 复杂检查点字段（与 `migration_history::plan_append` 保持一致）。
+const COMPLEX_CHECKPOINT_FIELDS: [&str; 3] =
+    ["retained_context", "guardian_history", "resume_metadata"];
+
+const MAX_SCAN_DECODED_BYTES: u64 = 512 * 1024 * 1024;
+
+/// 任务中心列表过滤参数。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskFilter {
+    #[serde(default)]
+    pub include_archived: bool,
+    #[serde(default)]
+    pub include_guardian_review: bool,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// `"all" | "migratable" | "blocked" | "needs_repair" | "archived" | "cwd_missing"`
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+/// 单个任务在列表页展示的只读盘点摘要。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskSummary {
+    pub thread_id: String,
+    pub title: Option<String>,
+    pub project: Option<String>,
+    pub cwd: Option<String>,
+    pub cwd_exists: Option<bool>,
+    pub model_provider: Option<String>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    /// `"normal" | "subagent" | "guardian_review"`
+    pub source: String,
+    pub archived: bool,
+    pub created_at: Option<i64>,
+    pub updated_at: Option<i64>,
+    pub rollout_path: Option<String>,
+    /// `".jsonl" | ".jsonl.zst" | "missing"`
+    pub shard_format: String,
+    pub shard_count: usize,
+    pub total_bytes: u64,
+    pub has_complex_checkpoint: bool,
+    pub provider_mismatch: Option<String>,
+    pub model_mismatch: Option<String>,
+    pub can_migrate: bool,
+    pub migrate_block_reason: Option<String>,
+    pub stale_roots_count: usize,
+    pub lineage_breaks_count: usize,
+    pub oversized_images: usize,
+    pub is_parent_of_others: bool,
+}
+
+/// 单个分片的只读元信息。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShardFileInfo {
+    pub name: String,
+    pub format: String,
+    pub bytes: u64,
+    pub in_archived_dir: bool,
+}
+
+/// 任务详情抽屉返回的完整只读诊断信息。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskDetail {
+    pub summary: TaskSummary,
+    pub shard_files: Vec<ShardFileInfo>,
+    pub stale_roots: Vec<String>,
+    pub lineage_breaks: Vec<String>,
+    pub replay_error: Option<String>,
+}
+
+struct DbThreadRow {
+    thread_id: String,
+    title: Option<String>,
+    name: Option<String>,
+    project_id: Option<String>,
+    cwd: Option<String>,
+    model_provider: Option<String>,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+    thread_source: Option<String>,
+    archived: bool,
+    created_at: Option<i64>,
+    updated_at: Option<i64>,
+    rollout_path: Option<String>,
+}
+
+#[derive(Clone)]
+struct ScannedShard {
+    path: PathBuf,
+    name: String,
+    format: String,
+    bytes: u64,
+    in_archived_dir: bool,
+    ref_id: Option<String>,
+    owner_id: Option<String>,
+    guardian: bool,
+    cwd: Option<String>,
+    has_complex_checkpoint: bool,
+    oversized_images: usize,
+    history_base_ref: Option<(String, u64)>,
+}
+
+fn non_empty(s: Option<String>) -> Option<String> {
+    s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+fn read_optional_ts(row: &rusqlite::Row<'_>, idx: usize) -> Option<i64> {
+    if let Ok(Some(n)) = row.get::<_, Option<i64>>(idx) {
+        return Some(n);
+    }
+    if let Ok(Some(s)) = row.get::<_, Option<String>>(idx) {
+        if let Ok(n) = s.trim().parse::<i64>() {
+            return Some(n);
+        }
+        if let Ok(ts) = s.trim().parse::<jiff::Timestamp>() {
+            return Some(ts.as_second());
+        }
+    }
+    None
+}
+
+fn load_db_threads(sessions_root: &Path) -> (Vec<DbThreadRow>, bool, HashMap<String, String>) {
+    let mut rows_out = Vec::new();
+    let mut project_names = HashMap::new();
+    let Some((conn, columns)) = open_state_db(sessions_root) else {
+        return (rows_out, false, project_names);
+    };
+    let migration_schema = [
+        "archived",
+        "project_id",
+        "thread_source",
+        "model_provider",
+        "rollout_path",
+        "model",
+        "cwd",
+        "reasoning_effort",
+    ]
+    .iter()
+    .all(|key| columns.contains(*key));
+
+    let has_projects: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'projects' LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+    if has_projects {
+        if let Ok(mut stmt) = conn.prepare("SELECT id, name FROM projects") {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            }) {
+                for (id, name) in rows.flatten() {
+                    if let Some(name) = non_empty(name) {
+                        project_names.insert(id, name);
+                    }
+                }
+            }
+        }
+    }
+
+    let col = |name: &'static str| if columns.contains(name) { name } else { "NULL" };
+    let sql = format!(
+        "SELECT id, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM threads",
+        col("title"),
+        col("name"),
+        col("project_id"),
+        col("cwd"),
+        col("model_provider"),
+        col("model"),
+        col("reasoning_effort"),
+        col("thread_source"),
+        col("archived"),
+        col("created_at"),
+        col("updated_at"),
+        col("rollout_path"),
+    );
+    if let Ok(mut stmt) = conn.prepare(&sql) {
+        if let Ok(iter) = stmt.query_map([], |r| {
+            Ok(DbThreadRow {
+                thread_id: r.get::<_, String>(0)?,
+                title: non_empty(r.get::<_, Option<String>>(1).ok().flatten()),
+                name: non_empty(r.get::<_, Option<String>>(2).ok().flatten()),
+                project_id: non_empty(r.get::<_, Option<String>>(3).ok().flatten()),
+                cwd: non_empty(r.get::<_, Option<String>>(4).ok().flatten()),
+                model_provider: non_empty(r.get::<_, Option<String>>(5).ok().flatten()),
+                model: non_empty(r.get::<_, Option<String>>(6).ok().flatten()),
+                reasoning_effort: non_empty(r.get::<_, Option<String>>(7).ok().flatten()),
+                thread_source: non_empty(r.get::<_, Option<String>>(8).ok().flatten()),
+                archived: r.get::<_, Option<bool>>(9).ok().flatten().unwrap_or(false),
+                created_at: read_optional_ts(r, 10),
+                updated_at: read_optional_ts(r, 11),
+                rollout_path: non_empty(r.get::<_, Option<String>>(12).ok().flatten()),
+            })
+        }) {
+            for row in iter.flatten() {
+                rows_out.push(row);
+            }
+        }
+    }
+    (rows_out, migration_schema, project_names)
+}
+
+fn scan_shard_metadata(path: &Path, in_archived_dir: bool) -> Option<ScannedShard> {
+    let meta = std::fs::metadata(path).ok()?;
+    let bytes = meta.len();
+    let compressed = is_compressed_shard(path);
+    let format = if compressed { ".jsonl.zst" } else { ".jsonl" }.to_string();
+    let name = path.file_name()?.to_string_lossy().to_string();
+    let ref_id = shard_ref_id(path);
+
+    let file = std::fs::File::open(path).ok()?;
+    let stream: Box<dyn Read> = if compressed {
+        let mut decoder = zstd::stream::read::Decoder::new(file).ok()?;
+        let _ = decoder.window_log_max(26);
+        Box::new(decoder.take(MAX_SCAN_DECODED_BYTES))
+    } else {
+        Box::new(file)
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, stream);
+    let mut line = Vec::new();
+    let mut owner_id = None;
+    let mut guardian = false;
+    let mut cwd = None;
+    let mut has_complex_checkpoint = false;
+    let mut history_base_ref = None;
+    let mut first_line = true;
+
+    loop {
+        line.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut line) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        if first_line {
+            first_line = false;
+            if let Ok(record) = serde_json::from_slice::<Value>(&line) {
+                let payload = &record["payload"];
+                owner_id = payload
+                    .get("id")
+                    .or_else(|| payload.get("session_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                cwd = payload
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .filter(|s| !s.trim().is_empty());
+                guardian = is_guardian_review_payload(payload);
+                if let (Some(base_ref), Some(end_off)) = (
+                    payload
+                        .pointer("/history_base/thread_id")
+                        .and_then(Value::as_str),
+                    payload
+                        .pointer("/history_base/end_byte_offset")
+                        .and_then(Value::as_u64),
+                ) {
+                    if !base_ref.is_empty() {
+                        history_base_ref = Some((base_ref.to_string(), end_off));
+                    }
+                }
+            }
+            continue;
+        }
+        // 只对含 compacted 与复杂检查点关键字的行做 JSON 解析，兼顾大文件性能。
+        if line.windows(b"compacted".len()).any(|w| w == b"compacted") {
+            if let Ok(record) = serde_json::from_slice::<Value>(&line) {
+                if record.get("type").and_then(Value::as_str) == Some("compacted") {
+                    let payload = &record["payload"];
+                    if COMPLEX_CHECKPOINT_FIELDS
+                        .iter()
+                        .any(|key| !payload[*key].is_null())
+                    {
+                        has_complex_checkpoint = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 未压缩分片补充 history_base（复用 repair::read_history_base 口径）与图片统计。
+    let oversized_images = if compressed {
+        0
+    } else {
+        if history_base_ref.is_none() {
+            if let Some((base_ref, _ord, off)) = read_history_base(path) {
+                history_base_ref = Some((base_ref, off));
+            }
+        }
+        crate::repair::scan_file(path).image_outputs
+    };
+
+    Some(ScannedShard {
+        path: path.to_path_buf(),
+        name,
+        format,
+        bytes,
+        in_archived_dir,
+        ref_id,
+        owner_id,
+        guardian,
+        cwd,
+        has_complex_checkpoint,
+        oversized_images,
+        history_base_ref,
+    })
+}
+
+fn collect_all_shards(codex_home: &Path) -> Vec<ScannedShard> {
+    let mut shards = Vec::new();
+    let mut stack = Vec::new();
+    let sessions_root = codex_home.join("sessions");
+    if sessions_root.is_dir() {
+        stack.push((sessions_root, false));
+    }
+    let archived_root = codex_home.join("archived_sessions");
+    if archived_root.is_dir() {
+        stack.push((archived_root, true));
+    }
+    while let Some((dir, in_archived)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push((p, in_archived));
+            } else if is_rollout_shard(&p) {
+                if let Some(shard) = scan_shard_metadata(&p, in_archived) {
+                    shards.push(shard);
+                }
+            }
+        }
+    }
+    shards
+}
+
+fn classify_source(raw_source: Option<&str>, guardian_flag: bool, has_parent_base: bool) -> String {
+    if guardian_flag || raw_source == Some(GUARDIAN_REVIEW_SOURCE) {
+        return "guardian_review".to_string();
+    }
+    if let Some(src) = raw_source {
+        let lower = src.to_ascii_lowercase();
+        if lower.contains("subagent") || lower.contains("child") {
+            return "subagent".to_string();
+        }
+    }
+    if has_parent_base {
+        "subagent".to_string()
+    } else {
+        "normal".to_string()
+    }
+}
+
+fn cwd_exists_opt(cwd: Option<&str>) -> Option<bool> {
+    let raw = cwd?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return None;
+    }
+    match path.metadata() {
+        Ok(m) => Some(m.is_dir()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
+fn shard_matches_rollout_path(sessions_root: &Path, raw: &str, shard_path: &Path) -> bool {
+    let p = Path::new(raw);
+    let candidate = if p.is_absolute() {
+        p.to_path_buf()
+    } else if p.starts_with("sessions") {
+        sessions_root
+            .parent()
+            .map(|h| h.join(p))
+            .unwrap_or_else(|| sessions_root.join(p))
+    } else {
+        sessions_root.join(p)
+    };
+    if candidate == shard_path {
+        return true;
+    }
+    if let (Ok(a), Ok(b)) = (candidate.canonicalize(), shard_path.canonicalize()) {
+        return a == b;
+    }
+    false
+}
+
+struct BuiltTask {
+    summary: TaskSummary,
+    shard_files: Vec<ShardFileInfo>,
+    active_shard_path: Option<PathBuf>,
+    stale_roots: Vec<String>,
+    lineage_breaks: Vec<String>,
+}
+
+fn build_inventory(codex_home: &Path, info: Option<&ModelInfo>) -> Vec<BuiltTask> {
+    let sessions_root = codex_home.join("sessions");
+    let display = load_display_index(&sessions_root);
+    let (db_rows, migration_schema, project_names) = load_db_threads(&sessions_root);
+    let shards = collect_all_shards(codex_home);
+
+    // 全局父分片引用表（parent_ref -> 引用该父分片的 owner_id 集合）：
+    // - is_parent_of_others：仅在存在不同 thread_id 引用时为 true，避免误标同线程续写分片；
+    // - active_is_referenced_zst：任意子分片（含同线程）引用时均为 true。
+    let mut shard_sizes: HashMap<String, u64> = HashMap::new();
+    let mut referenced_parent_refs: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut by_owner: HashMap<String, Vec<&ScannedShard>> = HashMap::new();
+    for s in &shards {
+        if let Some(ref ref_id) = s.ref_id {
+            if let Ok(len) = shard_uncompressed_len(&s.path) {
+                shard_sizes.entry(ref_id.clone()).or_insert(len);
+            }
+        }
+        if let Some((ref parent_ref, _)) = s.history_base_ref {
+            let entry = referenced_parent_refs
+                .entry(parent_ref.clone())
+                .or_default();
+            if let Some(ref owner) = s.owner_id {
+                entry.insert(owner.clone());
+            }
+        }
+        if let Some(ref owner) = s.owner_id {
+            by_owner.entry(owner.clone()).or_default().push(s);
+        }
+    }
+
+    let mut stale_map: HashMap<String, Vec<String>> = HashMap::new();
+    for report in crate::roots_repair::scan_stale_roots(codex_home) {
+        stale_map.insert(
+            report.thread_id,
+            report.stale.into_iter().map(|s| s.path).collect(),
+        );
+    }
+
+    let mut db_ids = HashSet::new();
+    let mut out = Vec::new();
+    for row in db_rows {
+        let tid = row.thread_id.clone();
+        db_ids.insert(tid.clone());
+        let owned = by_owner.remove(&tid).unwrap_or_default();
+        out.push(build_one_task(
+            &sessions_root,
+            Some(row),
+            tid,
+            owned,
+            migration_schema,
+            &project_names,
+            &display,
+            &shard_sizes,
+            &referenced_parent_refs,
+            &mut stale_map,
+            info,
+        ));
+    }
+
+    // 兜底：若存在未写入 state_5.sqlite 的孤立分片，也只读纳入盘点。
+    for (tid, owned) in by_owner {
+        if db_ids.contains(&tid) {
+            continue;
+        }
+        out.push(build_one_task(
+            &sessions_root,
+            None,
+            tid,
+            owned,
+            migration_schema,
+            &project_names,
+            &display,
+            &shard_sizes,
+            &referenced_parent_refs,
+            &mut stale_map,
+            info,
+        ));
+    }
+
+    out.sort_by(|a, b| {
+        b.summary
+            .updated_at
+            .cmp(&a.summary.updated_at)
+            .then_with(|| b.summary.created_at.cmp(&a.summary.created_at))
+            .then_with(|| a.summary.thread_id.cmp(&b.summary.thread_id))
+    });
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_one_task(
+    sessions_root: &Path,
+    db_row: Option<DbThreadRow>,
+    thread_id: String,
+    owned_shards: Vec<&ScannedShard>,
+    migration_schema: bool,
+    project_names: &HashMap<String, String>,
+    display: &crate::model_repair::DisplayIndex,
+    shard_sizes: &HashMap<String, u64>,
+    referenced_parent_refs: &HashMap<String, HashSet<String>>,
+    stale_map: &mut HashMap<String, Vec<String>>,
+    info: Option<&ModelInfo>,
+) -> BuiltTask {
+    let any_archived_shard = owned_shards.iter().any(|s| s.in_archived_dir);
+    let guardian_flag = owned_shards.iter().any(|s| s.guardian);
+    let has_complex_checkpoint = owned_shards.iter().any(|s| s.has_complex_checkpoint);
+    let total_bytes: u64 = owned_shards.iter().map(|s| s.bytes).sum();
+    let shard_count = owned_shards.len();
+    let raw_oversized: usize = owned_shards.iter().map(|s| s.oversized_images).sum();
+    let oversized_images = raw_oversized.saturating_sub(5);
+
+    let rollout_path = db_row.as_ref().and_then(|r| r.rollout_path.clone());
+    let active_shard = rollout_path
+        .as_deref()
+        .and_then(|rp| {
+            owned_shards
+                .iter()
+                .find(|s| shard_matches_rollout_path(sessions_root, rp, &s.path))
+                .copied()
+        })
+        .or_else(|| owned_shards.iter().max_by_key(|s| s.bytes).copied());
+
+    let shard_format = match active_shard {
+        Some(s) => s.format.clone(),
+        None => "missing".to_string(),
+    };
+    let is_parent_of_others = owned_shards.iter().any(|s| {
+        s.ref_id
+            .as_deref()
+            .and_then(|r| referenced_parent_refs.get(r))
+            .is_some_and(|owners| owners.iter().any(|o| o != &thread_id))
+    });
+    let active_is_referenced_zst = active_shard.is_some_and(|s| {
+        s.format == ".jsonl.zst"
+            && s.ref_id
+                .as_deref()
+                .and_then(|r| referenced_parent_refs.get(r))
+                .is_some_and(|owners| !owners.is_empty())
+    });
+
+    let mut lineage_breaks = Vec::new();
+    let mut has_parent_base = false;
+    for s in &owned_shards {
+        if let Some((ref parent_ref, off)) = s.history_base_ref {
+            has_parent_base = true;
+            if let Some(&parent_size) = shard_sizes.get(parent_ref) {
+                if off > parent_size {
+                    lineage_breaks.push(format!("{} -> {parent_ref} (offset-past-parent)", s.name));
+                }
+            }
+        }
+    }
+
+    let raw_source = db_row
+        .as_ref()
+        .and_then(|r| r.thread_source.as_deref())
+        .or_else(|| display.sources.get(&thread_id).map(String::as_str));
+    let source = classify_source(raw_source, guardian_flag, has_parent_base);
+
+    let archived = db_row.as_ref().is_some_and(|r| r.archived) || any_archived_shard;
+    let cwd = db_row
+        .as_ref()
+        .and_then(|r| r.cwd.clone())
+        .or_else(|| active_shard.and_then(|s| s.cwd.clone()));
+    let cwd_exists = cwd_exists_opt(cwd.as_deref());
+
+    let title = db_row
+        .as_ref()
+        .and_then(|r| r.name.clone().or_else(|| r.title.clone()))
+        .or_else(|| display.titles.get(&thread_id).cloned());
+    let project = db_row
+        .as_ref()
+        .and_then(|r| r.project_id.as_deref())
+        .and_then(|pid| project_names.get(pid).cloned())
+        .or_else(|| display.projects.get(&thread_id).cloned())
+        .or_else(|| {
+            cwd.as_deref()
+                .and_then(crate::unified_scan::project_name_from_cwd)
+        });
+
+    let model_provider = db_row.as_ref().and_then(|r| r.model_provider.clone());
+    let model = db_row.as_ref().and_then(|r| r.model.clone());
+    let reasoning_effort = db_row.as_ref().and_then(|r| r.reasoning_effort.clone());
+    let created_at = db_row.as_ref().and_then(|r| r.created_at);
+    let updated_at = db_row.as_ref().and_then(|r| r.updated_at);
+
+    let provider_mismatch =
+        info.and_then(|i| conflicting_provider(model_provider.as_deref(), &i.default_provider));
+    let model_mismatch = info.and_then(|i| {
+        model
+            .as_deref()
+            .filter(|m| model_mismatches(m, i))
+            .map(str::to_string)
+    });
+
+    let (can_migrate, migrate_block_reason) = evaluate_migration_eligibility(
+        &thread_id,
+        db_row.is_some(),
+        migration_schema,
+        archived,
+        &source,
+        active_shard.is_some(),
+        active_is_referenced_zst,
+        has_complex_checkpoint,
+        !lineage_breaks.is_empty(),
+        provider_mismatch.as_deref(),
+        info,
+    );
+
+    let stale_roots = stale_map.remove(&thread_id).unwrap_or_default();
+    let mut shard_files: Vec<ShardFileInfo> = owned_shards
+        .iter()
+        .map(|s| ShardFileInfo {
+            name: s.name.clone(),
+            format: s.format.clone(),
+            bytes: s.bytes,
+            in_archived_dir: s.in_archived_dir,
+        })
+        .collect();
+    shard_files.sort_by(|a, b| a.name.cmp(&b.name));
+
+    BuiltTask {
+        summary: TaskSummary {
+            thread_id,
+            title,
+            project,
+            cwd,
+            cwd_exists,
+            model_provider,
+            model,
+            reasoning_effort,
+            source,
+            archived,
+            created_at,
+            updated_at,
+            rollout_path,
+            shard_format,
+            shard_count,
+            total_bytes,
+            has_complex_checkpoint,
+            provider_mismatch,
+            model_mismatch,
+            can_migrate,
+            migrate_block_reason,
+            stale_roots_count: stale_roots.len(),
+            lineage_breaks_count: lineage_breaks.len(),
+            oversized_images,
+            is_parent_of_others,
+        },
+        shard_files,
+        active_shard_path: active_shard.map(|s| s.path.clone()),
+        stale_roots,
+        lineage_breaks,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_migration_eligibility(
+    thread_id: &str,
+    in_state_db: bool,
+    migration_schema: bool,
+    archived: bool,
+    source: &str,
+    has_active_shard: bool,
+    active_is_referenced_zst: bool,
+    has_complex_checkpoint: bool,
+    has_lineage_break: bool,
+    provider_mismatch: Option<&str>,
+    info: Option<&ModelInfo>,
+) -> (bool, Option<String>) {
+    if archived {
+        return (false, Some("已归档任务不可迁移，请先取消归档".to_string()));
+    }
+    if source == "guardian_review" {
+        return (false, Some("自动审查任务不支持迁移".to_string()));
+    }
+    if !in_state_db || !migration_schema {
+        return (
+            false,
+            Some("当前任务索引缺少迁移所需字段，暂不支持迁移".to_string()),
+        );
+    }
+    if uuid::Uuid::parse_str(thread_id).is_err() {
+        return (false, Some("任务 ID 非标准 UUID，不支持迁移".to_string()));
+    }
+    if !has_active_shard {
+        return (false, Some("缺失活动分片文件，无法迁移".to_string()));
+    }
+    if active_is_referenced_zst {
+        return (
+            false,
+            Some("压缩活动分片被子分片引用，暂不支持安全迁移".to_string()),
+        );
+    }
+    if has_complex_checkpoint {
+        return (
+            false,
+            Some("包含复杂检查点（retained_context / guardian_history / resume_metadata），暂不支持迁移".to_string()),
+        );
+    }
+    if has_lineage_break {
+        return (
+            false,
+            Some("存在血缘断链，请先修复血缘后再迁移".to_string()),
+        );
+    }
+    let Some(info) = info else {
+        return (
+            false,
+            Some("未检测到当前 Codex 默认供应商/模型配置".to_string()),
+        );
+    };
+    let Some(src) = provider_mismatch else {
+        return (
+            false,
+            Some("供应商已与当前活跃供应商一致，无需迁移".to_string()),
+        );
+    };
+    if !crate::config::is_supported_migration_pair(src, info.default_provider.as_str()) {
+        return (false, Some("源供应商与目标供应商须非空且不同".to_string()));
+    }
+    (true, None)
+}
+
+fn matches_filter(task: &TaskSummary, filter: &TaskFilter) -> bool {
+    if task.archived && !filter.include_archived {
+        return false;
+    }
+    if task.source == "guardian_review" && !filter.include_guardian_review {
+        return false;
+    }
+    if let Some(provider) = filter
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all")
+    {
+        if task.model_provider.as_deref() != Some(provider) {
+            return false;
+        }
+    }
+    if let Some(status) = filter
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all")
+    {
+        let ok = match status {
+            "migratable" => task.can_migrate,
+            "blocked" => task.provider_mismatch.is_some() && !task.can_migrate,
+            "needs_repair" => {
+                task.model_mismatch.is_some()
+                    || task.stale_roots_count > 0
+                    || task.lineage_breaks_count > 0
+                    || task.oversized_images > 0
+            }
+            "archived" => task.archived,
+            "cwd_missing" => task.cwd_exists == Some(false),
+            _ => true,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    if let Some(q) = filter
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let needle = q.to_ascii_lowercase();
+        let hit = [
+            Some(task.thread_id.as_str()),
+            task.title.as_deref(),
+            task.project.as_deref(),
+            task.cwd.as_deref(),
+            task.model.as_deref(),
+            task.model_provider.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|field| field.to_ascii_lowercase().contains(&needle));
+        if !hit {
+            return false;
+        }
+    }
+    true
+}
+
+/// 列出 Codex 任务中心的任务摘要（纯只读）。
+pub fn list_tasks(
+    codex_home: &Path,
+    info: Option<&ModelInfo>,
+    filter: &TaskFilter,
+) -> Vec<TaskSummary> {
+    build_inventory(codex_home, info)
+        .into_iter()
+        .map(|b| b.summary)
+        .filter(|t| matches_filter(t, filter))
+        .collect()
+}
+
+/// 查询单个任务的只读详情（含分片列表、失效目录、血缘断链与回放检查误差）。
+pub fn get_task_detail(
+    codex_home: &Path,
+    info: Option<&ModelInfo>,
+    thread_id: &str,
+) -> Result<TaskDetail, String> {
+    let tid = crate::repair::parse_thread_id(thread_id);
+    let built = build_inventory(codex_home, info)
+        .into_iter()
+        .find(|b| b.summary.thread_id == tid)
+        .ok_or_else(|| format!("未找到任务：{tid}"))?;
+    let replay_error = built.active_shard_path.as_deref().and_then(|active| {
+        let sessions_root = codex_home.join("sessions");
+        crate::migration_history::inspect(&sessions_root, &tid, active).err()
+    });
+    Ok(TaskDetail {
+        summary: built.summary,
+        shard_files: built.shard_files,
+        stale_roots: built.stale_roots,
+        lineage_breaks: built.lineage_breaks,
+        replay_error,
+    })
+}
+
+/// 获取指定任务在 `codex_home` 内归属的全部物理分片路径（供删前备份与目录定位用）。
+pub fn collect_thread_shard_paths(codex_home: &Path, thread_id: &str) -> Vec<PathBuf> {
+    let tid = crate::repair::parse_thread_id(thread_id);
+    collect_all_shards(codex_home)
+        .into_iter()
+        .filter(|s| s.owner_id.as_deref() == Some(tid.as_str()))
+        .map(|s| s.path)
+        .collect()
+}
+
+fn valid_backup_thread_id(thread_id: &str) -> bool {
+    !thread_id.is_empty()
+        && thread_id.len() <= 128
+        && thread_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("读取失败 {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("读取失败 {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// 删除前安全备份：将归属 `thread_id` 的全部分片复制到
+/// `<data_dir>/deleted-backups/<yyyyMMdd-HHmmss>-<thread_id>/`，逐文件校验 SHA-256。
+/// 任一文件缺失、越界或哈希不符立即返回 `Err`，调用方必须中止该任务的删除。
+pub fn backup_thread_shards(
+    data_dir: &Path,
+    codex_home: &Path,
+    thread_id: &str,
+    shard_paths: &[PathBuf],
+) -> Result<PathBuf, String> {
+    if !valid_backup_thread_id(thread_id) {
+        return Err(format!("任务 ID 包含非法字符，拒绝创建备份：{thread_id}"));
+    }
+    if shard_paths.is_empty() {
+        return Err("未找到可备份的会话分片文件，已中止删除".to_string());
+    }
+    let allowed_roots: Vec<PathBuf> = [
+        codex_home.join("sessions"),
+        codex_home.join("archived_sessions"),
+    ]
+    .into_iter()
+    .filter_map(|r| r.canonicalize().ok())
+    .collect();
+    if allowed_roots.is_empty() {
+        return Err("会话目录不存在，无法校验并备份分片".to_string());
+    }
+
+    let mut verified_sources = Vec::with_capacity(shard_paths.len());
+    for raw_path in shard_paths {
+        let canonical = raw_path
+            .canonicalize()
+            .map_err(|_| format!("待备份分片不存在或不可读：{}", raw_path.display()))?;
+        if !canonical.is_file() || !allowed_roots.iter().any(|root| canonical.starts_with(root)) {
+            return Err(format!("拒绝备份会话目录外的文件：{}", raw_path.display()));
+        }
+        verified_sources.push(canonical);
+    }
+
+    let stamp = jiff::Zoned::now().strftime("%Y%m%d-%H%M%S").to_string();
+    let backup_dir = data_dir
+        .join("deleted-backups")
+        .join(format!("{stamp}-{thread_id}"));
+    std::fs::create_dir_all(&backup_dir).map_err(|e| format!("创建备份目录失败：{e}"))?;
+
+    let mut manifest_files = Vec::with_capacity(verified_sources.len());
+    for src in &verified_sources {
+        let file_name = src
+            .file_name()
+            .ok_or_else(|| "分片文件名无效".to_string())?
+            .to_string_lossy()
+            .to_string();
+        let src_hash = sha256_file(src)?;
+        let dst = backup_dir.join(&file_name);
+        std::fs::copy(src, &dst).map_err(|e| format!("复制分片失败 ({file_name})：{e}"))?;
+        let dst_hash = sha256_file(&dst)?;
+        if src_hash != dst_hash {
+            return Err(format!("备份校验失败（SHA-256 不一致）：{file_name}"));
+        }
+        let size = dst
+            .metadata()
+            .map_err(|e| format!("读取备份大小失败：{e}"))?
+            .len();
+        manifest_files.push(json!({
+            "name": file_name,
+            "bytes": size,
+            "sha256": dst_hash,
+        }));
+    }
+
+    let manifest = json!({
+        "threadId": thread_id,
+        "createdAt": stamp,
+        "files": manifest_files,
+    });
+    let mut f = std::fs::File::create(backup_dir.join("manifest.json"))
+        .map_err(|e| format!("写入备份清单失败：{e}"))?;
+    f.write_all(
+        serde_json::to_string_pretty(&manifest)
+            .map_err(|e| e.to_string())?
+            .as_bytes(),
+    )
+    .and_then(|_| f.sync_all())
+    .map_err(|e| format!("落盘备份清单失败：{e}"))?;
+
+    Ok(backup_dir)
+}
+
+/// 脱敏路径：剥离宿主绝对前缀，仅保留末尾目录名或相对占位，防止泄漏本机路径。
+fn redact_path(raw: Option<&str>) -> Option<String> {
+    let text = raw?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let normalized = text.replace('\\', "/");
+    if let Some(pos) = normalized.find("/.codex/") {
+        return Some(format!(
+            "<CODEX_HOME>{}",
+            &normalized[pos + "/.codex".len()..]
+        ));
+    }
+    if normalized.starts_with("sessions/") || normalized.starts_with("archived_sessions/") {
+        return Some(format!("<CODEX_HOME>/{normalized}"));
+    }
+    let leaf = normalized
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if leaf.is_empty() {
+        Some("<REDACTED>".to_string())
+    } else {
+        Some(format!("<DIR>/{leaf}"))
+    }
+}
+
+/// 导出脱敏 JSON 报告（仅元数据与诊断标志，不含对话正文、凭据或本机用户路径）。
+pub fn export_tasks_report_json(tasks: &[TaskSummary]) -> Result<String, String> {
+    let rows: Vec<Value> = tasks
+        .iter()
+        .map(|t| {
+            json!({
+                "threadId": t.thread_id,
+                "title": t.title,
+                "project": t.project,
+                "cwd": redact_path(t.cwd.as_deref()),
+                "cwdExists": t.cwd_exists,
+                "modelProvider": t.model_provider,
+                "model": t.model,
+                "reasoningEffort": t.reasoning_effort,
+                "source": t.source,
+                "archived": t.archived,
+                "createdAt": t.created_at,
+                "updatedAt": t.updated_at,
+                "rolloutPath": redact_path(t.rollout_path.as_deref()),
+                "shardFormat": t.shard_format,
+                "shardCount": t.shard_count,
+                "totalBytes": t.total_bytes,
+                "hasComplexCheckpoint": t.has_complex_checkpoint,
+                "providerMismatch": t.provider_mismatch,
+                "modelMismatch": t.model_mismatch,
+                "canMigrate": t.can_migrate,
+                "migrateBlockReason": t.migrate_block_reason,
+                "staleRootsCount": t.stale_roots_count,
+                "lineageBreaksCount": t.lineage_breaks_count,
+                "oversizedImages": t.oversized_images,
+                "isParentOfOthers": t.is_parent_of_others,
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&json!({ "tasks": rows })).map_err(|e| e.to_string())
+}
+
+fn csv_escape(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+/// 导出脱敏 CSV 报告（仅元数据与诊断标志，不含对话正文、凭据或本机用户路径）。
+pub fn export_tasks_report_csv(tasks: &[TaskSummary]) -> String {
+    let mut out = String::from(
+        "threadId,title,project,cwd,cwdExists,modelProvider,model,reasoningEffort,source,archived,shardFormat,shardCount,totalBytes,hasComplexCheckpoint,canMigrate,migrateBlockReason,staleRootsCount,lineageBreaksCount,oversizedImages,isParentOfOthers\n",
+    );
+    for t in tasks {
+        let fields = [
+            t.thread_id.clone(),
+            t.title.clone().unwrap_or_default(),
+            t.project.clone().unwrap_or_default(),
+            redact_path(t.cwd.as_deref()).unwrap_or_default(),
+            t.cwd_exists.map(|b| b.to_string()).unwrap_or_default(),
+            t.model_provider.clone().unwrap_or_default(),
+            t.model.clone().unwrap_or_default(),
+            t.reasoning_effort.clone().unwrap_or_default(),
+            t.source.clone(),
+            t.archived.to_string(),
+            t.shard_format.clone(),
+            t.shard_count.to_string(),
+            t.total_bytes.to_string(),
+            t.has_complex_checkpoint.to_string(),
+            t.can_migrate.to_string(),
+            t.migrate_block_reason.clone().unwrap_or_default(),
+            t.stale_roots_count.to_string(),
+            t.lineage_breaks_count.to_string(),
+            t.oversized_images.to_string(),
+            t.is_parent_of_others.to_string(),
+        ];
+        let line = fields
+            .iter()
+            .map(|f| csv_escape(f))
+            .collect::<Vec<_>>()
+            .join(",");
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::TempWorkDir;
+    use rusqlite::Connection;
+    use std::fs;
+
+    fn make_synthetic_env() -> (TempWorkDir, String, String, String, String, ModelInfo) {
+        let dir = TempWorkDir::new("task-center");
+        let sessions = dir.join("sessions");
+        let archived = dir.join("archived_sessions");
+        let valid_cwd = dir.join("workspace-demo");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::create_dir_all(&archived).unwrap();
+        fs::create_dir_all(&valid_cwd).unwrap();
+
+        let id_normal = uuid::Uuid::new_v4().to_string();
+        let id_complex = uuid::Uuid::new_v4().to_string();
+        let id_archived = uuid::Uuid::new_v4().to_string();
+        let id_guardian = uuid::Uuid::new_v4().to_string();
+        let id_child = uuid::Uuid::new_v4().to_string();
+
+        // 正常任务分片（被子任务引用）
+        let p_normal = sessions.join(format!("rollout-2026-01-01T00-00-00-{id_normal}.jsonl"));
+        let normal_meta = json!({
+            "type": "session_meta",
+            "payload": { "id": id_normal, "cwd": valid_cwd.to_string_lossy() }
+        });
+        let normal_body = json!({
+            "type": "response_item",
+            "payload": { "type": "message", "role": "user", "content": [{"text": "SECRET_BODY_DO_NOT_EXPORT"}] }
+        });
+        let normal_bytes = format!("{normal_meta}\n{normal_body}\n");
+        fs::write(&p_normal, &normal_bytes).unwrap();
+
+        // 子任务分片（history_base 指向 normal）
+        let p_child = sessions.join(format!("rollout-2026-01-01T00-01-00-{id_child}.jsonl"));
+        let child_meta = json!({
+            "type": "session_meta",
+            "payload": {
+                "id": id_child,
+                "cwd": valid_cwd.to_string_lossy(),
+                "history_base": { "thread_id": id_normal, "end_byte_offset": normal_bytes.len() }
+            }
+        });
+        let child_bytes = format!("{child_meta}\n");
+        fs::write(&p_child, &child_bytes).unwrap();
+
+        // 同线程续写分片（history_base 指向同 thread_id 的根分片，不应误标 is_parent_of_others）
+        let p_child_cont =
+            sessions.join(format!("rollout-2026-01-01T00-02-00-{id_child}_cont.jsonl"));
+        let child_cont_meta = json!({
+            "type": "session_meta",
+            "payload": {
+                "id": id_child,
+                "cwd": valid_cwd.to_string_lossy(),
+                "history_base": { "thread_id": id_child, "end_byte_offset": child_bytes.len() }
+            }
+        });
+        fs::write(&p_child_cont, format!("{child_cont_meta}\n")).unwrap();
+
+        // 含复杂检查点的压缩分片（.jsonl.zst）
+        let p_complex = sessions.join(format!(
+            "rollout-2026-01-01T00-03-00-{id_complex}.jsonl.zst"
+        ));
+        let complex_plain = format!(
+            "{}\n{}\n",
+            json!({"type": "session_meta", "payload": {"id": id_complex, "cwd": valid_cwd.to_string_lossy()}}),
+            json!({"type": "compacted", "payload": {"retained_context": {"x": 1}}})
+        );
+        let complex_zst = zstd::stream::encode_all(complex_plain.as_bytes(), 1).unwrap();
+        fs::write(&p_complex, complex_zst).unwrap();
+
+        // 已归档分片
+        let p_archived = archived.join(format!("rollout-2026-01-01T00-04-00-{id_archived}.jsonl"));
+        fs::write(
+            &p_archived,
+            format!(
+                "{}\n",
+                json!({"type": "session_meta", "payload": {"id": id_archived, "cwd": valid_cwd.to_string_lossy()}})
+            ),
+        )
+        .unwrap();
+
+        // 自动审查分片
+        let p_guardian = sessions.join(format!("rollout-2026-01-01T00-05-00-{id_guardian}.jsonl"));
+        fs::write(
+            &p_guardian,
+            format!(
+                "{}\n",
+                json!({"type": "session_meta", "payload": {"id": id_guardian, "thread_source": GUARDIAN_REVIEW_SOURCE}})
+            ),
+        )
+        .unwrap();
+
+        // state_5.sqlite
+        let conn = Connection::open(dir.join("state_5.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT);
+             INSERT INTO projects VALUES ('p1', 'demo-project');
+             CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                title TEXT,
+                name TEXT,
+                project_id TEXT,
+                cwd TEXT,
+                model_provider TEXT,
+                model TEXT,
+                reasoning_effort TEXT,
+                thread_source TEXT,
+                archived INTEGER,
+                created_at INTEGER,
+                updated_at INTEGER,
+                rollout_path TEXT
+             );",
+        )
+        .unwrap();
+        let insert = |id: &str,
+                      name: &str,
+                      provider: &str,
+                      model: &str,
+                      source: Option<&str>,
+                      archived_flag: i32,
+                      updated: i64,
+                      rpath: &str| {
+            conn.execute(
+                "INSERT INTO threads VALUES (?1,?2,?2,'p1',?3,?4,?5,'high',?6,?7,?8,?8,?9)",
+                rusqlite::params![
+                    id,
+                    name,
+                    valid_cwd.to_string_lossy().to_string(),
+                    provider,
+                    model,
+                    source,
+                    archived_flag,
+                    updated,
+                    rpath
+                ],
+            )
+            .unwrap();
+        };
+        insert(
+            &id_normal,
+            "普通任务",
+            "openai",
+            "gpt-5",
+            None,
+            0,
+            1000,
+            &format!("sessions/rollout-2026-01-01T00-00-00-{id_normal}.jsonl"),
+        );
+        insert(
+            &id_complex,
+            "复杂检查点任务",
+            "openai",
+            "gpt-5",
+            None,
+            0,
+            900,
+            &format!("sessions/rollout-2026-01-01T00-03-00-{id_complex}.jsonl.zst"),
+        );
+        insert(
+            &id_child,
+            "子任务",
+            "halcyon",
+            "hcy-demo/m1",
+            Some("subagent"),
+            0,
+            800,
+            &format!("sessions/rollout-2026-01-01T00-02-00-{id_child}_cont.jsonl"),
+        );
+        insert(
+            &id_archived,
+            "已归档任务",
+            "openai",
+            "gpt-5",
+            None,
+            1,
+            700,
+            &format!("archived_sessions/rollout-2026-01-01T00-04-00-{id_archived}.jsonl"),
+        );
+        insert(
+            &id_guardian,
+            "自动审查任务",
+            "openai",
+            "gpt-5",
+            Some(GUARDIAN_REVIEW_SOURCE),
+            0,
+            600,
+            &format!("sessions/rollout-2026-01-01T00-05-00-{id_guardian}.jsonl"),
+        );
+
+        let info = ModelInfo {
+            default_provider: "halcyon".to_string(),
+            default_model: "hcy-demo/m1".to_string(),
+            available_models: ["hcy-demo/m1".to_string()].into_iter().collect(),
+        };
+        (dir, id_normal, id_complex, id_archived, id_guardian, info)
+    }
+
+    #[test]
+    fn inventory_filters_and_detects_parent_and_complex_checkpoint() {
+        let (dir, id_normal, id_complex, id_archived, id_guardian, info) = make_synthetic_env();
+        let default_list = list_tasks(&dir, Some(&info), &TaskFilter::default());
+        let ids: Vec<&str> = default_list.iter().map(|t| t.thread_id.as_str()).collect();
+        assert!(ids.contains(&id_normal.as_str()));
+        assert!(ids.contains(&id_complex.as_str()));
+        assert!(!ids.contains(&id_archived.as_str()), "默认排除归档任务");
+        assert!(!ids.contains(&id_guardian.as_str()), "默认排除自动审查任务");
+
+        let normal = default_list
+            .iter()
+            .find(|t| t.thread_id == id_normal)
+            .unwrap();
+        assert!(
+            normal.is_parent_of_others,
+            "应识别被子任务 history_base 引用"
+        );
+        assert!(normal.can_migrate);
+        assert_eq!(normal.migrate_block_reason, None);
+        assert_eq!(normal.project.as_deref(), Some("demo-project"));
+
+        let child = default_list
+            .iter()
+            .find(|t| t.source == "subagent")
+            .unwrap();
+        assert!(
+            !child.is_parent_of_others,
+            "同线程续写分片不应误标为被其他任务引用"
+        );
+
+        let complex = default_list
+            .iter()
+            .find(|t| t.thread_id == id_complex)
+            .unwrap();
+        assert!(complex.has_complex_checkpoint);
+        assert_eq!(complex.shard_format, ".jsonl.zst");
+        assert!(!complex.can_migrate);
+        assert!(complex
+            .migrate_block_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("复杂检查点")));
+
+        // 显式开启归档与自动审查过滤后可见
+        let all = list_tasks(
+            &dir,
+            Some(&info),
+            &TaskFilter {
+                include_archived: true,
+                include_guardian_review: true,
+                ..Default::default()
+            },
+        );
+        assert!(all.iter().any(|t| t.thread_id == id_archived));
+        assert!(all.iter().any(|t| t.thread_id == id_guardian));
+    }
+
+    #[test]
+    fn backup_thread_shards_verifies_sha256_and_rejects_escape() {
+        let (dir, id_normal, ..) = make_synthetic_env();
+        let data_dir = dir.join("cxs-data");
+        let shards = collect_thread_shard_paths(&dir, &id_normal);
+        assert_eq!(shards.len(), 1);
+        let backup_dir = backup_thread_shards(&data_dir, &dir, &id_normal, &shards).unwrap();
+        assert!(backup_dir.join("manifest.json").is_file());
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(backup_dir.join("manifest.json")).unwrap()).unwrap();
+        let expected_hash = sha256_file(&shards[0]).unwrap();
+        assert_eq!(
+            manifest["files"][0]["sha256"].as_str(),
+            Some(expected_hash.as_str())
+        );
+
+        // 缺失文件或会话目录外文件必须返回 Err
+        assert!(backup_thread_shards(&data_dir, &dir, &id_normal, &[]).is_err());
+        let outside = dir.join("outside.jsonl");
+        fs::write(&outside, "x").unwrap();
+        assert!(backup_thread_shards(&data_dir, &dir, &id_normal, &[outside]).is_err());
+    }
+
+    #[test]
+    fn exports_are_redacted_and_omit_message_bodies_and_host_paths() {
+        let (dir, _id_normal, _id_complex, _id_archived, _id_guardian, info) = make_synthetic_env();
+        let tasks = list_tasks(&dir, Some(&info), &TaskFilter::default());
+        let json_out = export_tasks_report_json(&tasks).unwrap();
+        let csv_out = export_tasks_report_csv(&tasks);
+        let host_prefix = dir.to_string_lossy().to_string();
+        assert!(!json_out.contains("SECRET_BODY_DO_NOT_EXPORT"));
+        assert!(!csv_out.contains("SECRET_BODY_DO_NOT_EXPORT"));
+        assert!(!json_out.contains(&host_prefix));
+        assert!(!csv_out.contains(&host_prefix));
+        assert!(json_out.contains("<DIR>/workspace-demo"));
+        assert!(csv_out.contains("<DIR>/workspace-demo"));
+    }
+}

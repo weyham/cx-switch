@@ -18,6 +18,7 @@ pub mod rewrite;
 pub mod roots_repair;
 pub mod secrets;
 pub mod server;
+pub mod task_center;
 pub mod unified_scan;
 pub mod update;
 pub mod velopack_runtime;
