@@ -1,0 +1,63 @@
+[package]
+license = "MIT"
+publish = false
+name = "halcyon-core"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.82"
+description = "Codex Switch（开发代号 Halcyon）的纯逻辑核心：Responses 请求改写引擎、配置与转发服务（无 Tauri 依赖）"
+
+[dependencies]
+serde_json = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+toml = { version = "0.8", default-features = false, features = ["parse"] }
+sha1 = "0.11"
+sysinfo = "0.39"
+regex = "1.11"
+reqwest = { version = "0.13", features = ["json", "stream", "form"] }
+log = "0.4"
+rusqlite = { version = "0.41", features = ["bundled", "backup"] }
+ureq = "3"
+jiff = "0.2"
+async-trait = "0.1"
+bytes = "1"
+futures-util = "0.3"
+hex = "0.4"
+minisign-verify = "0.3"
+semver = "1"
+sha2 = "0.11"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+velopack = "=1.3.39-g8d2844f"
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
+zstd = { version = "0.13", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+] }
+
+[features]
+dev-updater = []
+
+[dev-dependencies]
+minisign = "0.10"
+rusqlite = { version = "0.41", features = ["bundled"] }
+tempfile = "3"
+wiremock = "0.6"
+fern = "0.7.1"
+
+
+
+
+
+
+
+
+
+
+
+

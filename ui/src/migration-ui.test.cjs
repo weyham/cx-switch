@@ -1,0 +1,406 @@
+// 运行 node --test ui/src/migration-ui.test.cjs。仅调用模拟 IPC，使用合成任务。
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { test } = require('node:test');
+const fs = require('node:fs');
+const ts = require('typescript');
+const react = require('react');
+const jsx = require('react/jsx-runtime');
+const ssr = require('react-dom/server').renderToStaticMarkup;
+const slots = [];
+const effects = [];
+const events = {};
+const calls = [];
+let hookIndex = 0;
+let nodes = [];
+let html = '';
+let tasks = [];
+let target = 'openai';
+let hold;
+let resolvePreview;
+let nextEnqueueCount;
+let queue = { queue: null, codex_running: true, executing: false };
+const records = [
+    { threadId: 'rec-done', kinds: { migration: true }, outcome: 'done', elapsedMs: 0, details: ['migrated'] },
+    { threadId: 'rec-skipped', kinds: { migration: true }, outcome: 'skipped', elapsedMs: 57, details: ['skipped'] },
+    { threadId: 'rec-normal', kinds: { model: true }, outcome: 'done', details: ['model repaired'] }
+];
+const mocks = {
+    react: {
+        useState(initial) {
+            const index = hookIndex++;
+            if (!(index in slots)) slots[index] = initial;
+            const setState = (value) => {
+                slots[index] = typeof value === 'function' ? value(slots[index]) : value;
+            };
+            return [slots[index], setState];
+        },
+        useRef(initial) {
+            const index = hookIndex++;
+            return slots[index] ??= { current: initial };
+        },
+        useCallback(fn, deps) {
+            const index = hookIndex++;
+            if (!slots[index] || deps.some((value, i) => value !== slots[index].deps[i])) {
+                slots[index] = { fn, deps };
+            }
+            return slots[index].fn;
+        },
+        useEffect(fn, deps) {
+            const index = hookIndex++;
+            if (!slots[index] || deps.some((value, i) => value !== slots[index][i])) effects.push(fn);
+            slots[index] = deps;
+        },
+    },
+    '@tauri-apps/api/core': { invoke: async (cmd, args) => {
+            calls.push({ cmd, args });
+            switch (cmd) {
+                case 'get_config': return { config: { entries: {} } };
+                case 'get_entry_api_key_statuses': return { statuses: {} };
+                case 'get_aggregated_models': return { models: [], multi_agent_note: '' };
+                case 'get_compat_report': return null;
+                case 'get_status':
+                case 'get_runtime_info':
+                case 'get_app_info': return {};
+                case 'get_balances': return { routes: [] };
+                case 'get_auto_repair_queue': return queue;
+                case 'scan_unified': return { default_model: 'selected-model', default_provider: target, tasks };
+                case 'enqueue_unified_repairs': {
+                    if (hold)
+                        await hold;
+                    const enqueued = nextEnqueueCount ?? args.threadIds.length;
+                    nextEnqueueCount = undefined;
+                    return { enqueued };
+                }
+                case 'execute_auto_repair_now': return { done: 0, failed: 0, skipped: 1 };
+                case 'cancel_auto_repair_item': return { cancelled: true };
+                case 'preview_migration': return new Promise(resolve => { resolvePreview = resolve; });
+                case 'get_repair_history': return { records };
+                case 'scan_repair_backups': return { totalCount: 0, totalBytes: 0, matchCount: 0, matchBytes: 0, entries: [] };
+                default: throw new Error('Unexpected IPC ' + cmd);
+            }
+        } },
+    '@tauri-apps/api/event': {
+        listen: async (key, fn) => {
+            events[key] = fn;
+            return () => { delete events[key]; };
+        },
+    },
+    'react/jsx-runtime': jsx,
+    './App.css': {},
+    './UsageDialog': {},
+};
+// 展开组件以触发 React 回调并检查渲染文本。模拟层不会打开原生窗口。
+const moduleCache = new Map();
+function loadTsModule(filePath) {
+    const resolved = path.resolve(filePath);
+    if (moduleCache.has(resolved)) return moduleCache.get(resolved).exports;
+    const mod = { exports: {} };
+    moduleCache.set(resolved, mod);
+    const { outputText: code } = ts.transpileModule(fs.readFileSync(resolved, 'utf8'), {
+        compilerOptions: {
+            jsx: ts.JsxEmit.ReactJSX,
+            target: ts.ScriptTarget.ES2022,
+            module: ts.ModuleKind.CommonJS,
+        },
+    });
+    const localRequire = (key) => {
+        if (Object.hasOwn(mocks, key)) return mocks[key];
+        if (key.startsWith('.')) {
+            const base = path.resolve(path.dirname(resolved), key);
+            for (const cand of [base, base + '.tsx', base + '.ts']) {
+                if (fs.existsSync(cand) && fs.statSync(cand).isFile()) return loadTsModule(cand);
+            }
+        }
+        throw new Error('Unexpected module ' + key);
+    };
+    new Function('require', 'exports', 'setInterval', code)(localRequire, mod.exports, () => 1);
+    return mod.exports;
+}
+const out = loadTsModule(path.join(__dirname, 'App.tsx'));
+function render() {
+    hookIndex = 0;
+    nodes = [];
+    const traverse = e => {
+        if (Array.isArray(e))
+            return react.Children.map(e, traverse);
+        if (!react.isValidElement(e))
+            return e;
+        if (typeof e.type === 'function')
+            return traverse(e.type(e.props));
+        nodes.push(e);
+        return react.cloneElement(e, {}, traverse(e.props.children));
+    };
+    html = ssr(traverse(out.default()));
+    effects.splice(0).forEach(fn => fn());
+}
+function button(label) {
+    const match = nodes.find(e => e.type === 'button' && [].concat(e.props.children).join('').includes(label));
+    assert.ok(match, 'Missing button ' + label);
+    return match.props;
+}
+const box = id => nodes.find(e => e.type === 'input' && e.props.type === 'checkbox' && e.props['aria-label'] === id)?.props;
+const dialog = () => nodes.find(e => e.type === 'dialog');
+async function tick() {
+    await new Promise(resolve => setImmediate(resolve));
+    render();
+}
+async function scan() {
+    await button('扫描全部任务').onClick();
+    await tick();
+}
+function toggle(id) {
+    box(id).onChange();
+    render();
+}
+function navigate(label) {
+    const tab = nodes.find(e => e.type === 'button' && e.props.className?.startsWith('nav-item') &&
+        [].concat(e.props.children).includes(label));
+    assert.ok(tab, 'Missing tab ' + label);
+    tab.props.onClick();
+    render();
+}
+async function setQueue(items, codexRunning = true) {
+    queue = { queue: { items, targetProvider: 'openai' }, codex_running: codexRunning, executing: false };
+    events['auto-repair-changed']();
+    await tick();
+}
+const callArgs = cmd => calls.filter(x => x.cmd === cmd).map(x => x.args);
+const enqueued = () => callArgs('enqueue_unified_repairs');
+function openConfirmation() {
+    button('提交所选').onClick();
+    render();
+    assert.ok(dialog());
+}
+const task = (id, extra = {}) => ({ threadId: id, staleRoots: [], lineageBreaks: [], oversizedImages: 0, ...extra });
+const conflict = { providerMismatch: 'custom' };
+const allowed = { ...conflict, canMigrate: true };
+test('供应商迁移确认、队列、预检和历史', async (context) => {
+    render();
+    await tick();
+    navigate('修复');
+    tasks = [
+        task('same', { modelMismatch: 'old' }),
+        task('migrate', allowed),
+        task('mixed', { ...allowed, staleRoots: [{}] }),
+        task('legacy', conflict),
+        task('blocked', { ...conflict, canMigrate: false, modelMismatch: 'old' }),
+        task('roots', { ...conflict, staleRoots: [{}] }),
+        task('flag', { canMigrate: true }),
+    ];
+    await scan();
+    for (const id of ['migrate', 'mixed']) {
+        assert.equal(box(id).disabled, false);
+        assert.equal(box(id).checked, false);
+    }
+    for (const id of ['blocked', 'legacy', 'flag'])
+        assert.equal(box(id).disabled, true);
+    assert.equal(box('same').checked, true);
+    assert.equal(box('roots').checked, true);
+    await button('排队修复所选').onClick();
+    await tick();
+    assert.deepEqual(enqueued(), [{ threadIds: ['same', 'roots'], migrationTarget: null, migrationIds: [] }]);
+    context.diagnostic('default selection protects migration and legacy conflicts; ordinary IPC passes null');
+    toggle();
+    assert.equal(box('migrate').checked, true);
+    assert.equal(box('mixed').checked, true);
+    assert.equal(box('blocked').checked, false);
+    openConfirmation();
+    assert.match(html, /其中 2 个当前可迁移/);
+    assert.match(html, /任务历史会发送给 <strong>openai/);
+    assert.match(html, /完全退出才执行/);
+    assert.match(html, /会备份/);
+    assert.match(html, /可在队列取消/);
+    assert.equal(enqueued().length, 1);
+    dialog().props.onCancel();
+    render();
+    assert.equal(dialog(), undefined);
+    openConfirmation();
+    button('关闭').onClick();
+    render();
+    assert.equal(enqueued().length, 1);
+    openConfirmation();
+    await setQueue([{ threadId: 'migrate', status: 'pending', migrationFrom: 'custom' }]);
+    assert.equal(button('确认并排队').disabled, true);
+    await button('确认并排队').onClick();
+    assert.equal(enqueued().length, 1);
+    button('关闭').onClick();
+    render();
+    await setQueue([]);
+    openConfirmation();
+    events['panel-hidden']();
+    render();
+    assert.equal(dialog(), undefined);
+    assert.equal(enqueued().length, 1);
+    context.diagnostic('select all, disclosures, cancellation and stale confirmation guards');
+    await setQueue([], false);
+    await scan();
+    toggle();
+    openConfirmation();
+    let release;
+    hold = new Promise(r => { release = r; });
+    const click = button('确认并排队').onClick, one = click();
+    await click();
+    assert.equal(enqueued().length, 2);
+    assert.deepEqual(enqueued().at(-1), { threadIds: ['same', 'migrate', 'mixed', 'roots'], migrationTarget: 'openai', migrationIds: ['migrate', 'mixed'] });
+    release();
+    await one;
+    hold = null;
+    await tick();
+    assert.equal(dialog(), undefined);
+    assert.equal(callArgs('execute_auto_repair_now').length, 0);
+    context.diagnostic('confirmation binds exact IDs and target and enqueues once');
+    target = 'custom';
+    tasks = [task('reverse', { providerMismatch: 'openai', canMigrate: true })];
+    await scan();
+    toggle('reverse');
+    openConfirmation();
+    assert.match(html, /任务历史会发送给 <strong>custom/);
+    await button('确认并排队').onClick();
+    await tick();
+    assert.deepEqual(enqueued().at(-1), { threadIds: ['reverse'], migrationTarget: 'custom', migrationIds: ['reverse'] });
+    target = '';
+    await scan();
+    assert.equal(box('reverse').disabled, true);
+    assert.equal(button('修复所选').disabled, true);
+    context.diagnostic('通过反向迁移和缺少目标字段的保护检查');
+    target = 'custom';
+    await scan();
+    toggle('reverse');
+    openConfirmation();
+    nextEnqueueCount = 0;
+    await button('确认并排队').onClick();
+    await tick();
+    assert.match(html, /没有任务入队/);
+    assert.equal(box('reverse').checked, true);
+    assert.equal(callArgs('execute_auto_repair_now').length, 0);
+    context.diagnostic('通过空入队结果检查');
+    await setQueue([{ threadId: 'queued', status: 'pending', migrationFrom: 'custom' }]);
+    assert.match(html, /含 1 个供应商迁移/);
+    assert.match(html, /供应商迁移：custom → openai/);
+    assert.equal(button('执行队列').disabled, true);
+    await button('取消').onClick();
+    await tick();
+    assert.deepEqual(callArgs('cancel_auto_repair_item').at(-1), { threadId: 'queued' });
+    events['auto-repair-progress']({ payload: { elapsedMs: 61, settled: 1, total: 1, threadId: 'queued', ok: true } });
+    render();
+    assert.match(html, /本项耗时 61 ms/);
+    await setQueue([]);
+    context.diagnostic('queue source and target, waiting state, cancellation, timing');
+    const input = () => nodes.find(e => e.type === 'input' && e.props.placeholder?.includes('codex://threads/')).props;
+    assert.equal(button('迁移预检').disabled, true);
+    input().onChange({ target: { value: '  synthetic-id  ' } });
+    render();
+    const pending = button('迁移预检').onClick();
+    render();
+    assert.equal(button('预检中').disabled, true);
+    assert.deepEqual(callArgs('preview_migration'), [{ input: 'synthetic-id' }]);
+    resolvePreview({ currentProvider: 'custom', targetProvider: 'openai', currentModel: 'old', targetModel: 'new', providerConflict: true, cwdMissing: null, staleRoots: 0, replay: null, replayError: '上下文缺失' });
+    await pending;
+    await tick();
+    assert.match(html, /仅在本地只读检查/);
+    assert.match(html, /无法完整检查会话上下文/);
+    assert.equal(html.match(/<dialog[\s\S]*?<\/dialog>/)[0].match(/<button/g).length, 1);
+    assert.equal(enqueued().length, 4);
+    button('关闭').onClick();
+    render();
+    context.diagnostic('preview remains read-only');
+    navigate('记录');
+    await tick();
+    assert.match(html, /status-ok">本地迁移完成/);
+    assert.match(html, /真实请求需在 Codex 中继续对话验证/);
+    assert.match(html, /耗时 0 ms/);
+    assert.match(html, /耗时 57 ms/);
+    nodes.find(e => e.type === 'input').props.onChange({ target: { value: '供应商迁移' } });
+    render();
+    assert.match(html, /migrated/);
+    assert.match(html, /已跳过/);
+    assert.doesNotMatch(html, /model repaired/);
+    context.diagnostic('searchable migration records, local completion wording and elapsed time');
+});
+
+test('配置转换保留非默认 web_search_note_max、全局阈值与退役 key 且导出不含密钥', () => {
+    const types = loadTsModule(path.join(__dirname, 'types.ts'));
+    const baseCfg = {
+        listen: '127.0.0.1:8788',
+        log_level: 'info',
+        log_file: '',
+        entries: {
+            kimi1: {
+                display_name: 'Kimi 1',
+                enabled: true,
+                preset: 'kimi',
+                upstream: 'https://api.kimi.com/coding/v1',
+                models: [],
+                compat: {
+                    web_search: 'note',
+                    web_search_note_max: 7,
+                },
+            },
+        },
+        retired_entry_keys: ['old-entry'],
+        orphan_header: true,
+        image_slim_threshold_mb: 32,
+        image_slim_keep_recent: 3,
+    };
+    const rows = types.toEntryRows(baseCfg);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].web_search_note_max, '7');
+    rows[0].models = [{ id: 'kimi-k3', display_name: 'kimi-k3（Kimi 1）', context_window: 1000000 }];
+    const saved = types.toConfig(rows, baseCfg);
+    assert.equal(saved.entries.kimi1.compat.web_search_note_max, 7);
+    assert.deepEqual(saved.retired_entry_keys, ['old-entry']);
+    assert.equal(saved.image_slim_threshold_mb, 32);
+    assert.equal(saved.image_slim_keep_recent, 3);
+    assert.equal('api_key' in saved.entries.kimi1, false);
+    assert.equal('aliases' in saved.entries.kimi1, false);
+    assert.equal('routes' in saved, false);
+    const exported = types.exportRoutesPayload(rows);
+    assert.doesNotMatch(exported, /api_key/i);
+    assert.match(exported, /"web_search_note_max": 7/);
+});
+
+test('预设推断与模型勾选合并保留既有元数据', () => {
+    const types = loadTsModule(path.join(__dirname, 'types.ts'));
+    assert.equal(types.inferEffectivePreset('', 'https://api.deepseek.com'), 'deepseek');
+    assert.equal(types.inferEffectivePreset('', 'https://api.kimi.com/coding/v1'), 'kimi');
+    assert.equal(types.inferEffectivePreset('', 'https://api.moonshot.cn/v1'), 'kimi');
+    assert.equal(types.inferEffectivePreset('', 'https://open.bigmodel.cn/api/v1'), 'glm');
+    assert.equal(types.inferEffectivePreset('', 'https://relay.example.invalid/v1'), 'generic');
+    assert.equal(types.inferEffectivePreset('kimi', 'https://relay.example.invalid/v1'), 'kimi');
+
+    const merged = types.mergeSelectedModels(
+        [
+            { id: 'kimi-k3', display_name: 'K3 主力', context_window: 262144 },
+            { id: 'old-model', display_name: '旧模型', context_window: 128000 },
+        ],
+        ['kimi-k3', 'k3.1-pro', 'kimi-k3'],
+    );
+    assert.deepEqual(merged, [
+        { id: 'kimi-k3', display_name: 'K3 主力', context_window: 262144 },
+        { id: 'k3.1-pro', display_name: null, context_window: null },
+    ]);
+});
+
+test('toEntryRows 与 toConfig 严格保留 entry_order 并去重容错', () => {
+    const types = loadTsModule(path.join(__dirname, 'types.ts'));
+    const cfg = {
+        listen: '127.0.0.1:8788',
+        log_level: 'info',
+        log_file: '',
+        entries: {
+            alpha: { display_name: 'A', enabled: true, upstream: 'https://a.example.invalid', models: [], compat: {} },
+            beta: { display_name: 'B', enabled: true, upstream: 'https://b.example.invalid', models: [], compat: {} },
+            gamma: { display_name: 'G', enabled: true, upstream: 'https://g.example.invalid', models: [], compat: {} },
+        },
+        entry_order: ['gamma', 'missing', 'alpha', 'gamma'],
+        orphan_header: true,
+    };
+    const rows = types.toEntryRows(cfg);
+    assert.deepEqual(rows.map((r) => r.key), ['gamma', 'alpha', 'beta']);
+    const reordered = [rows[2], rows[0], rows[1]];
+    const saved = types.toConfig(reordered, cfg);
+    assert.deepEqual(saved.entry_order, ['beta', 'gamma', 'alpha']);
+    const exported = JSON.parse(types.exportRoutesPayload(reordered));
+    assert.deepEqual(exported.entry_order, ['beta', 'gamma', 'alpha']);
+});

@@ -1,0 +1,1109 @@
+//! 任务修复队列与离线执行（模块 `auto_repair`）。
+//!
+//! 流程：
+//! 用户在修复页手动扫描并勾选入队 →
+//! Codex 完全退出后经快路径或 app-server `thread/resume` 官方路径串行执行。
+//! 队列持久化，Halcyon 重启不丢；执行前用户可在面板取消；
+//! 不再监听 `config.toml` 切换自动扫描入队。
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::appserver::AppServerClient;
+use crate::model_repair::scan_for_threads;
+use crate::rewrite::ModelInfo;
+use crate::roots_repair::repair_stale_roots;
+use crate::unified_scan::UnifiedTask;
+
+/// 有项目归属的 thread id 集合（global-state SQLite 优先，回退 JSON）。
+pub fn project_thread_ids(codex_home: &Path) -> HashSet<String> {
+    crate::global_state::load_project_thread_ids(codex_home)
+}
+
+/// 范围过滤：仅保留「有项目归属」且非自动审查、非归档的普通任务。
+pub fn filter_for_auto_repair(
+    sessions_root: &Path,
+    tasks: Vec<crate::model_repair::TaskModelReport>,
+) -> Vec<crate::model_repair::TaskModelReport> {
+    let Some(home) = sessions_root.parent() else {
+        return Vec::new();
+    };
+    let owned = project_thread_ids(home);
+    tasks
+        .into_iter()
+        .filter(|task| {
+            !task.archived
+                && task.thread_source.as_deref()
+                    != Some(crate::model_repair::GUARDIAN_REVIEW_SOURCE)
+                && owned.contains(&task.thread_id)
+        })
+        .collect()
+}
+
+const QUEUE_FILE: &str = "auto-repair-queue.json";
+
+pub fn scan_projects(
+    sessions_root: &Path,
+    info: &ModelInfo,
+) -> Vec<crate::model_repair::TaskModelReport> {
+    let Some(home) = sessions_root.parent() else {
+        return Vec::new();
+    };
+    let ids = project_thread_ids(home);
+    scan_for_threads(sessions_root, info, Some(&ids))
+}
+/// 修复历史：每次执行一条记录（JSONL 追加），供「记录」页检索。
+const HISTORY_FILE: &str = "repair-history.jsonl";
+
+/// 一条修复历史记录：任务 + 原因（kinds）+ 结果 + 明细 + 时间。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairRecord {
+    pub thread_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    pub kinds: RepairKinds,
+    /// "done" / "failed" / "skipped"
+    pub outcome: String,
+    /// 逐类明细（改写条数、备份路径、目标模型、错误信息等）。
+    #[serde(default)]
+    pub details: Vec<String>,
+    /// 本地时间（yyyy-MM-dd HH:mm:ss）。
+    pub executed_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum QueueStatus {
+    Pending,
+    Done,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueItem {
+    pub thread_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    pub status: QueueStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration_from: Option<String>,
+    #[serde(default)]
+    pub automatic: bool,
+    #[serde(default)]
+    pub retry_after_ms: u64,
+    /// 该项要执行的修复类型；旧队列文件无此字段时按「仅模型」兼容。
+    #[serde(default = "RepairKinds::model_only")]
+    pub kinds: RepairKinds,
+}
+
+/// 一次修复要执行的类型集合（「一次修复执行所有适用类型」）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairKinds {
+    pub model: bool,
+    #[serde(default)]
+    pub migration: bool,
+    pub roots: bool,
+    /// 血缘断链回填（旧队列文件无此字段时按 false 兼容）。
+    #[serde(default)]
+    pub lineage: bool,
+    /// 超大图片条目离线瘦身（旧队列文件无此字段时按 false 兼容）。
+    #[serde(default)]
+    pub images: bool,
+}
+
+impl RepairKinds {
+    pub fn model_only() -> Self {
+        Self {
+            model: true,
+            migration: false,
+            roots: false,
+            lineage: false,
+            images: false,
+        }
+    }
+
+    pub fn all() -> Self {
+        Self {
+            model: true,
+            migration: false,
+            roots: true,
+            lineage: true,
+            images: true,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.model && !self.migration && !self.roots && !self.lineage && !self.images
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoRepairQueue {
+    /// 本队列的目标模型（触发时的默认模型）。
+    #[serde(default)]
+    pub target_model: String,
+    /// 旧队列没有供应商信息，启动时重新评估模型项。
+    #[serde(default)]
+    pub target_provider: String,
+    /// 写入者冲突后的最早重试时间（epoch 毫秒）；0 表示可立即执行。
+    #[serde(default)]
+    pub retry_after_ms: u64,
+    #[serde(default)]
+    pub items: Vec<QueueItem>,
+}
+
+impl AutoRepairQueue {
+    fn matches_target(&self, info: &ModelInfo) -> bool {
+        self.target_model == info.default_model && self.target_provider == info.default_provider
+    }
+
+    fn set_target(&mut self, info: &ModelInfo) {
+        if !self.matches_target(info) {
+            self.retry_after_ms = 0;
+        }
+        self.target_model.clone_from(&info.default_model);
+        self.target_provider.clone_from(&info.default_provider);
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|i| i.status == QueueStatus::Pending)
+            .count()
+    }
+
+    pub fn ready_count(&self, now: u64) -> usize {
+        self.items
+            .iter()
+            .filter(|i| i.status == QueueStatus::Pending && i.retry_after_ms <= now)
+            .count()
+    }
+}
+
+#[derive(Clone)]
+pub struct AutoRepair {
+    data_dir: PathBuf,
+    pub queue: AutoRepairQueue,
+}
+
+#[derive(Default, Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct RepairCounts {
+    pub done: usize,
+    pub failed: usize,
+    pub skipped: usize,
+}
+
+impl RepairCounts {
+    pub fn settled(self) -> usize {
+        self.done + self.failed + self.skipped
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum RepairOutcome {
+    Done,
+    Failed,
+    Skipped,
+}
+
+impl RepairOutcome {
+    fn record(self, counts: &mut RepairCounts) -> &'static str {
+        match self {
+            Self::Done => {
+                counts.done += 1;
+                "done"
+            }
+            Self::Failed => {
+                counts.failed += 1;
+                "failed"
+            }
+            Self::Skipped => {
+                counts.skipped += 1;
+                "skipped"
+            }
+        }
+    }
+}
+
+fn resume_skip_reason(message: &str) -> Option<&'static str> {
+    let error = message.to_ascii_lowercase();
+    if error.contains("cannot change this thread's model provider")
+        || (error.contains("this chat uses") && error.contains("current provider is"))
+    {
+        Some("供应商不一致，需要单独迁移。未切换模型")
+    } else if error.contains("unloaded multi-agent v2 sub-agent") {
+        Some("子任务无法单独恢复")
+    } else if error.contains("no rollout found")
+        || (error.contains("failed to resolve rollout path")
+            && error.contains("file does not exist"))
+    {
+        Some("找不到任务历史文件")
+    } else {
+        None
+    }
+}
+
+impl AutoRepair {
+    pub fn load(data_dir: &Path) -> Self {
+        let mut queue = std::fs::read_to_string(data_dir.join(QUEUE_FILE))
+            .ok()
+            .and_then(|text| serde_json::from_str::<AutoRepairQueue>(&text).ok())
+            .unwrap_or_default();
+        // 队列不变量：队列只放显式手动入队的待执行项。
+        // 执行结果（成功/失败）一律写修复历史，不在队列沉淀；
+        // 旧版切换自动入队项（automatic = true）与非 Pending 条目在加载时丢弃并立即落盘。
+        let before = queue.items.len();
+        queue
+            .items
+            .retain(|i| i.status == QueueStatus::Pending && !i.automatic);
+        let dropped = queue.items.len() != before;
+        let ar = Self {
+            data_dir: data_dir.to_path_buf(),
+            queue,
+        };
+        if dropped {
+            ar.save();
+        }
+        ar
+    }
+
+    pub fn save(&self) {
+        let path = self.data_dir.join(QUEUE_FILE);
+        if let Ok(text) = serde_json::to_string_pretty(&self.queue) {
+            let tmp = path.with_extension("tmp");
+            if std::fs::write(&tmp, text).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    /// 追加一条修复历史（JSONL，一行一条，新记录在前端倒序展示）。
+    pub fn append_history(&self, record: &RepairRecord) {
+        if let Ok(mut line) = serde_json::to_string(record) {
+            line.push('\n');
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.data_dir.join(HISTORY_FILE))
+            {
+                use std::io::Write;
+                let _ = file.write_all(line.as_bytes());
+            }
+        }
+    }
+
+    /// 读取修复历史（最新的在最后；读取失败返回空）。
+    pub fn load_history(data_dir: &Path) -> Vec<RepairRecord> {
+        std::fs::read_to_string(data_dir.join(HISTORY_FILE))
+            .map(|text| {
+                text.lines()
+                    .filter_map(|line| serde_json::from_str::<RepairRecord>(line).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// 删除一条修复历史。`display_index` 是「最新在前」展示顺序里的下标
+    ///（前端读到的是 reverse 后的列表，这里同样反转再删，删完写回文件顺序）。
+    pub fn delete_history_at(data_dir: &Path, display_index: usize) -> Result<(), String> {
+        let mut records = Self::load_history(data_dir);
+        records.reverse();
+        if display_index >= records.len() {
+            return Err(format!("记录下标越界: {display_index}"));
+        }
+        records.remove(display_index);
+        records.reverse();
+        Self::write_history(data_dir, &records)
+    }
+
+    /// 清空全部修复历史，返回删除的条数。
+    pub fn clear_history(data_dir: &Path) -> Result<usize, String> {
+        let n = Self::load_history(data_dir).len();
+        Self::write_history(data_dir, &[])?;
+        Ok(n)
+    }
+
+    /// 整文件重写历史（临时文件 + rename，避免半写状态）。
+    fn write_history(data_dir: &Path, records: &[RepairRecord]) -> Result<(), String> {
+        let path = data_dir.join(HISTORY_FILE);
+        let mut text = String::new();
+        for record in records {
+            let line = serde_json::to_string(record).map_err(|e| e.to_string())?;
+            text.push_str(&line);
+            text.push('\n');
+        }
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, text).map_err(|e| format!("写历史临时文件失败: {e}"))?;
+        std::fs::rename(&tmp, &path).map_err(|e| format!("替换历史文件失败: {e}"))?;
+        Ok(())
+    }
+
+    fn has_pending_model_or_migration(&self) -> bool {
+        self.queue.items.iter().any(|item| {
+            item.status == QueueStatus::Pending && (item.kinds.model || item.kinds.migration)
+        })
+    }
+
+    fn clear_pending_model_and_migration(&mut self) -> usize {
+        self.queue.retry_after_ms = 0;
+        let mut cleared = 0;
+        self.queue.items.retain_mut(|item| {
+            if item.status == QueueStatus::Pending {
+                let touched =
+                    item.kinds.model || item.kinds.migration || item.migration_from.is_some();
+                item.kinds.model = false;
+                item.kinds.migration = false;
+                item.migration_from = None;
+                item.retry_after_ms = 0;
+                if touched {
+                    cleared += 1;
+                }
+                !item.kinds.is_empty()
+            } else {
+                true
+            }
+        });
+        cleared
+    }
+
+    /// 修复页手动修复：按统一扫描结果入队（全类型）。
+    /// 已在 Pending 的线程做类型并集；Failed 的线程复活为 Pending（重试）；
+    /// 不重复入队。返回新增/合并的项数。
+    pub fn enqueue_unified(&mut self, info: &ModelInfo, tasks: &[UnifiedTask]) -> usize {
+        self.enqueue_confirmed(info, tasks, None)
+    }
+
+    pub fn enqueue_confirmed(
+        &mut self,
+        info: &ModelInfo,
+        tasks: &[UnifiedTask],
+        migration_target: Option<&str>,
+    ) -> usize {
+        let target_compatible = crate::config::is_provider_model_compatible(
+            &info.default_provider,
+            &info.default_model,
+        );
+        if !self.queue.matches_target(info) || !target_compatible {
+            self.queue.set_target(info);
+            self.clear_pending_model_and_migration();
+        }
+        if !target_compatible {
+            warn_provider_model_mismatch(&info.default_provider, &info.default_model);
+        }
+        let mut touched = 0;
+        for task in tasks {
+            if task.archived {
+                continue;
+            }
+            let migrate = target_compatible
+                && task.can_migrate
+                && task.provider_mismatch.is_some()
+                && migration_target == Some(info.default_provider.as_str());
+            if task.provider_mismatch.is_some() {
+                self.queue.items.retain_mut(|item| {
+                    if item.thread_id == task.thread_id {
+                        item.kinds.model = false;
+                    }
+                    !item.kinds.is_empty()
+                });
+            }
+            // 内容形态问题只走请求出口实时改写，不做静态离线修复。
+            let kinds = RepairKinds {
+                migration: migrate,
+                model: target_compatible
+                    && task.model_mismatch.is_some()
+                    && task.provider_mismatch.is_none(),
+                roots: !task.stale_roots.is_empty(),
+                lineage: !task.lineage_breaks.is_empty(),
+                images: !migrate && task.oversized_images > 0,
+            };
+            if kinds.is_empty() {
+                continue;
+            }
+            if let Some(existing) = self.queue.items.iter_mut().find(|i| {
+                i.thread_id == task.thread_id
+                    && matches!(i.status, QueueStatus::Pending | QueueStatus::Failed(_))
+            }) {
+                if existing.kinds.migration || migrate {
+                    continue;
+                }
+                existing.kinds.model |= kinds.model;
+                existing.kinds.roots |= kinds.roots;
+                existing.kinds.lineage |= kinds.lineage;
+                existing.kinds.images |= kinds.images;
+                existing.status = QueueStatus::Pending;
+            } else {
+                self.queue.items.push(QueueItem {
+                    thread_id: task.thread_id.clone(),
+                    title: task.title.clone(),
+                    project: task.project.clone(),
+                    status: QueueStatus::Pending,
+                    migration_from: task.provider_mismatch.clone().filter(|_| migrate),
+                    automatic: false,
+                    retry_after_ms: 0,
+                    kinds,
+                });
+            }
+            touched += 1;
+        }
+        touched
+    }
+
+    /// 取消一个待执行项 = 直接从队列移除（「跳过本轮」语义）。
+    /// 不再保留 Cancelled 状态：队列只含待执行项，结果看修复历史。
+    pub fn cancel(&mut self, thread_id: &str) -> bool {
+        let before = self.queue.items.len();
+        self.queue
+            .items
+            .retain(|i| !(i.thread_id == thread_id && i.status == QueueStatus::Pending));
+        self.queue.items.len() != before
+    }
+
+    /// 落盘前维持队列不变量：只留待执行项，已结算的（Done/Failed）移除。
+    /// 结果在结算时已逐条写入修复历史（append_history），移除不丢信息。
+    fn prune_and_save(&mut self) {
+        self.queue
+            .items
+            .retain(|i| i.status == QueueStatus::Pending);
+        self.save();
+    }
+
+    /// 仅在桌面已退出时逐项执行。等待重试的项不写入已结算记录。
+    pub fn execute_pending(
+        &mut self,
+        codex_exe: Option<&Path>,
+        work_cwd: &Path,
+        codex_home: &Path,
+        on_progress: &mut dyn FnMut(usize, usize, &str, RepairOutcome, u64),
+    ) -> RepairCounts {
+        self.execute_with_probe(
+            codex_exe,
+            work_cwd,
+            codex_home,
+            on_progress,
+            is_codex_running,
+        )
+    }
+
+    pub(crate) fn execute_with_probe(
+        &mut self,
+        codex_exe: Option<&Path>,
+        work_cwd: &Path,
+        codex_home: &Path,
+        on_progress: &mut dyn FnMut(usize, usize, &str, RepairOutcome, u64),
+        running: impl Fn(&[u32]) -> bool,
+    ) -> RepairCounts {
+        let batch_time = now_ms();
+        let mut counts = RepairCounts::default();
+        if self.has_pending_model_or_migration()
+            && !crate::config::is_provider_model_compatible(
+                &self.queue.target_provider,
+                &self.queue.target_model,
+            )
+        {
+            let provider = self.queue.target_provider.clone();
+            let model = self.queue.target_model.clone();
+            self.clear_pending_model_and_migration();
+            warn_provider_model_mismatch(&provider, &model);
+            self.prune_and_save();
+        }
+        let total = self.queue.ready_count(batch_time);
+        if total == 0
+            || self.queue.retry_after_ms > batch_time
+            || crate::migration::has_pending_migration(codex_home)
+        {
+            return counts;
+        }
+        let sessions = codex_home.join("sessions");
+        let display = crate::model_repair::load_display_index(&sessions);
+        let mut client: Option<AppServerClient> = None;
+        let mut spawn_error = None;
+        let mut batch_snapshot: Option<crate::migration::BatchSnapshot> = None;
+        let mut snapshot_attempted = false;
+        self.queue.items.sort_by_key(|i| !i.kinds.migration);
+        for i in 0..self.queue.items.len() {
+            if self.queue.items[i].status != QueueStatus::Pending
+                || self.queue.items[i].retry_after_ms > batch_time
+            {
+                continue;
+            }
+            let started_item = std::time::Instant::now();
+            // 修复中途用户打开了 Codex：中止剩余项，保持 Pending 留待下次。
+            // 必须排除本函数自己拉起的 app-server 子进程：它也是 codex.exe，
+            // 不排除的话第一项之后每一轮都会被误判为"Codex 已启动"而中止，
+            // 结果变成每 3 秒只修一条、并重复弹通知。
+            let spawned: Vec<u32> = client.as_ref().map(|c| vec![c.pid()]).unwrap_or_default();
+            if crate::migration::has_pending_migration(codex_home) || running(&spawned) {
+                self.prune_and_save();
+                return counts;
+            }
+            let thread_id = self.queue.items[i].thread_id.clone();
+            let kinds = self.queue.items[i].kinds;
+            let mut errors: Vec<String> = Vec::new();
+            let mut details: Vec<String> = Vec::new();
+
+            if !snapshot_attempted && (kinds.migration || kinds.model) {
+                snapshot_attempted = true;
+                let snap_guard = || !running(&spawned);
+                match crate::migration::create_state_db_snapshot(codex_home, &snap_guard) {
+                    Ok(snap) => batch_snapshot = Some(snap),
+                    Err(e) => {
+                        log::warn!("批次起始 state_5.sqlite 快照跳过（将按单任务处理或回退）: {e}");
+                    }
+                }
+            }
+            if kinds.migration {
+                let guard = || {
+                    !running(&[])
+                        && ModelInfo::load(codex_home).is_some_and(|info| {
+                            self.queue.matches_target(&info)
+                                && crate::config::is_provider_model_compatible(
+                                    &info.default_provider,
+                                    &info.default_model,
+                                )
+                        })
+                };
+                let source = self.queue.items[i].migration_from.as_deref();
+                match (source, ModelInfo::load(codex_home)) {
+                    (Some(source), Some(info))
+                        if self.queue.matches_target(&info)
+                            && crate::config::is_provider_model_compatible(
+                                &info.default_provider,
+                                &info.default_model,
+                            ) =>
+                    {
+                        match crate::migration::migrate_with_snapshot(
+                            codex_home,
+                            &thread_id,
+                            source,
+                            &info,
+                            &guard,
+                            batch_snapshot.as_ref(),
+                        ) {
+                            Ok(messages) => details.extend(messages),
+                            Err(_)
+                                if !guard()
+                                    && !crate::migration::has_pending_migration(codex_home) =>
+                            {
+                                self.prune_and_save();
+                                return counts;
+                            }
+                            Err(e) => errors.push(format!("迁移失败：{e}")),
+                        }
+                    }
+                    _ => errors.push("供应商或目标模型已变化，请重新扫描".to_string()),
+                }
+            }
+            if kinds.roots && errors.is_empty() && kinds.migration && running(&[]) {
+                self.queue.items[i].kinds.migration = false;
+                self.queue.items[i].migration_from = None;
+                self.prune_and_save();
+                return counts;
+            }
+            if kinds.roots && errors.is_empty() {
+                match repair_stale_roots(codex_home, std::slice::from_ref(&thread_id)) {
+                    Ok((0, _)) => details.push("目录失效：扫描已无需修复".to_string()),
+                    Ok((n, backup)) => details.push(format!(
+                        "目录失效：已处理 {n} 项（备份 {}）",
+                        backup.file_name().unwrap_or_default().to_string_lossy()
+                    )),
+                    Err(e) => errors.push(format!("目录失效修复失败: {e}")),
+                }
+            }
+            if kinds.lineage && errors.is_empty() {
+                let roots = [
+                    codex_home.join("sessions"),
+                    codex_home.join("archived_sessions"),
+                ];
+                let (fixes, lineage_errors) =
+                    crate::repair::repair_lineage_breaks(&thread_id, &roots);
+                if !fixes.is_empty() {
+                    details.push(format!("血缘断链：回填 {} 处", fixes.len()));
+                    details.extend(fixes);
+                }
+                let (fatal, warnings): (Vec<_>, Vec<_>) = lineage_errors
+                    .into_iter()
+                    .partition(crate::repair::LineageIssue::is_fatal);
+                for w in &warnings {
+                    details.push(format!("血缘警告（跳过）：{w}"));
+                }
+                errors.extend(fatal.into_iter().map(|i| i.message));
+                // 回填改变分片字节长度，同步重置分页历史投影。
+                match crate::repair::reset_thread_projection(codex_home, &thread_id, &roots) {
+                    Ok((summary, n)) => {
+                        details.push(format!("投影重置：{summary}（清除 {n} 行）"));
+                    }
+                    Err(e) => errors.push(format!("投影重置失败: {e}")),
+                }
+            }
+            if kinds.images && !kinds.migration && errors.is_empty() {
+                let roots = [
+                    codex_home.join("sessions"),
+                    codex_home.join("archived_sessions"),
+                ];
+                match crate::repair::slim_thread_images(&thread_id, &roots, 5) {
+                    Ok(report) if report.slimmed == 0 => {
+                        details.push("图片瘦身：扫描已无需瘦身".to_string());
+                    }
+                    Ok(report) => {
+                        let saved_mb = report.bytes_before.saturating_sub(report.bytes_after)
+                            as f64
+                            / 1024.0
+                            / 1024.0;
+                        details.push(format!(
+                            "图片瘦身：替换 {} 张（保留最近 5 张），回放体积缩小 {saved_mb:.1} MB",
+                            report.slimmed
+                        ));
+                        details.extend(
+                            report
+                                .backups
+                                .iter()
+                                .map(|b| format!("备份 {}", b.display())),
+                        );
+                    }
+                    Err(e) => errors.push(format!("图片瘦身失败: {e}")),
+                }
+                // 瘦身改变分片字节长度，血缘偏移必须重算——即使用户没勾选血缘类。
+                let (fixes, lineage_errors) =
+                    crate::repair::repair_lineage_breaks(&thread_id, &roots);
+                if !fixes.is_empty() {
+                    details.push(format!("血缘断链：回填 {} 处（图片瘦身联动）", fixes.len()));
+                    details.extend(fixes);
+                }
+                let (fatal, warnings): (Vec<_>, Vec<_>) = lineage_errors
+                    .into_iter()
+                    .partition(crate::repair::LineageIssue::is_fatal);
+                for w in &warnings {
+                    details.push(format!("血缘警告（跳过）：{w}"));
+                }
+                errors.extend(fatal.into_iter().map(|i| i.message));
+                // 瘦身同样让分页历史投影游标越过 EOF（最近的对话在 UI 消失），
+                // 重置投影让 Codex 从 rollout 重新投影。
+                match crate::repair::reset_thread_projection(codex_home, &thread_id, &roots) {
+                    Ok((summary, n)) => {
+                        details.push(format!("投影重置：{summary}（清除 {n} 行）"));
+                    }
+                    Err(e) => errors.push(format!("投影重置失败: {e}")),
+                }
+            }
+            let mut skipped = false;
+            if kinds.model && !kinds.migration && errors.is_empty() {
+                let conflict = crate::model_repair::thread_provider_mismatch(
+                    &sessions,
+                    &thread_id,
+                    &self.queue.target_provider,
+                );
+                if conflict.is_some() {
+                    skipped = true;
+                    details.push("模型：供应商不一致，需要单独迁移。未切换模型".into());
+                } else {
+                    let target_info = ModelInfo::load(codex_home);
+                    if !target_info.as_ref().is_some_and(|info| {
+                        self.queue.matches_target(info)
+                            && crate::config::is_provider_model_compatible(
+                                &info.default_provider,
+                                &info.default_model,
+                            )
+                    }) {
+                        if let Some(info) = target_info.as_ref() {
+                            if !crate::config::is_provider_model_compatible(
+                                &info.default_provider,
+                                &info.default_model,
+                            ) {
+                                self.clear_pending_model_and_migration();
+                                warn_provider_model_mismatch(
+                                    &info.default_provider,
+                                    &info.default_model,
+                                );
+                            }
+                        }
+                        self.prune_and_save();
+                        return counts;
+                    }
+                    let target_info = target_info.unwrap();
+                    let fast_guard = || {
+                        !running(&spawned)
+                            && ModelInfo::load(codex_home).is_some_and(|info| {
+                                self.queue.matches_target(&info)
+                                    && crate::config::is_provider_model_compatible(
+                                        &info.default_provider,
+                                        &info.default_model,
+                                    )
+                            })
+                    };
+                    let fallback_reason = match crate::migration::fast_repair_model(
+                        codex_home,
+                        &thread_id,
+                        &target_info,
+                        &fast_guard,
+                        batch_snapshot.as_ref(),
+                    ) {
+                        Ok(crate::migration::FastRepairOutcome::Done(msgs)) => {
+                            details.extend(msgs);
+                            None
+                        }
+                        Ok(crate::migration::FastRepairOutcome::Skipped(reason)) => {
+                            skipped = true;
+                            details.push(format!("模型：{reason}"));
+                            None
+                        }
+                        Ok(crate::migration::FastRepairOutcome::Fallback(reason)) => Some(reason),
+                        Err(_)
+                            if !fast_guard()
+                                && !crate::migration::has_pending_migration(codex_home) =>
+                        {
+                            self.prune_and_save();
+                            return counts;
+                        }
+                        Err(e) => {
+                            errors.push(format!("模型快路径修复失败: {e}"));
+                            None
+                        }
+                    };
+                    if let Some(reason) = fallback_reason {
+                        if client.is_none() && spawn_error.is_none() {
+                            match codex_exe
+                                .ok_or_else(|| "找不到 Codex app-server".to_owned())
+                                .and_then(|exe| AppServerClient::spawn(exe, work_cwd))
+                            {
+                                Ok(c) => client = Some(c),
+                                Err(e) => spawn_error = Some(e),
+                            }
+                        }
+                        if let Some(e) = &spawn_error {
+                            errors.push(format!(
+                                "app-server 启动失败: {e}（快路径回退原因：{reason}）"
+                            ));
+                        } else if let Some(c) = client.as_mut() {
+                            // 配置写入、扫描及子进程初始化之间都可能再次切换目标。
+                            if !ModelInfo::load(codex_home).is_some_and(|info| {
+                                self.queue.matches_target(&info)
+                                    && crate::config::is_provider_model_compatible(
+                                        &info.default_provider,
+                                        &info.default_model,
+                                    )
+                            }) || running(&[c.pid()])
+                            {
+                                self.prune_and_save();
+                                return counts;
+                            }
+                            let target = &self.queue.target_model;
+                            let started = std::time::Instant::now();
+                            let result = c.resume_with_overrides(
+                                &thread_id,
+                                Some(target),
+                                Some(&self.queue.target_provider),
+                                None,
+                            );
+                            log::info!(
+                                "thread/resume elapsed_ms={}",
+                                started.elapsed().as_millis()
+                            );
+                            match result {
+                                Ok(()) => details.push(format!(
+                                    "模型：已切换为 {target}（路径：app-server，回退原因：{reason}）"
+                                )),
+                                Err(e) if e.contains("already has an active writer") => {
+                                    self.queue.items[i].retry_after_ms = now_ms() + 30_000;
+                                    continue;
+                                }
+                                Err(e) => {
+                                    if let Some(skip_reason) = resume_skip_reason(&e) {
+                                        skipped = true;
+                                        details.push(format!("模型：{skip_reason}"));
+                                    } else {
+                                        errors.push(format!("模型修复失败: {e}"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let outcome = if !errors.is_empty() {
+                let message = errors.join("；");
+                details.push(format!("错误：{message}"));
+                self.queue.items[i].status = QueueStatus::Failed(message);
+                RepairOutcome::Failed
+            } else {
+                self.queue.items[i].status = QueueStatus::Done;
+                if skipped {
+                    RepairOutcome::Skipped
+                } else {
+                    RepairOutcome::Done
+                }
+            };
+            let display_title = display
+                .titles
+                .get(&thread_id)
+                .cloned()
+                .or_else(|| self.queue.items[i].title.clone());
+            let display_project = display
+                .projects
+                .get(&thread_id)
+                .cloned()
+                .or_else(|| self.queue.items[i].project.clone());
+            let elapsed_ms = started_item.elapsed().as_millis() as u64;
+            self.append_history(&RepairRecord {
+                thread_id: thread_id.clone(),
+                title: display_title,
+                project: display_project,
+                kinds: self.queue.items[i].kinds,
+                outcome: outcome.record(&mut counts).into(),
+                details,
+                executed_at: jiff::Zoned::now().strftime("%Y-%m-%d %H:%M:%S").to_string(),
+                elapsed_ms: Some(elapsed_ms),
+            });
+            on_progress(counts.settled(), total, &thread_id, outcome, elapsed_ms);
+        }
+        self.queue.retry_after_ms = 0;
+        self.prune_and_save();
+        counts
+    }
+}
+
+fn warn_provider_model_mismatch(provider: &str, model: &str) {
+    let safe_provider = crate::server::redact_secret_like_tokens(provider);
+    let safe_model = crate::server::redact_secret_like_tokens(model);
+    log::warn!(
+        "默认模型与当前供应商不匹配，跳过入队与执行 provider={safe_provider} model={safe_model}"
+    );
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Codex 进程分类：交互实例（桌面 / CLI，会持有线程状态）与
+/// 后台辅助（沙箱服务、computer-use 等，不持有线程状态）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexProcessKind {
+    Interactive,
+    AppServer,
+    Helper,
+    Other,
+}
+
+/// 按可执行文件名与完整命令行分类（纯函数，便于测试）。
+pub fn classify_codex_process_with_cmd(exe_path: &str, command_line: &str) -> CodexProcessKind {
+    let lower = exe_path.to_lowercase().replace('/', "\\");
+    let file = lower.rsplit('\\').next().unwrap_or("");
+    let args: Vec<_> = command_line
+        .split_ascii_whitespace()
+        .map(|arg| arg.trim_matches('"'))
+        .collect();
+    if file.starts_with("codex-windows-sandbox-service")
+        || file.starts_with("codex-computer-use")
+        || file.starts_with("halcyon")
+        || file.starts_with("cx-switch")
+    {
+        return CodexProcessKind::Helper;
+    }
+    if file == "chatgpt.exe" || file == "chatgpt" {
+        return if args.iter().any(|arg| arg.starts_with("--type=")) {
+            CodexProcessKind::Helper
+        } else {
+            CodexProcessKind::Interactive
+        };
+    }
+    let is_codex = file == "codex.exe" || file == "codex" || file.starts_with("codex-");
+    if !is_codex {
+        return CodexProcessKind::Other;
+    }
+    if args.contains(&"app-server") {
+        return CodexProcessKind::AppServer;
+    }
+    if file == "codex.exe" || file == "codex" || lower.contains("openai\\codex") {
+        return CodexProcessKind::Interactive;
+    }
+    if lower.contains("windowsapps\\openai.codex_") {
+        return CodexProcessKind::Interactive;
+    }
+    CodexProcessKind::Other
+}
+
+/// 外部 app-server 可能独立持有写入权，自身启动的实例按 PID 排除。
+pub fn is_codex_running(exclude_pids: &[u32]) -> bool {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+    let mut system = System::new();
+    let basic = ProcessRefreshKind::nothing().without_tasks();
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, basic);
+    let candidates: Vec<_> = system
+        .processes()
+        .iter()
+        .filter(|(pid, process)| {
+            let name = process.name().to_string_lossy().to_ascii_lowercase();
+            !exclude_pids.contains(&pid.as_u32())
+                && (matches!(
+                    name.as_str(),
+                    "chatgpt.exe" | "chatgpt" | "codex.exe" | "codex"
+                ) || name.starts_with("codex-"))
+        })
+        .map(|(pid, _)| *pid)
+        .collect();
+    if candidates.is_empty() {
+        return false;
+    }
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&candidates),
+        true,
+        basic
+            .with_exe(UpdateKind::Always)
+            .with_cmd(UpdateKind::Always),
+    );
+    candidates
+        .iter()
+        .filter_map(|&pid| system.process(pid))
+        .any(|proc_| {
+            let exe = proc_
+                .exe()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.as_os_str())
+                .unwrap_or_else(|| proc_.name())
+                .to_string_lossy();
+            let cmd = proc_
+                .cmd()
+                .iter()
+                .map(|s| s.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" ");
+            matches!(
+                classify_codex_process_with_cmd(&exe, &cmd),
+                CodexProcessKind::Interactive | CodexProcessKind::AppServer
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn execute_clears_dirty_mismatched_model_and_migration_without_repairing() {
+        let dir = tempfile::tempdir().unwrap();
+        let codex_home = dir.path().join("codex");
+        std::fs::create_dir_all(codex_home.join("sessions")).unwrap();
+        std::fs::write(
+            codex_home.join("config.toml"),
+            "model_provider = \"openai\"\nmodel = \"hcy-demo/m-1\"\n",
+        )
+        .unwrap();
+
+        let mut ar = AutoRepair::load(dir.path());
+        ar.queue.target_provider = "openai".to_string();
+        ar.queue.target_model = "hcy-demo/m-1".to_string();
+        ar.queue.items = vec![
+            QueueItem {
+                thread_id: "t-dirty-model".to_string(),
+                title: None,
+                project: None,
+                status: QueueStatus::Pending,
+                migration_from: None,
+                automatic: true,
+                retry_after_ms: 0,
+                kinds: RepairKinds::model_only(),
+            },
+            QueueItem {
+                thread_id: "t-dirty-migration".to_string(),
+                title: None,
+                project: None,
+                status: QueueStatus::Pending,
+                migration_from: Some("custom".to_string()),
+                automatic: true,
+                retry_after_ms: 0,
+                kinds: RepairKinds {
+                    model: false,
+                    migration: true,
+                    roots: false,
+                    lineage: false,
+                    images: false,
+                },
+            },
+        ];
+
+        let mut progressed = 0usize;
+        let counts = ar.execute_with_probe(
+            None,
+            dir.path(),
+            &codex_home,
+            &mut |_, _, _, _, _| progressed += 1,
+            |_| false,
+        );
+        assert_eq!(counts, RepairCounts::default());
+        assert_eq!(progressed, 0);
+        assert!(ar.queue.items.is_empty(), "脏模型与迁移项必须被清空");
+        assert!(AutoRepair::load_history(dir.path()).is_empty());
+        let saved: AutoRepairQueue =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join(QUEUE_FILE)).unwrap())
+                .unwrap();
+        assert!(saved.items.is_empty());
+    }
+
+    #[test]
+    fn manual_enqueue_executes_when_codex_exits_and_logs_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let codex_home = dir.path().join("codex");
+        std::fs::create_dir_all(codex_home.join("sessions")).unwrap();
+
+        let mut ar = AutoRepair::load(dir.path());
+        let info = ModelInfo {
+            default_model: "same".to_string(),
+            default_provider: "openai".to_string(),
+            available_models: HashSet::from(["same".to_string()]),
+        };
+        let task = UnifiedTask {
+            thread_id: "manual-roots-task".to_string(),
+            title: Some("手动任务".to_string()),
+            project: Some("demo".to_string()),
+            model_mismatch: None,
+            provider_mismatch: None,
+            can_migrate: false,
+            archived: false,
+            stale_roots: vec![crate::roots_repair::StaleRoot {
+                path: "/missing/dir".to_string(),
+                action: crate::roots_repair::RootAction::Remove,
+            }],
+            lineage_breaks: vec![],
+            oversized_images: 0,
+        };
+        assert_eq!(ar.enqueue_unified(&info, &[task]), 1);
+        assert!(!ar.queue.items[0].automatic);
+        ar.save();
+
+        let mut progressed = 0usize;
+        let counts = ar.execute_with_probe(
+            None,
+            dir.path(),
+            &codex_home,
+            &mut |_, _, _, _, _| progressed += 1,
+            |_| false,
+        );
+        assert_eq!(counts.done, 1);
+        assert_eq!(counts.failed, 0);
+        assert_eq!(counts.skipped, 0);
+        assert_eq!(progressed, 1);
+        assert!(ar.queue.items.is_empty());
+
+        let history = AutoRepair::load_history(dir.path());
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].thread_id, "manual-roots-task");
+        assert_eq!(history[0].outcome, "done");
+    }
+}

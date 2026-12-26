@@ -1,0 +1,850 @@
+//! 救援被"坏条目"打挂的历史：扫描 / 修复 rollout 文件里的两类条目。1:1 移植 deploy/repair_rollout.py。
+//!
+//! 代理只在**请求边界**改写；本模块处理"历史文件里已经躺着坏条目"的情况
+//! （例如代理还没上线时被打挂的线程）。判定与改写规则直接复用 rewrite.rs，
+//! 保证与代理行为一致：
+//!
+//!   1. 孤儿注入条目（`function_call_output`，缺 `call_id`，有 `name`/`namespace`）
+//!      → 改写成带来源标注的 user 消息；
+//!   2. 旧形状 `web_search_call`（`action.query`，无 `queries`）
+//!      → 改写成一条"历史记录"说明（默认），或 drop 直接删。
+//!   3. 空文本消息 / 空 reasoning（跨 provider 加密残留）→ 整条丢弃；
+//!   4. 工具回合夹层 / 缺 output → output 移到 call 后 / 补 `aborted`
+//!      （检测规则复用 rewrite::detect_tool_round_issues，与请求出口一致）。
+
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use crate::rewrite::{
+    detect_tool_round_issues, is_empty_reasoning, is_empty_text_message, is_legacy_web_search,
+    is_orphan_injected_output,
+};
+
+/// 会话文件根目录（`~/.codex`）。
+fn codex_home() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .map(|h| h.join(".codex"))
+}
+
+fn sessions_roots() -> Vec<PathBuf> {
+    let Some(home) = codex_home() else {
+        return Vec::new();
+    };
+    vec![home.join("sessions"), home.join("archived_sessions")]
+}
+
+/// 从用户输入里提取 thread id：接受 `codex://threads/<id>`、裸 id、或 rollout 文件路径。
+pub fn parse_thread_id(input: &str) -> String {
+    let t = input.trim().trim_matches(['"', '\'']);
+    if let Some(rest) = t.strip_prefix("codex://threads/") {
+        return rest.trim_matches('/').to_string();
+    }
+    t.to_string()
+}
+
+/// 识别普通未压缩 `.jsonl` 分片（可原地改写；排除 `.bak`）。
+pub fn is_writable_rollout_shard(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "jsonl") && !path.to_string_lossy().contains(".bak")
+}
+
+/// 识别 Zstandard 压缩的 `.jsonl.zst` 分片（仅可读诊断，禁止原地改写；排除 `.bak`）。
+pub fn is_compressed_shard(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    name.ends_with(".jsonl.zst") && !name.contains(".bak")
+}
+
+/// 统一识别 rollout 分片（普通 `.jsonl` 与压缩 `.jsonl.zst`；排除 `.bak`）。
+pub fn is_rollout_shard(path: &Path) -> bool {
+    is_writable_rollout_shard(path) || is_compressed_shard(path)
+}
+
+/// 解压/读取分片文本的安全上限（256 MiB，防压缩炸弹）。
+pub const MAX_SHARD_READ_BYTES: u64 = 256 * 1024 * 1024;
+
+/// 读取分片的首行文本（自动支持 `.jsonl` 与 `.jsonl.zst`）。
+pub fn read_shard_first_line(path: &Path) -> Result<String, String> {
+    use std::io::{BufRead, Read};
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("打开失败 {}: {e}", path.display()))?;
+    let reader: Box<dyn Read> = if is_compressed_shard(path) {
+        Box::new(
+            zstd::stream::read::Decoder::new(file)
+                .map_err(|e| format!("解压初始化失败 {}: {e}", path.display()))?,
+        )
+    } else {
+        Box::new(file)
+    };
+    let mut line = String::new();
+    let mut buf = std::io::BufReader::new(reader.take(16 * 1024 * 1024));
+    buf.read_line(&mut line)
+        .map_err(|e| format!("读取首行失败 {}: {e}", path.display()))?;
+    while line.ends_with(['\n', '\r']) {
+        line.pop();
+    }
+    Ok(line)
+}
+
+/// 读取分片完整文本（自动支持 `.jsonl` 与 `.jsonl.zst`，带字节上限）。
+pub fn read_shard_text_limited(path: &Path, max_bytes: u64) -> Result<String, String> {
+    use std::io::Read;
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("打开失败 {}: {e}", path.display()))?;
+    let reader: Box<dyn Read> = if is_compressed_shard(path) {
+        Box::new(
+            zstd::stream::read::Decoder::new(file)
+                .map_err(|e| format!("解压初始化失败 {}: {e}", path.display()))?,
+        )
+    } else {
+        Box::new(file)
+    };
+    let mut buf = Vec::new();
+    reader
+        .take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取失败 {}: {e}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!("分片超过安全读取上限：{}", path.display()));
+    }
+    String::from_utf8(buf).map_err(|_| format!("分片不是有效 UTF-8：{}", path.display()))
+}
+
+/// 计算分片解压后的字节长度（用于血缘偏移校验，避免把 `.zst` 压缩体积误判为越界）。
+pub fn shard_uncompressed_len(path: &Path) -> Result<u64, String> {
+    if !is_compressed_shard(path) {
+        return path
+            .metadata()
+            .map(|m| m.len())
+            .map_err(|e| format!("获取大小失败 {}: {e}", path.display()));
+    }
+    use std::io::Read;
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("打开失败 {}: {e}", path.display()))?;
+    let mut decoder = zstd::stream::read::Decoder::new(file)
+        .map_err(|e| format!("解压初始化失败 {}: {e}", path.display()))?;
+    let mut total = 0u64;
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        let n = decoder
+            .read(&mut buf)
+            .map_err(|e| format!("解压失败 {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > MAX_SHARD_READ_BYTES {
+            return Err(format!("压缩分片解压后超过安全上限：{}", path.display()));
+        }
+    }
+    Ok(total)
+}
+
+/// 血缘修复问题的结构化分类（替代脆弱的字符串匹配）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineageIssueKind {
+    /// 父分片不存在，无法安全回填（非致命告警）。
+    MissingParent,
+    /// 目标分片为 `.jsonl.zst` 压缩分片，禁止原地改写（非致命提示）。
+    CompressedShardSkipped,
+    /// 父分片存在但找不到对应的 ordinal 边界。
+    BoundaryNotFound,
+    /// 读写或解压 IO 失败。
+    IoFailed,
+}
+
+/// 一条结构化血缘修复问题。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineageIssue {
+    pub kind: LineageIssueKind,
+    pub message: String,
+}
+
+impl LineageIssue {
+    pub fn is_fatal(&self) -> bool {
+        !matches!(
+            self.kind,
+            LineageIssueKind::MissingParent | LineageIssueKind::CompressedShardSkipped
+        )
+    }
+}
+
+impl std::fmt::Display for LineageIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// 在 sessions / archived_sessions 里找文件名包含 thread id 的 rollout（排除 .bak），
+/// 按修改时间取最新一个。
+pub fn find_rollout(target: &str) -> Result<PathBuf, String> {
+    let as_path = Path::new(target);
+    if as_path.is_file() {
+        return Ok(as_path.to_path_buf());
+    }
+    let mut matches: Vec<PathBuf> = Vec::new();
+    for root in sessions_roots() {
+        if !root.is_dir() {
+            continue;
+        }
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if is_rollout_shard(&p)
+                    && p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().contains(target))
+                {
+                    matches.push(p);
+                }
+            }
+        }
+    }
+    if matches.is_empty() {
+        return Err(format!("找不到 {target} 对应的 rollout 文件"));
+    }
+    matches.sort_by_key(|p| p.metadata().and_then(|m| m.modified()).ok());
+    Ok(matches.pop().unwrap())
+}
+
+/// 按 history_base 记录的分片 id 精确定位文件。
+///
+/// history_base.thread_id 有两种形态：主 tid（目标是根分片，文件名以
+/// `-<tid>` 结尾、无后缀）或分片后缀 id（文件名以 `_<id>` 结尾）。
+/// 不能用 contains：后缀分片的文件名同样包含主 tid，遍历顺序不定时
+/// 会匹配到自己或兄弟分片，chain() 因此断在第一个文件（实证：
+/// 修复只覆盖最新分片，旧分片的坏条目永远修不到）。
+fn find_by_thread_id_in(thread_id: &str, roots: &[PathBuf]) -> Option<PathBuf> {
+    let root_suffix = format!("-{thread_id}");
+    let shard_suffix = format!("_{thread_id}");
+    let mut matches: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if is_rollout_shard(&p)
+                    && p.file_name().is_some_and(|n| {
+                        let name = n.to_string_lossy();
+                        let Some(stem) = name
+                            .strip_suffix(".jsonl.zst")
+                            .or_else(|| name.strip_suffix(".jsonl"))
+                        else {
+                            return false;
+                        };
+                        stem.ends_with(&root_suffix) || stem.ends_with(&shard_suffix)
+                    })
+                {
+                    matches.push(p);
+                }
+            }
+        }
+    }
+    matches.into_iter().next()
+}
+
+/// 沿 `history_base.thread_id` 往上找回所有分片（旧→新）。
+pub fn chain(path: &Path) -> Vec<PathBuf> {
+    chain_with_roots(path, &sessions_roots())
+}
+
+/// 同 [`chain`]，但会话根目录可注入（测试与内部用）。
+pub fn chain_with_roots(path: &Path, roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut current: Option<PathBuf> = Some(path.to_path_buf());
+    while let Some(cur) = current {
+        if files.contains(&cur) {
+            break;
+        }
+        files.push(cur.clone());
+        let Ok(first) = read_shard_first_line(&cur) else {
+            break;
+        };
+        let Ok(meta) = serde_json::from_str::<Value>(&first) else {
+            break;
+        };
+        let Some(thread_id) = meta
+            .get("payload")
+            .and_then(|p| p.get("history_base"))
+            .and_then(|b| b.get("thread_id"))
+            .and_then(Value::as_str)
+        else {
+            break;
+        };
+        current = find_by_thread_id_in(thread_id, roots);
+    }
+    files.reverse();
+    files
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ScanResult {
+    pub orphan: usize,
+    pub web_search: usize,
+    pub empty_message: usize,
+    pub empty_reasoning: usize,
+    pub tool_rounds: usize,
+    /// 多智能体 agent_message（严格上游拒绝，归一为 assistant 消息）。
+    pub agent_message: usize,
+    /// 超大图片输出条目（function_call_output 含 base64 input_image，且条目
+    /// 序列化体积 > 64 KB）。可离线瘦身（占位替换），不计入 total()——
+    /// total() 只统计内容形态问题，图片瘦身是独立的可离线修复类。
+    pub image_outputs: usize,
+    /// 前几条样本（行号 + id/name 或 query），供结果展示。
+    pub samples: Vec<String>,
+}
+
+impl ScanResult {
+    /// 全部坏条目合计（五类确定性规则）。
+    pub fn total(&self) -> usize {
+        self.orphan
+            + self.web_search
+            + self.empty_message
+            + self.empty_reasoning
+            + self.tool_rounds
+            + self.agent_message
+    }
+}
+
+fn payload_of(line: &str) -> Option<Value> {
+    if !line.contains("\"response_item\"") {
+        return None;
+    }
+    let record = serde_json::from_str::<Value>(line).ok()?;
+    if record.get("type").and_then(Value::as_str) != Some("response_item") {
+        return None;
+    }
+    record.get("payload").cloned()
+}
+
+/// 扫描一个文件里的坏条目（支持 `.jsonl` 与 `.jsonl.zst` 只读诊断）。
+pub fn scan_file(path: &Path) -> ScanResult {
+    let mut result = ScanResult::default();
+    let Ok(text) = read_shard_text_limited(path, MAX_SHARD_READ_BYTES) else {
+        return result;
+    };
+    let mut payloads: Vec<Value> = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        let Some(payload) = payload_of(line) else {
+            continue;
+        };
+        if is_orphan_injected_output(&payload) {
+            result.orphan += 1;
+            if result.samples.len() < 5 {
+                result.samples.push(format!(
+                    "行 {}: 孤儿注入 id={} name={}",
+                    number + 1,
+                    payload.get("id").and_then(Value::as_str).unwrap_or("?"),
+                    payload.get("name").and_then(Value::as_str).unwrap_or("?"),
+                ));
+            }
+        } else if is_legacy_web_search(&payload) {
+            result.web_search += 1;
+            if result.samples.len() < 5 {
+                let q = payload
+                    .get("action")
+                    .and_then(|a| a.get("query"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("?");
+                result
+                    .samples
+                    .push(format!("行 {}: 旧搜索 query={:?}", number + 1, q));
+            }
+        } else if is_empty_text_message(&payload) {
+            result.empty_message += 1;
+            if result.samples.len() < 5 {
+                result
+                    .samples
+                    .push(format!("行 {}: 空文本消息", number + 1));
+            }
+        } else if crate::rewrite::is_agent_message(&payload) {
+            result.agent_message += 1;
+            if result.samples.len() < 5 {
+                result.samples.push(format!(
+                    "行 {}: agent_message author={}",
+                    number + 1,
+                    payload.get("author").and_then(Value::as_str).unwrap_or("?"),
+                ));
+            }
+        } else if is_empty_reasoning(&payload) {
+            result.empty_reasoning += 1;
+            if result.samples.len() < 5 {
+                result
+                    .samples
+                    .push(format!("行 {}: 空 reasoning", number + 1));
+            }
+        }
+        if crate::rewrite::is_image_output(&payload) && line.len() > 64 * 1024 {
+            result.image_outputs += 1;
+            if result.samples.len() < 5 {
+                let cid = payload
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?");
+                result.samples.push(format!(
+                    "行 {}: 图片输出 call_id={cid}（{:.1} MB）",
+                    number + 1,
+                    line.len() as f64 / 1024.0 / 1024.0
+                ));
+            }
+        }
+        payloads.push(payload);
+    }
+    result.tool_rounds = detect_tool_round_issues(&payloads).len();
+    if result.tool_rounds > 0 && result.samples.len() < 5 {
+        result
+            .samples
+            .push(format!("工具回合需修补 {} 处", result.tool_rounds));
+    }
+    result
+}
+
+/// 图片瘦身（离线）结果。
+#[derive(Debug, Default)]
+pub struct SlimImagesReport {
+    /// 被改写的分片。
+    pub files: Vec<PathBuf>,
+    /// 替换为占位文本的图片条数。
+    pub slimmed: usize,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub backups: Vec<PathBuf>,
+    /// 血缘回填明细（瘦身改变分片字节长度后必须回填子分片偏移）。
+    pub lineage_backfills: Vec<String>,
+    pub lineage_errors: Vec<String>,
+}
+
+/// 离线图片瘦身：把线程 rollout 里的 `input_image`（`view_image` 的 base64
+/// 结果）按时间从旧到新替换为占位文本，保留最近 `keep_recent` 张。
+///
+/// 与请求出口的实时瘦身（rewrite::slim_oversized_images）互补：出口只救当下
+/// 这一次请求，rollout 本体不变，下一次请求要重做一遍；离线修复直接改写
+/// rollout（备份 + 血缘回填），一劳永逸。仅处理 Codex 未运行时（同其它
+/// 静态修复的窗口约束）。
+pub fn slim_thread_images(
+    thread_id: &str,
+    roots: &[PathBuf],
+    keep_recent: usize,
+) -> Result<SlimImagesReport, String> {
+    let mut report = SlimImagesReport::default();
+    let files: Vec<PathBuf> = collect_thread_files(roots, thread_id)
+        .into_iter()
+        .filter(|p| is_writable_rollout_shard(p))
+        .collect();
+    if files.is_empty() {
+        return Err(format!("找不到 {thread_id} 对应的可写 rollout 文件"));
+    }
+
+    // 第一遍：按全局顺序（父→子、行序）收集图片条目，确定保留集。
+    // 保留集 = 全局最后 keep_recent 个（file_idx, line_idx）。
+    struct ImgEntry {
+        file: usize,
+        line: usize,
+    }
+    let mut entries: Vec<ImgEntry> = Vec::new();
+    let mut file_lines: Vec<Vec<String>> = Vec::with_capacity(files.len());
+    for path in &files {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("读取失败 {}: {e}", path.display()))?;
+        let lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
+        for (i, line) in lines.iter().enumerate() {
+            let Some(payload) = payload_of(line) else {
+                continue;
+            };
+            if crate::rewrite::is_image_output(&payload) {
+                entries.push(ImgEntry {
+                    file: file_lines.len(),
+                    line: i,
+                });
+            }
+        }
+        file_lines.push(lines);
+    }
+    let slimmable = entries.len().saturating_sub(keep_recent);
+    if slimmable == 0 {
+        return Ok(report);
+    }
+    let keep: std::collections::HashSet<(usize, usize)> = entries[slimmable..]
+        .iter()
+        .map(|e| (e.file, e.line))
+        .collect();
+
+    // 第二遍：逐分片改写（只有命中的分片才动盘），随后做血缘回填。
+    for (file_idx, path) in files.iter().enumerate() {
+        let lines = &file_lines[file_idx];
+        let mut out: Vec<String> = Vec::with_capacity(lines.len());
+        let mut changed = 0usize;
+        let before: u64 = lines.iter().map(|l| l.len() as u64).sum();
+        for (i, line) in lines.iter().enumerate() {
+            let Some(payload) = payload_of(line) else {
+                out.push(line.clone());
+                continue;
+            };
+            let is_img =
+                crate::rewrite::is_image_output(&payload) && !keep.contains(&(file_idx, i));
+            if !is_img {
+                out.push(line.clone());
+                continue;
+            }
+            let mut record: Value =
+                serde_json::from_str(line.trim_end()).map_err(|e| e.to_string())?;
+            record["payload"] = crate::rewrite::slim_image_output(&payload);
+            out.push(serde_json::to_string(&record).map_err(|e| e.to_string())? + "\n");
+            changed += 1;
+        }
+        if changed == 0 {
+            continue;
+        }
+        let after: u64 = out.iter().map(|l| l.len() as u64).sum();
+        report.bytes_before += before;
+        report.bytes_after += after;
+        report.slimmed += changed;
+        report.files.push(path.clone());
+        let stamp = chrono_stamp();
+        let bak = path.with_file_name(format!(
+            "{}.bak-slim-{stamp}",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::copy(path, &bak).map_err(|e| format!("备份失败 {}: {e}", bak.display()))?;
+        std::fs::write(path, out.concat())
+            .map_err(|e| format!("写入失败 {}: {e}", path.display()))?;
+        report.backups.push(bak);
+
+        // 血缘回填：本分片变短后，直接子分片的 end_byte_offset 必须重算。
+        if let Some(ref_id) = shard_ref_id(path) {
+            for child in files.iter().skip(file_idx + 1) {
+                let Some((base_ref, ord_excl, old_off)) = read_history_base(child) else {
+                    continue;
+                };
+                if base_ref != ref_id {
+                    continue;
+                }
+                match compute_base_offset(path, ord_excl) {
+                    Ok(new_off) => match backfill_history_base(child, new_off) {
+                        Ok((bak, _, _)) => report.lineage_backfills.push(format!(
+                            "血缘回填 {}: end_byte_offset {old_off} -> {new_off}（备份 {}）",
+                            child.display(),
+                            bak.display()
+                        )),
+                        Err(e) if e == "offsets-equal" => {}
+                        Err(e) => report
+                            .lineage_errors
+                            .push(format!("血缘回填失败 {}: {e}", child.display())),
+                    },
+                    Err(e) => report.lineage_errors.push(format!(
+                        "血缘回填失败 {}: 父分片 {} 中{e}",
+                        child.display(),
+                        path.display()
+                    )),
+                }
+            }
+        }
+    }
+    Ok(report)
+}
+/// 离线修复后的投影重置：rollout 被改写（瘦身/血缘回填等）会改变分片字节
+/// 长度，Codex 分页历史库的投影游标（next_rollout_byte_offset）可能随之
+/// 越过文件 EOF，投影停摆——表现为「最近的对话在 UI 里消失」。
+///
+/// 处理：清除该线程全部身份（主 tid + 各分片 ref id）的派生投影
+/// （items / turns / realtime / 游标）。Codex 下次访问该线程时自动从
+/// rollout 链重新投影，全部历史恢复显示。历史库文件先备份。
+pub fn reset_thread_projection(
+    codex_home: &Path,
+    thread_id: &str,
+    roots: &[PathBuf],
+) -> Result<(String, usize), String> {
+    let db_path = codex_home.join("thread_history_1.sqlite");
+    if !db_path.exists() {
+        return Ok(("无分页历史库，跳过".to_string(), 0));
+    }
+
+    // 身份集合：主 tid + 线程链上每个分片的 ref id（fork 身份）。
+    let mut identities: Vec<String> = vec![thread_id.to_string()];
+    for path in collect_thread_files(roots, thread_id) {
+        if let Some(ref_id) = shard_ref_id(&path) {
+            if !identities.contains(&ref_id) {
+                identities.push(ref_id);
+            }
+        }
+    }
+
+    let stamp = chrono_stamp();
+    let bak = db_path.with_file_name(format!("thread_history_1.sqlite.bak-projection-{stamp}"));
+
+    let mut conn = rusqlite::Connection::open(&db_path)
+        .map_err(|e| format!("打开投影库失败 {}: {e}", db_path.display()))?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|e| format!("设置投影库超时失败 {}: {e}", db_path.display()))?;
+
+    // 对齐 migration/write.rs：使用 SQLite Backup API 生成包含 WAL 已提交页的一致性快照。
+    {
+        let mut dst = rusqlite::Connection::open(&bak)
+            .map_err(|e| format!("创建备份库失败 {}: {e}", bak.display()))?;
+        let backup_res = rusqlite::backup::Backup::new(&conn, &mut dst)
+            .and_then(|b| b.run_to_completion(256, std::time::Duration::from_millis(10), None));
+        if let Err(e) = backup_res {
+            drop(dst);
+            let _ = std::fs::remove_file(&bak);
+            return Err(format!("一致性快照备份失败 {}: {e}", bak.display()));
+        }
+    }
+
+    let placeholders = identities
+        .iter()
+        .map(|_| "?")
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut deleted = 0usize;
+    let mut detail = Vec::new();
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("开启投影重置事务失败: {e}"))?;
+    for table in [
+        "thread_items",
+        "thread_turns",
+        "thread_realtime_items",
+        "thread_history_projection_state",
+    ] {
+        let sql = format!("DELETE FROM {table} WHERE thread_id IN ({placeholders})");
+        let n = tx
+            .execute(&sql, rusqlite::params_from_iter(identities.iter()))
+            .map_err(|e| format!("清理 {table} 失败: {e}"))?;
+        detail.push(format!("{table}={n}"));
+        deleted += n;
+    }
+    tx.commit()
+        .map_err(|e| format!("提交投影重置事务失败: {e}"))?;
+    conn.close().ok();
+    let summary = format!(
+        "投影重置（身份 {} 个，{}），备份 {}",
+        identities.len(),
+        detail.join(", "),
+        bak.display()
+    );
+    Ok((summary, deleted))
+}
+
+/// 本地时间戳（yyyyMMdd-HHmmss），用于备份文件名。
+fn chrono_stamp() -> String {
+    jiff::Zoned::now().strftime("%Y%m%d-%H%M%S").to_string()
+}
+
+/// 分片文件名中被 history_base 引用的 id：根分片（`rollout-<ts>-<tid>.jsonl[.zst]`）
+/// 用主 tid；压缩分片（`..._<suffix>.jsonl[.zst]`）用后缀 id。
+pub fn shard_ref_id(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let stem = name
+        .strip_suffix(".jsonl.zst")
+        .or_else(|| name.strip_suffix(".jsonl"))?;
+    let rest = stem.strip_prefix("rollout-")?;
+    // 结构：rollout-<yyyy-MM-dd>T<HH-MM-SS>-<tid>[_<suffix>]
+    // 注意时间戳自身含 '-'，要跳过 HH-MM-SS 三段再取 id。
+    let after_date = rest.split_once('T')?.1;
+    let id_part = after_date.splitn(4, '-').nth(3)?;
+    Some(match id_part.split_once('_') {
+        Some((_, suffix)) => suffix.to_string(),
+        None => id_part.to_string(),
+    })
+}
+
+/// 读取分片首行 session_meta 的 history_base（支持 `.jsonl` 与 `.jsonl.zst`）。
+/// 返回 (引用的分片 id, end_ordinal_exclusive, end_byte_offset)。
+pub fn read_history_base(path: &Path) -> Option<(String, u64, u64)> {
+    let first = read_shard_first_line(path).ok()?;
+    let record = serde_json::from_str::<Value>(&first).ok()?;
+    let base = record.get("payload")?.get("history_base")?;
+    Some((
+        base.get("thread_id")?.as_str()?.to_string(),
+        base.get("end_ordinal_exclusive")?.as_u64()?,
+        base.get("end_byte_offset")?.as_u64()?,
+    ))
+}
+
+/// 计算 history_base 在修复后父分片中的新字节偏移（支持 `.jsonl` 与 `.jsonl.zst`）：
+/// 首条 ordinal >= end_ordinal_exclusive 记录的起始字节；找不到则退化为
+/// 最后一条 ordinal < end_ordinal_exclusive 记录的结束偏移；都没有则报错
+/// （绝不写猜测值——找不到边界就报错跳过）。
+pub fn compute_base_offset(parent: &Path, end_ordinal_exclusive: u64) -> Result<u64, String> {
+    let text = read_shard_text_limited(parent, MAX_SHARD_READ_BYTES)?;
+    let data = text.as_bytes();
+    let mut pos = 0usize;
+    let mut last_before_end: Option<usize> = None;
+    for chunk in data.split(|b| *b == b'\n') {
+        let start = pos;
+        pos += chunk.len() + 1; // 含换行
+        if chunk.is_empty() {
+            continue;
+        }
+        let Ok(record) = serde_json::from_slice::<Value>(chunk) else {
+            continue;
+        };
+        let Some(ordinal) = record.get("ordinal").and_then(Value::as_u64) else {
+            continue;
+        };
+        if ordinal >= end_ordinal_exclusive {
+            return Ok(start as u64);
+        }
+        last_before_end = Some(pos.min(data.len()));
+    }
+    last_before_end
+        .map(|end| end as u64)
+        .ok_or_else(|| format!("找不到 ordinal 边界 {end_ordinal_exclusive}"))
+}
+
+/// 回填子分片首行 history_base.end_byte_offset（只改首行，先备份；禁止原地改写 `.zst`）。
+/// 返回 (备份路径, 旧值, 新值)。
+pub fn backfill_history_base(child: &Path, new_offset: u64) -> Result<(PathBuf, u64, u64), String> {
+    if is_compressed_shard(child) {
+        return Err(format!("压缩分片禁止原地改写：{}", child.display()));
+    }
+    let data = std::fs::read(child).map_err(|e| format!("读取失败 {}: {e}", child.display()))?;
+    let newline = data
+        .iter()
+        .position(|b| *b == b'\n')
+        .ok_or_else(|| format!("{} 不是多行 JSONL", child.display()))?;
+    let mut meta: Value = serde_json::from_slice(&data[..newline])
+        .map_err(|e| format!("{} 首行解析失败: {e}", child.display()))?;
+    let base = meta
+        .get_mut("payload")
+        .and_then(|p| p.get_mut("history_base"))
+        .ok_or_else(|| format!("{} 没有 history_base", child.display()))?;
+    let old_offset = base
+        .get("end_byte_offset")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("{} 的 history_base 缺 end_byte_offset", child.display()))?;
+    if old_offset == new_offset {
+        return Err("offsets-equal".to_string()); // 调用方视为 no-op
+    }
+    base["end_byte_offset"] = Value::from(new_offset);
+    let stamp = chrono_stamp();
+    let bak = child.with_file_name(format!(
+        "{}.bak-lineage-{stamp}",
+        child.file_name().unwrap().to_string_lossy()
+    ));
+    std::fs::copy(child, &bak).map_err(|e| format!("备份失败 {}: {e}", bak.display()))?;
+    let mut out = serde_json::to_string(&meta)
+        .map_err(|e| e.to_string())?
+        .into_bytes();
+    out.push(b'\n');
+    out.extend_from_slice(&data[newline + 1..]);
+    std::fs::write(child, &out).map_err(|e| format!("写入失败 {}: {e}", child.display()))?;
+    Ok((bak, old_offset, new_offset))
+}
+
+/// 修复一个线程的血缘断链（③）：对每个分片的 history_base 链接校验
+/// 「父分片存在且 end_byte_offset 不越界」，断链处按 ② 的回填逻辑修复。
+/// 返回 (回填明细, 结构化问题明细)；绝不原地改写 `.jsonl.zst`，也绝不写猜测值。
+pub fn repair_lineage_breaks(
+    thread_id: &str,
+    roots: &[PathBuf],
+) -> (Vec<String>, Vec<LineageIssue>) {
+    let files = collect_thread_files(roots, thread_id);
+    let mut fixed = Vec::new();
+    let mut issues = Vec::new();
+    for child in &files {
+        let Some((base_ref, ord_excl, old_off)) = read_history_base(child) else {
+            continue;
+        };
+        let Some(parent) = files
+            .iter()
+            .find(|p| shard_ref_id(p).as_deref() == Some(base_ref.as_str()))
+        else {
+            issues.push(LineageIssue {
+                kind: LineageIssueKind::MissingParent,
+                message: format!(
+                    "血缘断链 {}: 父分片 {base_ref} 缺失，无法回填",
+                    child.display()
+                ),
+            });
+            continue;
+        };
+        let parent_size = match shard_uncompressed_len(parent) {
+            Ok(sz) => sz,
+            Err(e) => {
+                issues.push(LineageIssue {
+                    kind: LineageIssueKind::IoFailed,
+                    message: format!("血缘校验失败 {}: {e}", parent.display()),
+                });
+                continue;
+            }
+        };
+        if old_off <= parent_size {
+            continue; // 链完好
+        }
+        if is_compressed_shard(child) {
+            issues.push(LineageIssue {
+                kind: LineageIssueKind::CompressedShardSkipped,
+                message: format!("血缘断链 {}: 压缩分片禁止原地回填", child.display()),
+            });
+            continue;
+        }
+        match compute_base_offset(parent, ord_excl) {
+            Ok(new_off) => match backfill_history_base(child, new_off) {
+                Ok((bak, _, _)) => fixed.push(format!(
+                    "血缘回填 {}: end_byte_offset {old_off} -> {new_off}（备份 {}）",
+                    child.display(),
+                    bak.display()
+                )),
+                Err(e) if e == "offsets-equal" => {}
+                Err(e) => issues.push(LineageIssue {
+                    kind: LineageIssueKind::IoFailed,
+                    message: format!("血缘回填失败 {}: {e}", child.display()),
+                }),
+            },
+            Err(e) => issues.push(LineageIssue {
+                kind: LineageIssueKind::BoundaryNotFound,
+                message: format!(
+                    "血缘回填失败 {}: 父分片 {} 中{e}",
+                    child.display(),
+                    parent.display()
+                ),
+            }),
+        }
+    }
+    (fixed, issues)
+}
+
+/// 收集 roots 下所有文件名包含 tid 的 rollout 分片（含 `.jsonl` 与 `.jsonl.zst`），按 mtime 升序
+///（父分片先处理：子分片的 history_base 偏移回填依赖父分片信息）。
+pub fn collect_thread_files(roots: &[PathBuf], thread_id: &str) -> Vec<PathBuf> {
+    let mut matches: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if is_rollout_shard(&p)
+                    && p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().contains(thread_id))
+                {
+                    matches.push(p);
+                }
+            }
+        }
+    }
+    matches.sort_by_key(|p| p.metadata().and_then(|m| m.modified()).ok());
+    matches
+}
