@@ -128,7 +128,8 @@ struct ScannedShard {
     owner_id: Option<String>,
     guardian: bool,
     cwd: Option<String>,
-    has_complex_checkpoint: bool,
+    /// 本分片中最新一条 `compacted` 检查点是否含复杂字段；`None` 表示该分片无 `compacted`。
+    latest_checkpoint_complex: Option<bool>,
     oversized_images: usize,
     history_base_ref: Option<(String, u64)>,
 }
@@ -255,7 +256,7 @@ fn scan_shard_metadata(path: &Path, in_archived_dir: bool) -> Option<ScannedShar
     let mut owner_id = None;
     let mut guardian = false;
     let mut cwd = None;
-    let mut has_complex_checkpoint = false;
+    let mut latest_checkpoint_complex = None;
     let mut history_base_ref = None;
     let mut first_line = true;
 
@@ -297,17 +298,16 @@ fn scan_shard_metadata(path: &Path, in_archived_dir: bool) -> Option<ScannedShar
             }
             continue;
         }
-        // 只对含 compacted 与复杂检查点关键字的行做 JSON 解析，兼顾大文件性能。
+        // 只对含 compacted 关键字的行做 JSON 解析，兼顾大文件性能；
+        // 按顺序覆盖最新检查点状态，对齐 `migration_history::plan_append` 口径。
         if line.windows(b"compacted".len()).any(|w| w == b"compacted") {
             if let Ok(record) = serde_json::from_slice::<Value>(&line) {
                 if record.get("type").and_then(Value::as_str) == Some("compacted") {
                     let payload = &record["payload"];
-                    if COMPLEX_CHECKPOINT_FIELDS
+                    let is_complex = COMPLEX_CHECKPOINT_FIELDS
                         .iter()
-                        .any(|key| !payload[*key].is_null())
-                    {
-                        has_complex_checkpoint = true;
-                    }
+                        .any(|key| !payload[*key].is_null());
+                    latest_checkpoint_complex = Some(is_complex);
                 }
             }
         }
@@ -335,7 +335,7 @@ fn scan_shard_metadata(path: &Path, in_archived_dir: bool) -> Option<ScannedShar
         owner_id,
         guardian,
         cwd,
-        has_complex_checkpoint,
+        latest_checkpoint_complex,
         oversized_images,
         history_base_ref,
     })
@@ -442,10 +442,12 @@ fn build_inventory(codex_home: &Path, info: Option<&ModelInfo>) -> Vec<BuiltTask
     // - is_parent_of_others：仅在存在不同 thread_id 引用时为 true，避免误标同线程续写分片；
     // - active_is_referenced_zst：任意子分片（含同线程）引用时均为 true。
     let mut shard_sizes: HashMap<String, u64> = HashMap::new();
+    let mut shard_by_ref: HashMap<String, &ScannedShard> = HashMap::new();
     let mut referenced_parent_refs: HashMap<String, HashSet<String>> = HashMap::new();
     let mut by_owner: HashMap<String, Vec<&ScannedShard>> = HashMap::new();
     for s in &shards {
         if let Some(ref ref_id) = s.ref_id {
+            shard_by_ref.entry(ref_id.clone()).or_insert(s);
             if let Ok(len) = shard_uncompressed_len(&s.path) {
                 shard_sizes.entry(ref_id.clone()).or_insert(len);
             }
@@ -486,6 +488,7 @@ fn build_inventory(codex_home: &Path, info: Option<&ModelInfo>) -> Vec<BuiltTask
             &project_names,
             &display,
             &shard_sizes,
+            &shard_by_ref,
             &referenced_parent_refs,
             &mut stale_map,
             info,
@@ -506,6 +509,7 @@ fn build_inventory(codex_home: &Path, info: Option<&ModelInfo>) -> Vec<BuiltTask
             &project_names,
             &display,
             &shard_sizes,
+            &shard_by_ref,
             &referenced_parent_refs,
             &mut stale_map,
             info,
@@ -522,6 +526,30 @@ fn build_inventory(codex_home: &Path, info: Option<&ModelInfo>) -> Vec<BuiltTask
     out
 }
 
+/// 按 `migration_history::plan_append` 的最新有效检查点语义判定：
+/// 优先取活动分片自身的最新 `compacted`；仅当活动分片无 `compacted` 时才沿
+/// `history_base` 向祖先回溯至最近一条检查点，并防环保护。
+fn resolve_latest_checkpoint_complex(
+    active_shard: Option<&ScannedShard>,
+    shard_by_ref: &HashMap<String, &ScannedShard>,
+) -> bool {
+    let mut visited = HashSet::new();
+    let mut current = active_shard;
+    while let Some(shard) = current {
+        if !visited.insert(shard.path.clone()) {
+            break;
+        }
+        if let Some(complex) = shard.latest_checkpoint_complex {
+            return complex;
+        }
+        current = shard
+            .history_base_ref
+            .as_ref()
+            .and_then(|(parent_ref, _)| shard_by_ref.get(parent_ref).copied());
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_one_task(
     sessions_root: &Path,
@@ -532,13 +560,13 @@ fn build_one_task(
     project_names: &HashMap<String, String>,
     display: &crate::model_repair::DisplayIndex,
     shard_sizes: &HashMap<String, u64>,
+    shard_by_ref: &HashMap<String, &ScannedShard>,
     referenced_parent_refs: &HashMap<String, HashSet<String>>,
     stale_map: &mut HashMap<String, Vec<String>>,
     info: Option<&ModelInfo>,
 ) -> BuiltTask {
     let any_archived_shard = owned_shards.iter().any(|s| s.in_archived_dir);
     let guardian_flag = owned_shards.iter().any(|s| s.guardian);
-    let has_complex_checkpoint = owned_shards.iter().any(|s| s.has_complex_checkpoint);
     let total_bytes: u64 = owned_shards.iter().map(|s| s.bytes).sum();
     let shard_count = owned_shards.len();
     let raw_oversized: usize = owned_shards.iter().map(|s| s.oversized_images).sum();
@@ -554,6 +582,7 @@ fn build_one_task(
                 .copied()
         })
         .or_else(|| owned_shards.iter().max_by_key(|s| s.bytes).copied());
+    let has_complex_checkpoint = resolve_latest_checkpoint_complex(active_shard, shard_by_ref);
 
     let shard_format = match active_shard {
         Some(s) => s.format.clone(),
@@ -1390,5 +1419,118 @@ mod tests {
         assert!(!csv_out.contains(&host_prefix));
         assert!(json_out.contains("<DIR>/workspace-demo"));
         assert!(csv_out.contains("<DIR>/workspace-demo"));
+    }
+
+    #[test]
+    fn latest_checkpoint_complex_follows_active_then_ancestors_with_cycle_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+
+        let write_shard = |name: &str, lines: &[Value]| -> PathBuf {
+            let p = sessions.join(name);
+            let mut body = String::new();
+            for line in lines {
+                body.push_str(&serde_json::to_string(line).unwrap());
+                body.push('\n');
+            }
+            fs::write(&p, body).unwrap();
+            p
+        };
+
+        let meta = |id: &str, base: Option<(&str, u64)>| {
+            let mut payload = json!({ "id": id, "cwd": "/workspace/demo" });
+            if let Some((parent_ref, off)) = base {
+                payload["history_base"] = json!({
+                    "thread_id": parent_ref,
+                    "end_byte_offset": off
+                });
+            }
+            json!({ "type": "session_meta", "payload": payload })
+        };
+        let complex_cp = json!({ "type": "compacted", "payload": { "message": "", "retained_context": {"k": 1} } });
+        let clean_cp = json!({ "type": "compacted", "payload": { "message": "" } });
+
+        // 1. 活动分片早期复杂 → 后续干净 = false
+        let s1 = scan_shard_metadata(
+            &write_shard(
+                "rollout-2026-01-01T00-00-01-t1.jsonl",
+                &[meta("t1", None), complex_cp.clone(), clean_cp.clone()],
+            ),
+            false,
+        )
+        .unwrap();
+        assert_eq!(s1.latest_checkpoint_complex, Some(false));
+        assert!(!resolve_latest_checkpoint_complex(
+            Some(&s1),
+            &HashMap::new()
+        ));
+
+        // 2. 祖先复杂 → 活动分片有干净检查点 = false
+        let parent_c = scan_shard_metadata(
+            &write_shard(
+                "rollout-2026-01-01T00-00-02-parentc.jsonl",
+                &[meta("parentc", None), complex_cp.clone()],
+            ),
+            false,
+        )
+        .unwrap();
+        let child_clean = scan_shard_metadata(
+            &write_shard(
+                "rollout-2026-01-01T00-00-03-parentc_clean.jsonl",
+                &[meta("parentc", Some(("parentc", 10))), clean_cp],
+            ),
+            false,
+        )
+        .unwrap();
+        let mut by_ref = HashMap::new();
+        by_ref.insert("parentc".to_string(), &parent_c);
+        assert!(!resolve_latest_checkpoint_complex(
+            Some(&child_clean),
+            &by_ref
+        ));
+
+        // 3. 祖先复杂 → 活动分片无检查点 = true
+        let child_empty = scan_shard_metadata(
+            &write_shard(
+                "rollout-2026-01-01T00-00-04-parentc_empty.jsonl",
+                &[meta("parentc", Some(("parentc", 10)))],
+            ),
+            false,
+        )
+        .unwrap();
+        assert_eq!(child_empty.latest_checkpoint_complex, None);
+        assert!(resolve_latest_checkpoint_complex(
+            Some(&child_empty),
+            &by_ref
+        ));
+
+        // 4. 活动分片最新仍复杂 = true
+        assert!(resolve_latest_checkpoint_complex(
+            Some(&parent_c),
+            &HashMap::new()
+        ));
+
+        // 5. history_base 成环不死循环
+        let cyc_a = scan_shard_metadata(
+            &write_shard(
+                "rollout-2026-01-01T00-00-05-cyca.jsonl",
+                &[meta("cyca", Some(("cycb", 10)))],
+            ),
+            false,
+        )
+        .unwrap();
+        let cyc_b = scan_shard_metadata(
+            &write_shard(
+                "rollout-2026-01-01T00-00-06-cycb.jsonl",
+                &[meta("cycb", Some(("cyca", 10)))],
+            ),
+            false,
+        )
+        .unwrap();
+        let mut cyc_map = HashMap::new();
+        cyc_map.insert("cyca".to_string(), &cyc_a);
+        cyc_map.insert("cycb".to_string(), &cyc_b);
+        assert!(!resolve_latest_checkpoint_complex(Some(&cyc_a), &cyc_map));
     }
 }
