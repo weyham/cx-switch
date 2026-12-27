@@ -429,7 +429,23 @@ textarea.code-area:focus { border-color: #4f8cff; }
 .inline-msg { margin-top: 0; }
 .card-head-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
 .card-head-row .card-title { margin-bottom: 0; }
-.global-grid { display: grid; grid-template-columns: minmax(170px, 1.2fr) minmax(150px, 1fr) minmax(120px, 0.85fr) auto; gap: 12px; align-items: end; }
+.global-setting-list { display: flex; flex-direction: column; }
+.global-setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 0;
+  border-top: 1px solid #262831;
+}
+.global-setting-row:first-child { border-top: none; padding-top: 4px; }
+.global-setting-row:last-child { padding-bottom: 2px; }
+.global-setting-meta { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.global-setting-label { font-size: 13px; font-weight: 500; color: #e6e6ee; }
+.global-setting-input { flex-shrink: 0; height: 32px; }
+.global-setting-input.wide { width: 180px; }
+.global-setting-input.narrow { width: 100px; text-align: right; font-variant-numeric: tabular-nums; }
+.global-setting-check { flex-shrink: 0; justify-content: flex-end; min-width: 100px; }
 .field-align-bottom { display: flex; align-items: center; min-height: 32px; }
 .inline-check { flex-direction: row; align-items: center; gap: 6px; font-size: 12px; color: #d6d6de; cursor: pointer; white-space: nowrap; user-select: none; min-height: 32px; }
 .inline-check input[type="checkbox"] { margin: 0; flex-shrink: 0; }
@@ -542,7 +558,9 @@ button.secondary-subtle { background: transparent; border: 1px solid #3a3b45; co
 button.secondary-subtle:hover:not(:disabled) { color: #e6e6ea; border-color: #525464; background: rgba(255, 255, 255, 0.05); }
 
 @media (max-width: 720px) {
-  .global-grid { grid-template-columns: 1fr 1fr; }
+  .global-setting-row { flex-direction: column; align-items: stretch; gap: 8px; }
+  .global-setting-input.wide, .global-setting-input.narrow { width: 100%; text-align: left; }
+  .global-setting-check { justify-content: flex-start; min-width: 0; }
   .editor-grid-2, .editor-grid-3, .model-grid-row { grid-template-columns: 1fr; }
   .grid-span-2 { grid-column: auto; }
 }

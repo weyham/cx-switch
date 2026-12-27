@@ -253,17 +253,27 @@ export default function SettingsPage({
             {saving ? "保存中…" : "保存全局设置"}
           </button>
         </div>
-        <div className="global-grid">
-          <label>
-            监听地址（仅回环）
+        <div className="global-setting-list">
+          <div className="global-setting-row">
+            <div className="global-setting-meta">
+              <div className="global-setting-label">监听地址（仅回环）</div>
+              <div className="hint">仅允许绑定本地回环地址，Codex 需配置同一端口。</div>
+            </div>
             <input
+              className="global-setting-input wide"
+              aria-label="监听地址（仅回环）"
               value={effectiveGlobal.listen}
               onChange={(e) => patchGlobal({ listen: e.target.value })}
             />
-          </label>
-          <label>
-            运行时请求体图片瘦身阈值（MB，base64 口径，0=禁用）
+          </div>
+          <div className="global-setting-row">
+            <div className="global-setting-meta">
+              <div className="global-setting-label">运行时请求体图片瘦身阈值（MB，base64 口径，0=禁用）</div>
+              <div className="hint">推荐 15 MB；仅在发包总大小超限时临时替换工具大图（不改本地历史文件）。</div>
+            </div>
             <input
+              className="global-setting-input narrow"
+              aria-label="运行时请求体图片瘦身阈值"
               type="number"
               min={0}
               value={effectiveGlobal.image_slim_threshold_mb ?? 15}
@@ -271,11 +281,15 @@ export default function SettingsPage({
                 patchGlobal({ image_slim_threshold_mb: Math.max(0, Number(e.target.value) || 0) })
               }
             />
-            <span className="hint">推荐 15 MB，超限才临时替换工具大图（不改本地历史文件）</span>
-          </label>
-          <label>
-            保留最近图片数
+          </div>
+          <div className="global-setting-row">
+            <div className="global-setting-meta">
+              <div className="global-setting-label">运行时保留最近图片数</div>
+              <div className="hint">仅作用于运行时代理瘦身（离线图片瘦身固定按单条 &gt; 64 KB 且默认保留最近 5 张）。</div>
+            </div>
             <input
+              className="global-setting-input narrow"
+              aria-label="运行时保留最近图片数"
               type="number"
               min={0}
               value={effectiveGlobal.image_slim_keep_recent ?? 5}
@@ -283,15 +297,20 @@ export default function SettingsPage({
                 patchGlobal({ image_slim_keep_recent: Math.max(0, Number(e.target.value) || 0) })
               }
             />
-          </label>
-          <div className="field-align-bottom">
-            <label className="inline-check">
+          </div>
+          <div className="global-setting-row">
+            <div className="global-setting-meta">
+              <div className="global-setting-label">孤儿来源标注</div>
+              <div className="hint">改写孤儿工具输出时在正文前附加来源说明头。</div>
+            </div>
+            <label className="inline-check global-setting-check">
               <input
                 type="checkbox"
+                aria-label="孤儿来源标注"
                 checked={effectiveGlobal.orphan_header}
                 onChange={(e) => patchGlobal({ orphan_header: e.target.checked })}
               />
-              <span>孤儿来源标注</span>
+              <span>启用</span>
             </label>
           </div>
         </div>
