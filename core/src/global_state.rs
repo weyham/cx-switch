@@ -244,8 +244,7 @@ pub fn load_writable_roots(
     let mut backend_keys: Vec<(String, String)> = Vec::new();
     if let Ok(mut stmt) = conn.prepare(
         "SELECT scope, key, value FROM settings
-         WHERE (scope = 'global' AND (key = ?1 OR key LIKE ?2))
-            OR key = ?1
+         WHERE scope = 'global' AND (key = ?1 OR key LIKE ?2)
          ORDER BY scope, key",
     ) {
         let like_pattern = format!("{WRITABLE_ROOTS_OWNER_PREFIX}%");
@@ -257,6 +256,9 @@ pub fn load_writable_roots(
             ))
         }) {
             for (scope, key, raw) in rows.flatten() {
+                if !is_supported_writable_roots_key(&scope, &key) {
+                    continue;
+                }
                 let Ok(Value::Object(obj)) =
                     serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}'))
                 else {

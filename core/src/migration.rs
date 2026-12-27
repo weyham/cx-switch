@@ -46,18 +46,24 @@ fn binding(root: &Path, id: &str) -> Result<Binding, String> {
     }
     let column = |key| if columns.contains(key) { key } else { "NULL" };
     let sql = format!(
-        "SELECT rollout_path, {}, {}, {}, {} FROM threads WHERE id = ?1",
+        "SELECT rollout_path, {}, {}, {}, {}, {} FROM threads WHERE id = ?1",
         column("model_provider"),
         column("model"),
         column("cwd"),
         column("thread_source"),
+        column("archived"),
     );
-    let (mut row, source) = db
+    let (mut row, source, archived) = db
         .query_row(&sql, [id], |r| {
             let optional = |idx| -> rusqlite::Result<Option<String>> {
                 Ok(r.get::<_, Option<String>>(idx)?
                     .filter(|s| !s.trim().is_empty()))
             };
+            let archived = r
+                .get::<_, Option<bool>>(5)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| r.get::<_, Option<i64>>(5).ok().flatten() == Some(1));
             Ok((
                 Binding {
                     path: PathBuf::from(r.get::<_, String>(0)?),
@@ -66,9 +72,13 @@ fn binding(root: &Path, id: &str) -> Result<Binding, String> {
                     cwd: optional(3)?.map(PathBuf::from),
                 },
                 optional(4)?,
+                archived,
             ))
         })
         .map_err(|_| "无法定位任务，请检查任务 ID 和本地索引")?;
+    if archived {
+        return Err("已归档任务不可迁移，请先取消归档".into());
+    }
     if source.as_deref() == Some(GUARDIAN_REVIEW_SOURCE) {
         return Err("自动审查任务不支持迁移".into());
     }

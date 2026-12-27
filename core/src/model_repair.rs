@@ -434,16 +434,9 @@ pub(crate) fn open_state_db(
     columns.contains("id").then_some((conn, columns))
 }
 
-fn load_state_db_index(sessions_root: &Path) -> StateDbIndex {
-    let mut index = StateDbIndex::default();
-    let Some((conn, columns)) = open_state_db(sessions_root) else {
-        return index;
-    };
-    let has_name = columns.contains("name");
-    let has_title = columns.contains("title");
-    let has_project_id = columns.contains("project_id");
-    let has_source = columns.contains("thread_source");
-    index.migration_schema = [
+/// 单一事实源：检查 `state_<N>.sqlite` 是否具备迁移所需的全部列且为 `state_5.sqlite`。
+pub(crate) fn has_migration_schema(sessions_root: &Path, columns: &HashSet<String>) -> bool {
+    [
         "archived",
         "project_id",
         "thread_source",
@@ -458,7 +451,109 @@ fn load_state_db_index(sessions_root: &Path) -> StateDbIndex {
         && sessions_root
             .parent()
             .and_then(find_state_db)
-            .is_some_and(|p| p.ends_with("state_5.sqlite"));
+            .is_some_and(|p| p.ends_with("state_5.sqlite"))
+}
+
+/// 单一事实源：统一判定提供商冲突与同提供商模型不匹配（跨提供商时不报模型不匹配）。
+pub(crate) fn evaluate_provider_and_model_mismatch(
+    provider: Option<&str>,
+    model: Option<&str>,
+    info: &ModelInfo,
+) -> (Option<String>, Option<String>) {
+    let provider_mismatch = conflicting_provider(provider, &info.default_provider);
+    let model_mismatch = if provider_mismatch.is_some() {
+        None
+    } else {
+        model
+            .filter(|m| model_mismatches(m, info))
+            .map(str::to_string)
+    };
+    (provider_mismatch, model_mismatch)
+}
+
+/// 跨模块共享的迁移资格校验输入。
+pub(crate) struct MigrationEligibilityInput<'a> {
+    pub thread_id: &'a str,
+    pub in_state_db: bool,
+    pub migration_schema: bool,
+    pub archived: bool,
+    pub is_guardian_review: bool,
+    pub has_active_shard: bool,
+    pub active_is_referenced_zst: bool,
+    pub has_complex_checkpoint: bool,
+    pub has_lineage_break: bool,
+    pub provider_mismatch: Option<&'a str>,
+    pub info: Option<&'a ModelInfo>,
+}
+
+/// 单一事实源：统一判定任务是否具备迁移资格与不可迁移原因。
+pub(crate) fn evaluate_migration_eligibility(
+    input: &MigrationEligibilityInput<'_>,
+) -> (bool, Option<String>) {
+    if input.archived {
+        return (false, Some("已归档任务不可迁移，请先取消归档".to_string()));
+    }
+    if input.is_guardian_review {
+        return (false, Some("自动审查任务不支持迁移".to_string()));
+    }
+    if !input.in_state_db || !input.migration_schema {
+        return (
+            false,
+            Some("当前任务索引缺少迁移所需字段，暂不支持迁移".to_string()),
+        );
+    }
+    if uuid::Uuid::parse_str(input.thread_id).is_err() {
+        return (false, Some("任务 ID 非标准 UUID，不支持迁移".to_string()));
+    }
+    if !input.has_active_shard {
+        return (false, Some("缺失活动分片文件，无法迁移".to_string()));
+    }
+    if input.active_is_referenced_zst {
+        return (
+            false,
+            Some("压缩活动分片被子分片引用，暂不支持安全迁移".to_string()),
+        );
+    }
+    if input.has_complex_checkpoint {
+        return (
+            false,
+            Some("包含未知结构复杂检查点，暂不支持迁移".to_string()),
+        );
+    }
+    if input.has_lineage_break {
+        return (
+            false,
+            Some("存在血缘断链，请先修复血缘后再迁移".to_string()),
+        );
+    }
+    let Some(info) = input.info else {
+        return (
+            false,
+            Some("未检测到当前 Codex 默认提供商/模型配置".to_string()),
+        );
+    };
+    let Some(src) = input.provider_mismatch else {
+        return (
+            false,
+            Some("提供商已与当前活跃提供商一致，无需迁移".to_string()),
+        );
+    };
+    if !crate::config::is_supported_migration_pair(src, info.default_provider.as_str()) {
+        return (false, Some("源提供商与目标提供商须非空且不同".to_string()));
+    }
+    (true, None)
+}
+
+fn load_state_db_index(sessions_root: &Path) -> StateDbIndex {
+    let mut index = StateDbIndex::default();
+    let Some((conn, columns)) = open_state_db(sessions_root) else {
+        return index;
+    };
+    let has_name = columns.contains("name");
+    let has_title = columns.contains("title");
+    let has_project_id = columns.contains("project_id");
+    let has_source = columns.contains("thread_source");
+    index.migration_schema = has_migration_schema(sessions_root, &columns);
 
     let project_names: HashMap<String, String> = if has_project_id {
         conn.prepare("SELECT id, name FROM projects")
@@ -543,21 +638,6 @@ fn load_thread_binding(sessions_root: &Path, thread_id: &str) -> Option<ThreadBi
         |row| Ok(ThreadBinding::read(row)),
     )
     .ok()
-}
-
-/// 从 rollout 文件名提取主 owner ID（兼容 `.jsonl` 与 `.jsonl.zst` 双后缀）。
-fn extract_owner_from_shard_filename(path: &Path) -> Option<&str> {
-    let name = path.file_name()?.to_str()?.strip_prefix("rollout-")?;
-    let stem = name
-        .strip_suffix(".zst")
-        .unwrap_or(name)
-        .strip_suffix(".jsonl")?;
-    let rest = if stem.as_bytes().get(10) == Some(&b'T') && stem.as_bytes().get(19) == Some(&b'-') {
-        stem.get(20..).unwrap_or(stem)
-    } else {
-        stem
-    };
-    rest.split('_').next().filter(|s| !s.is_empty())
 }
 
 /// 逐行读取（自动支持 `.jsonl` 与 `.jsonl.zst`，带解压上限防炸弹）。
@@ -723,8 +803,8 @@ pub(crate) fn scan_for_threads_with_options(
                 stack.push((p, in_archived));
             } else if kind.is_file() && crate::repair::is_rollout_shard(&p) {
                 if let Some(ids) = selected {
-                    if let Some(owner) = extract_owner_from_shard_filename(&p) {
-                        if uuid::Uuid::parse_str(owner).is_ok() && !ids.contains(owner) {
+                    if let Some(owner) = crate::repair::shard_owner_id(&p) {
+                        if uuid::Uuid::parse_str(&owner).is_ok() && !ids.contains(&owner) {
                             continue;
                         }
                     }
@@ -855,9 +935,21 @@ pub(crate) fn scan_for_threads_with_options(
             if !model_issue && provider_mismatch.is_none() {
                 return None;
             }
-            let can_migrate = !archived
-                && state_db.migration_schema
-                && uuid::Uuid::parse_str(&thread_id).is_ok()
+            let (base_can_migrate, _) =
+                evaluate_migration_eligibility(&MigrationEligibilityInput {
+                    thread_id: &thread_id,
+                    in_state_db: binding.is_some(),
+                    migration_schema: state_db.migration_schema,
+                    archived,
+                    is_guardian_review: false,
+                    has_active_shard: true,
+                    active_is_referenced_zst: false,
+                    has_complex_checkpoint: false,
+                    has_lineage_break: false,
+                    provider_mismatch: provider_mismatch.as_deref(),
+                    info: Some(info),
+                });
+            let can_migrate = base_can_migrate
                 && binding.is_some_and(|b| {
                     b.archived == Some(false) && b.provider == latest.authority.provider
                 })
@@ -866,9 +958,6 @@ pub(crate) fn scan_for_threads_with_options(
                         || p.canonicalize().is_ok_and(|path| {
                             latest.path.canonicalize().as_ref().ok() == Some(&path)
                         })
-                })
-                && provider_mismatch.as_deref().is_some_and(|src| {
-                    crate::config::is_supported_migration_pair(src, info.default_provider.as_str())
                 });
 
             let unparseable_authority = scanned.files.iter().map(|f| f.authority.unparseable).sum();

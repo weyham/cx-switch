@@ -438,7 +438,6 @@ export default function RepairPage({
   error,
   scannedAt,
   defaultModel,
-  defaultProvider,
   onScan,
   onRepairSelected,
   repairUnavailable,
@@ -470,7 +469,6 @@ export default function RepairPage({
   error: string | null;
   scannedAt: string | null;
   defaultModel: string | null;
-  defaultProvider: string | null;
   onScan: (single: boolean, includeArchived: boolean) => Promise<UnifiedTask[] | null>;
   onRepairSelected: (threadIds: string[]) => Promise<boolean>;
   repairUnavailable: boolean;
@@ -503,7 +501,7 @@ export default function RepairPage({
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [registeredProviders, setRegisteredProviders] = useState<RegisteredProvider[]>([]);
-  const [invDefaultProvider, setInvDefaultProvider] = useState<string>("openai");
+  const [defaultProvider, setDefaultProvider] = useState<string>("openai");
   const [changeProviderIds, setChangeProviderIds] = useState<string[] | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const [batchMessage, setBatchMessage] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
@@ -539,7 +537,7 @@ export default function RepairPage({
         },
       });
       setInventory(res.tasks ?? []);
-      if (res.default_provider) setInvDefaultProvider(res.default_provider);
+      if (res.default_provider) setDefaultProvider(res.default_provider);
       if (Array.isArray(res.registered_providers)) {
         setRegisteredProviders(res.registered_providers);
       }
@@ -846,7 +844,6 @@ export default function RepairPage({
     }
   }, [isIndeterminate]);
 
-  const effectiveDefaultProvider = defaultProvider || invDefaultProvider;
   const deleteTargets = (inventory ?? []).filter((t) => deleteTargetIds?.includes(t.threadId));
   const changeProviderTargets = (inventory ?? []).filter((t) => changeProviderIds?.includes(t.threadId));
   const previewing = preview === "loading";
@@ -1330,9 +1327,9 @@ export default function RepairPage({
           registeredProviders={
             registeredProviders.length > 0
               ? registeredProviders
-              : [{ id: effectiveDefaultProvider || "openai", name: effectiveDefaultProvider || "OpenAI", isActive: true }]
+              : [{ id: defaultProvider || "openai", name: defaultProvider || "OpenAI", isActive: true }]
           }
-          defaultProvider={effectiveDefaultProvider}
+          defaultProvider={defaultProvider}
           codexRunning={codexRunning}
           onClose={() => setChangeProviderIds(null)}
           onSuccess={(report: ProviderChangeReport, tp: string) => {

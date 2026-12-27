@@ -16,11 +16,13 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::model_repair::{
-    conflicting_provider, is_guardian_review_payload, load_display_index, model_mismatches,
-    open_state_db, GUARDIAN_REVIEW_SOURCE,
+    evaluate_migration_eligibility, evaluate_provider_and_model_mismatch, has_migration_schema,
+    is_guardian_review_payload, load_display_index, open_state_db, MigrationEligibilityInput,
+    GUARDIAN_REVIEW_SOURCE,
 };
 use crate::repair::{
-    is_compressed_shard, is_rollout_shard, read_history_base, shard_ref_id, shard_uncompressed_len,
+    is_compressed_shard, is_repairable_lineage_break, is_rollout_shard, read_history_base,
+    shard_ref_id, shard_uncompressed_len,
 };
 use crate::rewrite::ModelInfo;
 
@@ -162,18 +164,7 @@ fn load_db_threads(sessions_root: &Path) -> (Vec<DbThreadRow>, bool, HashMap<Str
     let Some((conn, columns)) = open_state_db(sessions_root) else {
         return (rows_out, false, project_names);
     };
-    let migration_schema = [
-        "archived",
-        "project_id",
-        "thread_source",
-        "model_provider",
-        "rollout_path",
-        "model",
-        "cwd",
-        "reasoning_effort",
-    ]
-    .iter()
-    .all(|key| columns.contains(*key));
+    let migration_schema = has_migration_schema(sessions_root, &columns);
 
     let has_projects: bool = conn
         .query_row(
@@ -416,6 +407,16 @@ fn cwd_exists_opt(cwd: Option<&str>) -> Option<bool> {
     }
 }
 
+fn path_matches(candidate: &Path, shard_path: &Path) -> bool {
+    if candidate == shard_path {
+        return true;
+    }
+    if let (Ok(a), Ok(b)) = (candidate.canonicalize(), shard_path.canonicalize()) {
+        return a == b;
+    }
+    false
+}
+
 fn shard_matches_rollout_path(sessions_root: &Path, raw: &str, shard_path: &Path) -> bool {
     let p = Path::new(raw);
     let candidate = if p.is_absolute() {
@@ -428,11 +429,16 @@ fn shard_matches_rollout_path(sessions_root: &Path, raw: &str, shard_path: &Path
     } else {
         sessions_root.join(p)
     };
-    if candidate == shard_path {
+    if path_matches(&candidate, shard_path) {
         return true;
     }
-    if let (Ok(a), Ok(b)) = (candidate.canonicalize(), shard_path.canonicalize()) {
-        return a == b;
+    // 兼容 `.jsonl` 索引指向已压缩为 `.jsonl.zst` 的活动分片。
+    if candidate.extension().is_some_and(|ext| ext == "jsonl") {
+        if let Some(name) = candidate.file_name() {
+            let mut zst_name = name.to_os_string();
+            zst_name.push(".zst");
+            return path_matches(&candidate.with_file_name(zst_name), shard_path);
+        }
     }
     false
 }
@@ -451,17 +457,29 @@ fn build_inventory(codex_home: &Path, info: Option<&ModelInfo>) -> Vec<BuiltTask
     let (db_rows, migration_schema, project_names) = load_db_threads(&sessions_root);
     let shards = collect_all_shards(codex_home);
 
-    // 全局父分片引用表（parent_ref -> 引用该父分片的 owner_id 集合）：
+    // 全局父分片引用表（优先按 `(owner_id, ref_id)` 隔离，未命中时回退全局表以兼容跨线程 fork）：
     // - is_parent_of_others：仅在存在不同 thread_id 引用时为 true，避免误标同线程续写分片；
     // - active_is_referenced_zst：任意子分片（含同线程）引用时均为 true。
     let mut shard_sizes: HashMap<String, u64> = HashMap::new();
+    let mut shard_sizes_by_owner: HashMap<(String, String), u64> = HashMap::new();
     let mut shard_by_ref: HashMap<String, &ScannedShard> = HashMap::new();
+    let mut shard_by_ref_by_owner: HashMap<(String, String), &ScannedShard> = HashMap::new();
     let mut referenced_parent_refs: HashMap<String, HashSet<String>> = HashMap::new();
     let mut by_owner: HashMap<String, Vec<&ScannedShard>> = HashMap::new();
     for s in &shards {
         if let Some(ref ref_id) = s.ref_id {
+            if let Some(ref owner) = s.owner_id {
+                shard_by_ref_by_owner
+                    .entry((owner.clone(), ref_id.clone()))
+                    .or_insert(s);
+            }
             shard_by_ref.entry(ref_id.clone()).or_insert(s);
             if let Ok(len) = shard_uncompressed_len(&s.path) {
+                if let Some(ref owner) = s.owner_id {
+                    shard_sizes_by_owner
+                        .entry((owner.clone(), ref_id.clone()))
+                        .or_insert(len);
+                }
                 shard_sizes.entry(ref_id.clone()).or_insert(len);
             }
         }
@@ -501,7 +519,9 @@ fn build_inventory(codex_home: &Path, info: Option<&ModelInfo>) -> Vec<BuiltTask
             &project_names,
             &display,
             &shard_sizes,
+            &shard_sizes_by_owner,
             &shard_by_ref,
+            &shard_by_ref_by_owner,
             &referenced_parent_refs,
             &mut stale_map,
             info,
@@ -522,7 +542,9 @@ fn build_inventory(codex_home: &Path, info: Option<&ModelInfo>) -> Vec<BuiltTask
             &project_names,
             &display,
             &shard_sizes,
+            &shard_sizes_by_owner,
             &shard_by_ref,
+            &shard_by_ref_by_owner,
             &referenced_parent_refs,
             &mut stale_map,
             info,
@@ -611,7 +633,9 @@ fn scan_ancestor_checkpoint_complex(
 /// `history_base` 截止点截断后向祖先回溯至最近一条检查点，并防环保护。
 fn resolve_latest_checkpoint_complex(
     active_shard: Option<&ScannedShard>,
+    owner_id: &str,
     shard_by_ref: &HashMap<String, &ScannedShard>,
+    shard_by_ref_by_owner: &HashMap<(String, String), &ScannedShard>,
 ) -> bool {
     let Some(start) = active_shard else {
         return false;
@@ -623,7 +647,11 @@ fn resolve_latest_checkpoint_complex(
     }
     let mut current_base = start.history_base_ref.as_ref();
     while let Some(base) = current_base {
-        let Some(parent) = shard_by_ref.get(&base.parent_ref).copied() else {
+        let Some(parent) = shard_by_ref_by_owner
+            .get(&(owner_id.to_string(), base.parent_ref.clone()))
+            .or_else(|| shard_by_ref.get(&base.parent_ref))
+            .copied()
+        else {
             break;
         };
         if !visited.insert(parent.path.clone()) {
@@ -652,7 +680,9 @@ fn build_one_task(
     project_names: &HashMap<String, String>,
     display: &crate::model_repair::DisplayIndex,
     shard_sizes: &HashMap<String, u64>,
+    shard_sizes_by_owner: &HashMap<(String, String), u64>,
     shard_by_ref: &HashMap<String, &ScannedShard>,
+    shard_by_ref_by_owner: &HashMap<(String, String), &ScannedShard>,
     referenced_parent_refs: &HashMap<String, HashSet<String>>,
     stale_map: &mut HashMap<String, Vec<String>>,
     info: Option<&ModelInfo>,
@@ -675,7 +705,12 @@ fn build_one_task(
                 .copied()
         })
         .or_else(|| owned_shards.iter().max_by_key(|s| s.bytes).copied());
-    let has_complex_checkpoint = resolve_latest_checkpoint_complex(active_shard, shard_by_ref);
+    let has_complex_checkpoint = resolve_latest_checkpoint_complex(
+        active_shard,
+        &thread_id,
+        shard_by_ref,
+        shard_by_ref_by_owner,
+    );
 
     let shard_format = match active_shard {
         Some(s) => s.format.clone(),
@@ -700,13 +735,19 @@ fn build_one_task(
     for s in &owned_shards {
         if let Some(ref base) = s.history_base_ref {
             has_parent_base = true;
-            if let Some(&parent_size) = shard_sizes.get(&base.parent_ref) {
-                if base.end_byte_offset > parent_size {
-                    lineage_breaks.push(format!(
-                        "{} -> {} (offset-past-parent)",
-                        s.name, base.parent_ref
-                    ));
-                }
+            let parent_size = shard_sizes_by_owner
+                .get(&(thread_id.clone(), base.parent_ref.clone()))
+                .or_else(|| shard_sizes.get(&base.parent_ref))
+                .copied();
+            if is_repairable_lineage_break(
+                s.format == ".jsonl.zst",
+                base.end_byte_offset,
+                parent_size,
+            ) {
+                lineage_breaks.push(format!(
+                    "{} -> {} (offset-past-parent)",
+                    s.name, base.parent_ref
+                ));
             }
         }
     }
@@ -744,32 +785,27 @@ fn build_one_task(
     let created_at = db_row.as_ref().and_then(|r| r.created_at);
     let updated_at = db_row.as_ref().and_then(|r| r.updated_at);
 
-    let provider_mismatch =
-        info.and_then(|i| conflicting_provider(model_provider.as_deref(), &i.default_provider));
-    // 仅当任务绑定在当前活跃提供商时检查模型不匹配，避免跨提供商误报假问题。
-    let model_mismatch = info.and_then(|i| {
-        if provider_mismatch.is_some() {
-            return None;
+    let (provider_mismatch, model_mismatch) = match info {
+        Some(i) => {
+            evaluate_provider_and_model_mismatch(model_provider.as_deref(), model.as_deref(), i)
         }
-        model
-            .as_deref()
-            .filter(|m| model_mismatches(m, i))
-            .map(str::to_string)
-    });
+        None => (None, None),
+    };
 
-    let (can_migrate, migrate_block_reason) = evaluate_migration_eligibility(
-        &thread_id,
-        db_row.is_some(),
-        migration_schema,
-        archived,
-        &source,
-        active_shard.is_some(),
-        active_is_referenced_zst,
-        has_complex_checkpoint,
-        !lineage_breaks.is_empty(),
-        provider_mismatch.as_deref(),
-        info,
-    );
+    let (can_migrate, migrate_block_reason) =
+        evaluate_migration_eligibility(&MigrationEligibilityInput {
+            thread_id: &thread_id,
+            in_state_db: db_row.is_some(),
+            migration_schema,
+            archived,
+            is_guardian_review: source == "guardian_review",
+            has_active_shard: active_shard.is_some(),
+            active_is_referenced_zst,
+            has_complex_checkpoint,
+            has_lineage_break: !lineage_breaks.is_empty(),
+            provider_mismatch: provider_mismatch.as_deref(),
+            info,
+        });
 
     let stale_roots = stale_map.remove(&thread_id).unwrap_or_default();
     let mut shard_files: Vec<ShardFileInfo> = owned_shards
@@ -816,74 +852,6 @@ fn build_one_task(
         stale_roots,
         lineage_breaks,
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn evaluate_migration_eligibility(
-    thread_id: &str,
-    in_state_db: bool,
-    migration_schema: bool,
-    archived: bool,
-    source: &str,
-    has_active_shard: bool,
-    active_is_referenced_zst: bool,
-    has_complex_checkpoint: bool,
-    has_lineage_break: bool,
-    provider_mismatch: Option<&str>,
-    info: Option<&ModelInfo>,
-) -> (bool, Option<String>) {
-    if archived {
-        return (false, Some("已归档任务不可迁移，请先取消归档".to_string()));
-    }
-    if source == "guardian_review" {
-        return (false, Some("自动审查任务不支持迁移".to_string()));
-    }
-    if !in_state_db || !migration_schema {
-        return (
-            false,
-            Some("当前任务索引缺少迁移所需字段，暂不支持迁移".to_string()),
-        );
-    }
-    if uuid::Uuid::parse_str(thread_id).is_err() {
-        return (false, Some("任务 ID 非标准 UUID，不支持迁移".to_string()));
-    }
-    if !has_active_shard {
-        return (false, Some("缺失活动分片文件，无法迁移".to_string()));
-    }
-    if active_is_referenced_zst {
-        return (
-            false,
-            Some("压缩活动分片被子分片引用，暂不支持安全迁移".to_string()),
-        );
-    }
-    if has_complex_checkpoint {
-        return (
-            false,
-            Some("包含复杂检查点（retained_context / guardian_history / resume_metadata），暂不支持迁移".to_string()),
-        );
-    }
-    if has_lineage_break {
-        return (
-            false,
-            Some("存在血缘断链，请先修复血缘后再迁移".to_string()),
-        );
-    }
-    let Some(info) = info else {
-        return (
-            false,
-            Some("未检测到当前 Codex 默认提供商/模型配置".to_string()),
-        );
-    };
-    let Some(src) = provider_mismatch else {
-        return (
-            false,
-            Some("提供商已与当前活跃提供商一致，无需迁移".to_string()),
-        );
-    };
-    if !crate::config::is_supported_migration_pair(src, info.default_provider.as_str()) {
-        return (false, Some("源提供商与目标提供商须非空且不同".to_string()));
-    }
-    (true, None)
 }
 
 fn matches_filter(task: &TaskSummary, filter: &TaskFilter) -> bool {

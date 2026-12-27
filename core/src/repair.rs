@@ -653,22 +653,55 @@ fn chrono_stamp() -> String {
     jiff::Zoned::now().strftime("%Y%m%d-%H%M%S").to_string()
 }
 
-/// 分片文件名中被 history_base 引用的 id：根分片（`rollout-<ts>-<tid>.jsonl[.zst]`）
-/// 用主 tid；压缩分片（`..._<suffix>.jsonl[.zst]`）用后缀 id。
-pub fn shard_ref_id(path: &Path) -> Option<String> {
+/// 从 rollout 文件名提取 `<tid>[_<suffix>]` 段；兼容带时间戳与无时间戳两种形态，
+/// 以及 `.jsonl` / `.jsonl.zst` 双后缀。
+fn shard_id_part(path: &Path) -> Option<&str> {
     let name = path.file_name()?.to_str()?;
     let stem = name
         .strip_suffix(".jsonl.zst")
         .or_else(|| name.strip_suffix(".jsonl"))?;
     let rest = stem.strip_prefix("rollout-")?;
-    // 结构：rollout-<yyyy-MM-dd>T<HH-MM-SS>-<tid>[_<suffix>]
-    // 注意时间戳自身含 '-'，要跳过 HH-MM-SS 三段再取 id。
-    let after_date = rest.split_once('T')?.1;
-    let id_part = after_date.splitn(4, '-').nth(3)?;
+    let bytes = rest.as_bytes();
+    let has_ts = bytes.len() >= 20
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'T'
+        && bytes[13] == b'-'
+        && bytes[16] == b'-'
+        && bytes[19] == b'-';
+    let id_part = if has_ts { &rest[20..] } else { rest };
+    (!id_part.is_empty()).then_some(id_part)
+}
+
+/// 分片文件名中被 `history_base` 引用的 id：
+/// - 带后缀分片（`rollout-[<ts>-]<tid>_<suffix>.jsonl[.zst]`）取 `<suffix>`；
+/// - 根分片（`rollout-[<ts>-]<tid>.jsonl[.zst]`）取 `<tid>`。
+pub fn shard_ref_id(path: &Path) -> Option<String> {
+    let id_part = shard_id_part(path)?;
     Some(match id_part.split_once('_') {
         Some((_, suffix)) => suffix.to_string(),
         None => id_part.to_string(),
     })
+}
+
+/// 从 rollout 文件名提取主 owner id（`_` 之前的 `<tid>`；兼容带/不带时间戳与 `.zst`）。
+pub fn shard_owner_id(path: &Path) -> Option<String> {
+    let id_part = shard_id_part(path)?;
+    id_part
+        .split('_')
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// 单一事实源：判定一条 `history_base` 引用是否属于可原地修复的血缘断链。
+/// 压缩 `.jsonl.zst` 子分片禁止原地回填，父分片缺失无可靠边界，均不计入待修复项。
+pub(crate) fn is_repairable_lineage_break(
+    child_compressed: bool,
+    end_byte_offset: u64,
+    parent_size: Option<u64>,
+) -> bool {
+    !child_compressed && parent_size.is_some_and(|sz| end_byte_offset > sz)
 }
 
 /// 读取分片首行 session_meta 的 history_base（支持 `.jsonl` 与 `.jsonl.zst`）。

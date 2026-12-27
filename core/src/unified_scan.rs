@@ -13,12 +13,12 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::model_repair::{
-    is_guardian_review_payload, load_display_index, model_mismatches,
+    evaluate_provider_and_model_mismatch, is_guardian_review_payload, load_display_index,
     scan_for_threads_with_options, GUARDIAN_REVIEW_SOURCE,
 };
 use crate::repair::{
-    is_compressed_shard, is_rollout_shard, read_history_base, read_shard_first_line, shard_ref_id,
-    shard_uncompressed_len,
+    is_compressed_shard, is_repairable_lineage_break, is_rollout_shard, read_history_base,
+    read_shard_first_line, shard_ref_id, shard_uncompressed_len,
 };
 use crate::rewrite::ModelInfo;
 use crate::roots_repair::{scan_stale_roots, StaleRoot};
@@ -158,10 +158,15 @@ pub fn scan_selected_with_options(
     //    避免拿当前提供商目录误判其他提供商的任务。
     for task in scan_for_threads_with_options(sessions_root, info, selected, include_archived) {
         let entry = map.entry(task.thread_id.clone()).or_default();
-        entry.model_mismatch = (task.provider_mismatch.is_none()
-            && model_mismatches(&task.current_model, info))
-        .then_some(task.current_model);
-        entry.provider_mismatch = task.provider_mismatch;
+        let (provider_mismatch, model_mismatch) = evaluate_provider_and_model_mismatch(
+            task.provider_mismatch
+                .as_deref()
+                .or(Some(info.default_provider.as_str())),
+            Some(&task.current_model),
+            info,
+        );
+        entry.model_mismatch = model_mismatch;
+        entry.provider_mismatch = provider_mismatch;
         entry.can_migrate = task.can_migrate && !task.archived;
         entry.archived |= task.archived;
         entry.title = entry.title.take().or(task.title);
@@ -169,9 +174,10 @@ pub fn scan_selected_with_options(
     }
 
     // 2) 遍历全部 rollout 分片，收集图片与血缘校验素材：
-    //    ref_id → 文件大小（父分片索引）与每个分片的 history_base 链接。
+    //    优先按 `(owner_id, ref_id)` 隔离，未命中时回退全局索引以兼容跨线程 fork。
     let mut shard_sizes: HashMap<String, u64> = HashMap::new();
-    let mut links: Vec<(String, String, u64, String)> = Vec::new(); // (thread_id, parent_ref, offset, shard_name)
+    let mut shard_sizes_by_owner: HashMap<(String, String), u64> = HashMap::new();
+    let mut links: Vec<(String, String, u64, String, bool)> = Vec::new();
     let mut stack = vec![(sessions_root.to_path_buf(), false)];
     if include_archived {
         let archived_root = crate::codex_paths::archived_sessions_dir(codex_home);
@@ -193,12 +199,18 @@ pub fn scan_selected_with_options(
                 continue;
             }
             let compressed = is_compressed_shard(&p);
+            let meta = extract_thread_meta(&p);
             if let Some(ref_id) = shard_ref_id(&p) {
                 if let Ok(size) = shard_uncompressed_len(&p) {
+                    if let Some((ref owner, _, _)) = meta {
+                        shard_sizes_by_owner
+                            .entry((owner.clone(), ref_id.clone()))
+                            .or_insert(size);
+                    }
                     shard_sizes.entry(ref_id).or_insert(size);
                 }
             }
-            let Some((thread_id, project, guardian)) = extract_thread_meta(&p) else {
+            let Some((thread_id, project, guardian)) = meta else {
                 continue;
             };
             if selected.is_some_and(|ids| !ids.contains(&thread_id)) {
@@ -210,18 +222,17 @@ pub fn scan_selected_with_options(
             if in_archived {
                 map.entry(thread_id.clone()).or_default().archived = true;
             }
-            if !compressed {
-                if let Some((base_ref, _ord, off)) = read_history_base(&p) {
-                    links.push((
-                        thread_id.clone(),
-                        base_ref,
-                        off,
-                        p.file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .to_string(),
-                    ));
-                }
+            if let Some((base_ref, _ord, off)) = read_history_base(&p) {
+                links.push((
+                    thread_id.clone(),
+                    base_ref,
+                    off,
+                    p.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string(),
+                    compressed,
+                ));
             }
             // `.jsonl.zst` 压缩分片仅做只读诊断，不计入可原地离线瘦身的图片计数。
             if compressed {
@@ -239,23 +250,21 @@ pub fn scan_selected_with_options(
         }
     }
 
-    // 2b) 血缘断链检测：沿 history_base 链接校验「父分片存在且
-    // end_byte_offset 不越界」。父分片已经缺失时没有可靠回填依据，不作为
-    // 可修复项展示；遍历所有分片即覆盖整条链。
-    for (thread_id, parent_ref, offset, shard_name) in links {
-        match shard_sizes.get(&parent_ref) {
-            None => {}
-            Some(&parent_size) if offset > parent_size => {
-                map.entry(thread_id)
-                    .or_default()
-                    .lineage_breaks
-                    .push(LineageBreak {
-                        shard: shard_name,
-                        parent_ref,
-                        reason: "offset-past-parent".to_string(),
-                    });
-            }
-            _ => {}
+    // 2b) 血缘断链检测：沿 history_base 链接复用统一判定，排除缺失父分片与 `.zst` 子分片。
+    for (thread_id, parent_ref, offset, shard_name, child_compressed) in links {
+        let parent_size = shard_sizes_by_owner
+            .get(&(thread_id.clone(), parent_ref.clone()))
+            .or_else(|| shard_sizes.get(&parent_ref))
+            .copied();
+        if is_repairable_lineage_break(child_compressed, offset, parent_size) {
+            map.entry(thread_id)
+                .or_default()
+                .lineage_breaks
+                .push(LineageBreak {
+                    shard: shard_name,
+                    parent_ref,
+                    reason: "offset-past-parent".to_string(),
+                });
         }
     }
 

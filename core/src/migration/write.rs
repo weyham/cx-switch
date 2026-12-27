@@ -691,6 +691,7 @@ struct FastPlan {
     active_sha256: [u8; 32],
     next_ordinal: u64,
     settings: Value,
+    guardian_review: bool,
 }
 
 fn scan_fast_repair_plan(path: &Path, id: &str, baseline: &Row) -> Result<FastPlan, String> {
@@ -713,6 +714,7 @@ fn scan_fast_repair_plan(path: &Path, id: &str, baseline: &Row) -> Result<FastPl
     let mut last_ordinal: Option<u64> = None;
     let mut ends_with_newline = false;
     let mut matched_meta = false;
+    let mut guardian_review = false;
     let mut settings: Option<Value> = None;
 
     loop {
@@ -744,6 +746,8 @@ fn scan_fast_repair_plan(path: &Path, id: &str, baseline: &Row) -> Result<FastPl
             if record["type"] != "session_meta" || meta_id != Some(id) {
                 return Err("无法确认活动分片归属".into());
             }
+            guardian_review =
+                crate::model_repair::is_guardian_review_payload(&record["payload"]);
             matched_meta = true;
         }
         if let Some(ord) = record.get("ordinal").and_then(Value::as_u64) {
@@ -799,6 +803,7 @@ fn scan_fast_repair_plan(path: &Path, id: &str, baseline: &Row) -> Result<FastPl
         active_sha256: digest.finalize().into(),
         next_ordinal,
         settings,
+        guardian_review,
     })
 }
 
@@ -901,6 +906,11 @@ fn fast_repair_model_inner(
         Ok(p) => p,
         Err(reason) => return Ok(FastRepairOutcome::Fallback(reason)),
     };
+    if plan.guardian_review {
+        return Ok(FastRepairOutcome::Skipped(
+            "归档或自动审查任务跳过修复".into(),
+        ));
+    }
     if stamp(&path).ok() != Some(stamp_before) {
         return Err(CHANGED.into());
     }

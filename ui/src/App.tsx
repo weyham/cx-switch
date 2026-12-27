@@ -89,7 +89,6 @@ export default function App() {
   const [repairLog, setRepairLog] = useState<RepairRecord[] | null>(null);
   const [repairLogQuery, setRepairLogQuery] = useState("");
   const [defaultModel, setDefaultModel] = useState<string | null>(null);
-  const [defaultProvider, setDefaultProvider] = useState<string | null>(null);
 
   const refreshStatus = useCallback(async () => {
     try {
@@ -342,7 +341,6 @@ export default function App() {
       });
       setUnifiedTasks(res.tasks);
       setDefaultModel(res.default_model);
-      setDefaultProvider(res.default_provider);
       setUnifiedScannedAt(
         new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }),
       );
@@ -694,7 +692,6 @@ export default function App() {
             error={unifiedError}
             scannedAt={unifiedScannedAt}
             defaultModel={defaultModel}
-            defaultProvider={defaultProvider}
             onScan={scanUnified}
             onRepairSelected={enqueueRepairs}
             repairUnavailable={repairUnavailable}

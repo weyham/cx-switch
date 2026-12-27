@@ -835,7 +835,12 @@ fn check_record_schema_sample(codex_home: &Path) -> CheckItem {
         };
         let mut reader = BufReader::new(stream);
         let mut line = Vec::new();
-        for _ in 0..MAX_SAMPLE_LINES {
+        let mut shard_unknown_types: BTreeSet<String> = BTreeSet::new();
+        let mut shard_complex_compacted: BTreeSet<String> = BTreeSet::new();
+        let mut shard_unknown_compacted: BTreeSet<String> = BTreeSet::new();
+        let mut shard_lines = 0usize;
+        let mut is_guardian = false;
+        for line_idx in 0..MAX_SAMPLE_LINES {
             line.clear();
             let Ok(n) = reader.read_until(b'\n', &mut line) else {
                 break;
@@ -843,30 +848,50 @@ fn check_record_schema_sample(codex_home: &Path) -> CheckItem {
             if n == 0 {
                 break;
             }
-            sampled_lines += 1;
             let Ok(val) = serde_json::from_slice::<Value>(&line) else {
+                shard_lines += 1;
                 continue;
             };
             let Some(rec_type) = val.get("type").and_then(Value::as_str) else {
+                shard_lines += 1;
                 continue;
             };
+            if line_idx == 0
+                && rec_type == "session_meta"
+                && crate::model_repair::is_guardian_review_payload(&val["payload"])
+            {
+                is_guardian = true;
+                break;
+            }
+            shard_lines += 1;
             if !KNOWN_RECORD_TYPES.contains(&rec_type) && rec_type.len() <= 64 {
-                unknown_types.insert(rec_type.to_string());
+                shard_unknown_types.insert(rec_type.to_string());
             }
             if rec_type == "compacted" {
-                if let Some(obj) = val.get("payload").and_then(Value::as_object) {
+                let payload = &val["payload"];
+                if let Some(obj) = payload.as_object() {
+                    let unsupported_complex =
+                        crate::migration_history::is_unsupported_checkpoint_payload(payload);
                     for (k, v) in obj {
                         if v.is_null() {
                             continue;
                         }
                         if COMPLEX_COMPACTED_KEYS.contains(&k.as_str()) {
-                            complex_compacted.insert(k.clone());
+                            if unsupported_complex {
+                                shard_complex_compacted.insert(k.clone());
+                            }
                         } else if !KNOWN_COMPACTED_KEYS.contains(&k.as_str()) && k.len() <= 64 {
-                            unknown_compacted.insert(k.clone());
+                            shard_unknown_compacted.insert(k.clone());
                         }
                     }
                 }
             }
+        }
+        if !is_guardian {
+            sampled_lines += shard_lines;
+            unknown_types.extend(shard_unknown_types);
+            complex_compacted.extend(shard_complex_compacted);
+            unknown_compacted.extend(shard_unknown_compacted);
         }
     }
 
@@ -881,7 +906,7 @@ fn check_record_schema_sample(codex_home: &Path) -> CheckItem {
         }
         if !complex_compacted.is_empty() {
             parts.push(format!(
-                "已知暂不支持迁移的复杂检查点字段：{}（离线迁移会安全拦截，不影响实时转发）",
+                "含未知结构复杂检查点字段：{}（离线迁移会安全拦截，不影响实时转发）",
                 complex_compacted.into_iter().collect::<Vec<_>>().join("、")
             ));
         }
@@ -1082,7 +1107,7 @@ mod tests {
             "{}\n{}\n{}\n",
             json!({"type": "session_meta", "payload": {"id": fake_tid, "cwd": format!("C:\\Users\\{fake_user}\\secret-proj")}}),
             json!({"type": "future_record_kind", "payload": {"text": fake_secret}}),
-            json!({"type": "compacted", "payload": {"retained_context": {}, "brand_new_field": 1}}),
+            json!({"type": "compacted", "payload": {"retained_context": {"unknown_nested": 1}, "brand_new_field": 1}}),
         );
         let compressed = zstd::stream::encode_all(lines.as_bytes(), 3).unwrap();
         fs::write(&shard, compressed).unwrap();
@@ -1165,12 +1190,12 @@ mod tests {
         assert_eq!(i1.status, CompatStatus::Ok);
         assert!(!i1.is_drift);
 
-        // 2) 仅含已知暂不支持迁移的复杂字段 -> Warn, is_drift == false, drift_count == 0
+        // 2) 已知合法结构的复杂字段 -> Ok & drift_count == 0
         let d2 = tempfile::tempdir().unwrap();
         let s2 = d2.path().join("sessions");
         fs::create_dir(&s2).unwrap();
         fs::write(
-            s2.join("rollout-complex.jsonl"),
+            s2.join("rollout-complex-ok.jsonl"),
             format!(
                 "{}\n",
                 json!({"type": "compacted", "payload": {"retained_context": {}, "guardian_history": [], "resume_metadata": {}}})
@@ -1184,11 +1209,34 @@ mod tests {
             .iter()
             .find(|i| i.id == "record_schema_sample")
             .unwrap();
-        assert_eq!(i2.status, CompatStatus::Warn);
+        assert_eq!(i2.status, CompatStatus::Ok);
         assert!(!i2.is_drift);
-        assert!(i2.summary.contains("不影响实时转发"));
 
-        // 3) 出现真正未知新字段 -> Warn, is_drift == true, drift_count >= 1
+        // 3) 含未知结构的复杂字段 -> Warn, is_drift == false, drift_count == 0
+        let d2b = tempfile::tempdir().unwrap();
+        let s2b = d2b.path().join("sessions");
+        fs::create_dir(&s2b).unwrap();
+        fs::write(
+            s2b.join("rollout-complex-bad.jsonl"),
+            format!(
+                "{}\n",
+                json!({"type": "compacted", "payload": {"retained_context": {"unknown_nested": 1}}})
+            ),
+        )
+        .unwrap();
+        let r2b = run_check_with_packages(d2b.path(), None, "1.2.0");
+        assert_eq!(r2b.drift_count, 0);
+        let i2b = r2b
+            .items
+            .iter()
+            .find(|i| i.id == "record_schema_sample")
+            .unwrap();
+        assert_eq!(i2b.status, CompatStatus::Warn);
+        assert!(!i2b.is_drift);
+        assert!(i2b.summary.contains("未知结构复杂检查点字段"));
+        assert!(i2b.summary.contains("不影响实时转发"));
+
+        // 4) 出现真正未知新字段 -> Warn, is_drift == true, drift_count >= 1
         let d3 = tempfile::tempdir().unwrap();
         let s3 = d3.path().join("sessions");
         fs::create_dir(&s3).unwrap();
