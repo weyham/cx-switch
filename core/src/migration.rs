@@ -144,7 +144,7 @@ fn missing(path: &Path) -> Option<bool> {
 /// 限制单行内存和总输入量，可识别分片中的权威设置。回放完整性由 inspect 另行检查。
 fn read_authority(path: &Path, id: &str) -> Result<RolloutAuthority, String> {
     const MAX_BYTES: u64 = 512 * 1024 * 1024;
-    const MAX_LINE: u64 = 16 * 1024 * 1024;
+    let max_line: u64 = crate::migration_history::MAX_LINE;
     let file = std::fs::File::open(path).map_err(|_| "无法读取活动分片")?;
     let stream: Box<dyn Read> = if crate::repair::is_compressed_shard(path) {
         let mut decoder = zstd::stream::read::Decoder::new(file).map_err(|_| "无法解压活动分片")?;
@@ -159,7 +159,7 @@ fn read_authority(path: &Path, id: &str) -> Result<RolloutAuthority, String> {
     let mut line = Vec::new();
     loop {
         line.clear();
-        let limit = remaining.min(MAX_LINE);
+        let limit = remaining.min(max_line);
         let size = (&mut reader)
             .take(limit + 1)
             .read_until(b'\n', &mut line)

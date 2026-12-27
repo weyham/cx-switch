@@ -12,7 +12,7 @@ use std::time::SystemTime;
 const MAX_SHARDS: usize = 128;
 const MAX_ENTRIES: usize = 250_000;
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
-pub(super) const MAX_LINE: u64 = 16 * 1024 * 1024;
+pub(super) const MAX_LINE: u64 = 64 * 1024 * 1024;
 const MAX_TOOLS: usize = 32_768;
 const LIMIT: &str = "历史超过只读预检的资源上限";
 const INVALID: &str = "历史记录不完整或无法识别";
@@ -1194,5 +1194,55 @@ mod tests {
         assert_eq!(checkpoint["first_window_id"], "sample-first");
         assert_eq!(checkpoint["previous_window_id"], "sample-previous");
         assert!(checkpoint.get("window_number").is_none());
+    }
+
+    #[test]
+    fn line_limit_allows_17_mib_checkpoint_and_rejects_over_64_mib() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // >16 MiB 且 <=64 MiB 的合成检查点应能正常通过预检与规划。
+        let payload_17_mib = "a".repeat(17 * 1024 * 1024);
+        let active_ok = write(
+            root,
+            OWNER_ID,
+            &lines(&[
+                meta(OWNER_ID, None),
+                json!({
+                    "type": "compacted",
+                    "ordinal": 1,
+                    "payload": {
+                        "message": "",
+                        "replacement_history": [
+                            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": payload_17_mib}]}
+                        ]
+                    }
+                }),
+                json!({
+                    "type": "event_msg",
+                    "ordinal": 2,
+                    "timestamp": "2025-01-01T00:00:00Z",
+                    "payload": {
+                        "type": "thread_settings_applied",
+                        "thread_id": OWNER_ID,
+                        "thread_settings": {"model": "current"}
+                    }
+                }),
+            ]),
+        );
+        let report = inspect(root, OWNER_ID, &active_ok).unwrap();
+        assert_eq!(report.messages, 1);
+        let plan = plan_append(root, OWNER_ID, &active_ok).unwrap();
+        assert_eq!(plan.next_ordinal, 3);
+
+        // >64 MiB 的单条记录必须仍被上限拒绝。
+        let mut budget = MAX_BYTES;
+        let mut over = Vec::with_capacity((MAX_LINE as usize) + 16);
+        over.extend_from_slice(br#"{"type":"compacted","payload":{"message":""#);
+        over.resize((MAX_LINE as usize) + 1, b'x');
+        over.extend_from_slice(br#""}}"#);
+        over.push(b'\n');
+        let err = next_record(&mut BufReader::new(&over[..]), &mut budget, None).unwrap_err();
+        assert_eq!(err, LIMIT);
     }
 }
