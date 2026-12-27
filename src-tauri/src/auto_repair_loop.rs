@@ -124,7 +124,7 @@ pub fn try_execute(app: &AppHandle) -> Option<(auto_repair::RepairCounts, crate:
         });
     }
     let started = std::time::Instant::now();
-    let result = worker.execute_pending(
+    let summary = worker.execute_pending_summary(
         exe.as_deref(),
         &work_cwd,
         &home,
@@ -159,7 +159,8 @@ pub fn try_execute(app: &AppHandle) -> Option<(auto_repair::RepairCounts, crate:
             );
         },
     );
-    let remaining = worker.queue.pending_count();
+    let remaining = summary.remaining;
+    let counts = summary.counts();
     {
         let mut guard = state.auto_repair.lock().unwrap();
         if let Some(ar) = guard.as_mut() {
@@ -168,8 +169,10 @@ pub fn try_execute(app: &AppHandle) -> Option<(auto_repair::RepairCounts, crate:
         *state.auto_repair_executing.lock().unwrap() = false;
     }
     *state.auto_repair_progress.lock().unwrap() = None;
+    if !summary.items.is_empty() || summary.paused {
+        let _ = app.emit("auto-repair-batch-finished", &summary);
+    }
     {
-        let counts = result;
         let auto_repair::RepairCounts {
             done,
             failed,
@@ -179,20 +182,20 @@ pub fn try_execute(app: &AppHandle) -> Option<(auto_repair::RepairCounts, crate:
             "队列修复：成功 {done}，失败 {failed}，跳过 {skipped}，待执行 {remaining}，elapsed_ms={}",
             started.elapsed().as_millis()
         );
-        let mut summary = format!("成功 {done} 个 · 失败 {failed} 个 · 跳过 {skipped} 个");
+        let mut notice_body = format!("成功 {done} 个 · 失败 {failed} 个 · 跳过 {skipped} 个");
         let title = if halcyon_core::migration::has_pending_migration(&home) {
-            summary.push_str("。迁移中断，请核对相邻备份后恢复");
+            notice_body.push_str("。迁移中断，请核对相邻备份后恢复");
             "修复队列已暂停"
         } else if remaining > 0 {
-            summary.push_str(&format!(" · 仍有 {remaining} 个待执行"));
+            notice_body.push_str(&format!(" · 仍有 {remaining} 个待执行"));
             "修复队列已暂停"
         } else if failed + skipped > 0 {
-            summary.push_str("，详情见修复记录");
+            notice_body.push_str("，详情见修复记录");
             "本轮修复已结束"
         } else {
             "队列修复完成"
         };
-        let notice = crate::RepairNotice::new(title, summary);
+        let notice = crate::RepairNotice::new(title, notice_body);
         *state.auto_repair_notice.lock().unwrap() = Some(notice.clone());
         Some((counts, notice))
     }

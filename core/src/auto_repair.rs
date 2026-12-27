@@ -234,11 +234,64 @@ impl RepairCounts {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum RepairOutcome {
     Done,
     Failed,
     Skipped,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchRepairEntry {
+    pub thread_id: String,
+    pub title: Option<String>,
+    pub project: Option<String>,
+    pub outcome: RepairOutcome,
+    pub details: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchRepairSummary {
+    pub done: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub remaining: usize,
+    pub elapsed_ms: u64,
+    pub paused: bool,
+    pub items: Vec<BatchRepairEntry>,
+}
+
+impl BatchRepairSummary {
+    pub fn counts(&self) -> RepairCounts {
+        RepairCounts {
+            done: self.done,
+            failed: self.failed,
+            skipped: self.skipped,
+        }
+    }
+}
+
+fn sanitize_batch_detail(line: &str) -> String {
+    let cleaned = if let Some(rest) = line.strip_prefix("备份 ") {
+        if rest.contains('/') || rest.contains('\\') {
+            let name = Path::new(rest)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .filter(|n| !n.is_empty());
+            match name {
+                Some(file) => format!("备份 {file}"),
+                None => "备份已创建".to_string(),
+            }
+        } else {
+            line.to_string()
+        }
+    } else {
+        line.to_string()
+    };
+    crate::server::redact_secret_like_tokens(&cleaned)
 }
 
 impl RepairOutcome {
@@ -780,7 +833,18 @@ impl AutoRepair {
         codex_home: &Path,
         on_progress: &mut dyn FnMut(usize, usize, &str, RepairOutcome, u64),
     ) -> RepairCounts {
-        self.execute_with_probe(
+        self.execute_pending_summary(codex_exe, work_cwd, codex_home, on_progress)
+            .counts()
+    }
+
+    pub fn execute_pending_summary(
+        &mut self,
+        codex_exe: Option<&Path>,
+        work_cwd: &Path,
+        codex_home: &Path,
+        on_progress: &mut dyn FnMut(usize, usize, &str, RepairOutcome, u64),
+    ) -> BatchRepairSummary {
+        self.execute_with_probe_summary(
             codex_exe,
             work_cwd,
             codex_home,
@@ -789,6 +853,7 @@ impl AutoRepair {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn execute_with_probe(
         &mut self,
         codex_exe: Option<&Path>,
@@ -797,8 +862,37 @@ impl AutoRepair {
         on_progress: &mut dyn FnMut(usize, usize, &str, RepairOutcome, u64),
         running: impl Fn(&[u32]) -> bool,
     ) -> RepairCounts {
+        self.execute_with_probe_summary(codex_exe, work_cwd, codex_home, on_progress, running)
+            .counts()
+    }
+
+    pub(crate) fn execute_with_probe_summary(
+        &mut self,
+        codex_exe: Option<&Path>,
+        work_cwd: &Path,
+        codex_home: &Path,
+        on_progress: &mut dyn FnMut(usize, usize, &str, RepairOutcome, u64),
+        running: impl Fn(&[u32]) -> bool,
+    ) -> BatchRepairSummary {
+        let batch_started = std::time::Instant::now();
         let batch_time = now_ms();
         let mut counts = RepairCounts::default();
+        let mut items: Vec<BatchRepairEntry> = Vec::new();
+        let make_summary = |queue: &AutoRepairQueue,
+                            counts: RepairCounts,
+                            items: Vec<BatchRepairEntry>,
+                            paused: bool| {
+            let remaining = queue.pending_count();
+            BatchRepairSummary {
+                done: counts.done,
+                failed: counts.failed,
+                skipped: counts.skipped,
+                remaining,
+                elapsed_ms: batch_started.elapsed().as_millis() as u64,
+                paused: paused || remaining > 0,
+                items,
+            }
+        };
         if self.has_pending_model_or_migration()
             && !crate::config::is_provider_model_compatible(
                 &self.queue.target_provider,
@@ -816,7 +910,9 @@ impl AutoRepair {
             || self.queue.retry_after_ms > batch_time
             || crate::migration::has_pending_migration(codex_home)
         {
-            return counts;
+            let paused = self.queue.pending_count() > 0
+                || crate::migration::has_pending_migration(codex_home);
+            return make_summary(&self.queue, counts, items, paused);
         }
         let sessions = codex_home.join("sessions");
         let display = crate::model_repair::load_display_index(&sessions);
@@ -839,7 +935,7 @@ impl AutoRepair {
             let spawned: Vec<u32> = client.as_ref().map(|c| vec![c.pid()]).unwrap_or_default();
             if crate::migration::has_pending_migration(codex_home) || running(&spawned) {
                 self.prune_and_save();
-                return counts;
+                return make_summary(&self.queue, counts, items, true);
             }
             let thread_id = self.queue.items[i].thread_id.clone();
             let kinds = self.queue.items[i].kinds;
@@ -889,7 +985,7 @@ impl AutoRepair {
                             if !guard() && !crate::migration::has_pending_migration(codex_home) =>
                         {
                             self.prune_and_save();
-                            return counts;
+                            return make_summary(&self.queue, counts, items, true);
                         }
                         Err(e) => errors.push(format!("更改提供商失败：{e}")),
                     }
@@ -926,7 +1022,7 @@ impl AutoRepair {
                                         && !crate::migration::has_pending_migration(codex_home) =>
                                 {
                                     self.prune_and_save();
-                                    return counts;
+                                    return make_summary(&self.queue, counts, items, true);
                                 }
                                 Err(e) => errors.push(format!("迁移失败：{e}")),
                             }
@@ -939,7 +1035,7 @@ impl AutoRepair {
                 self.queue.items[i].kinds.migration = false;
                 self.queue.items[i].migration_from = None;
                 self.prune_and_save();
-                return counts;
+                return make_summary(&self.queue, counts, items, true);
             }
             if kinds.roots && errors.is_empty() {
                 match repair_stale_roots(codex_home, std::slice::from_ref(&thread_id)) {
@@ -1075,7 +1171,7 @@ impl AutoRepair {
                                 }
                             }
                             self.prune_and_save();
-                            return counts;
+                            return make_summary(&self.queue, counts, items, true);
                         }
                         loaded
                     };
@@ -1107,7 +1203,7 @@ impl AutoRepair {
                             };
                             if !target_still_valid || running(&[c.pid()]) {
                                 self.prune_and_save();
-                                return counts;
+                                return make_summary(&self.queue, counts, items, true);
                             }
                         }
                         let fast_guard = || {
@@ -1190,7 +1286,7 @@ impl AutoRepair {
                             }
                             ModelRepairStep::Abort => {
                                 self.prune_and_save();
-                                return counts;
+                                return make_summary(&self.queue, counts, items, true);
                             }
                             ModelRepairStep::Failed(msg) => errors.push(msg),
                         }
@@ -1222,21 +1318,30 @@ impl AutoRepair {
                 .cloned()
                 .or_else(|| self.queue.items[i].project.clone());
             let elapsed_ms = started_item.elapsed().as_millis() as u64;
+            let batch_details = details.iter().map(|d| sanitize_batch_detail(d)).collect();
             self.append_history(&RepairRecord {
                 thread_id: thread_id.clone(),
-                title: display_title,
-                project: display_project,
+                title: display_title.clone(),
+                project: display_project.clone(),
                 kinds: self.queue.items[i].kinds,
                 outcome: outcome.record(&mut counts).into(),
                 details,
                 executed_at: jiff::Zoned::now().strftime("%Y-%m-%d %H:%M:%S").to_string(),
                 elapsed_ms: Some(elapsed_ms),
             });
+            items.push(BatchRepairEntry {
+                thread_id: thread_id.clone(),
+                title: display_title,
+                project: display_project,
+                outcome,
+                details: batch_details,
+            });
             on_progress(counts.settled(), total, &thread_id, outcome, elapsed_ms);
         }
         self.queue.retry_after_ms = 0;
         self.prune_and_save();
-        counts
+        let paused = crate::migration::has_pending_migration(codex_home);
+        make_summary(&self.queue, counts, items, paused)
     }
 }
 
@@ -1771,5 +1876,75 @@ mod tests {
         // 确认队列全局目标未被改动。
         queue.items[0].status = QueueStatus::Done;
         assert_eq!(queue.target_model, "gpt-global");
+    }
+
+    #[test]
+    fn execute_with_probe_summary_collects_counts_and_sanitized_details() {
+        assert_eq!(
+            sanitize_batch_detail(r"备份 C:\secret\path\rollout-1.bak"),
+            "备份 rollout-1.bak"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let codex_home = dir.path().join("codex");
+        std::fs::create_dir_all(codex_home.join("sessions")).unwrap();
+
+        let mut ar = AutoRepair::load(dir.path());
+        ar.queue.target_provider = "openai".to_string();
+        ar.queue.target_model = "gpt-5".to_string();
+        ar.queue.items = vec![
+            QueueItem {
+                thread_id: "t-done".to_string(),
+                title: Some("正常目录修复".to_string()),
+                project: Some("demo".to_string()),
+                status: QueueStatus::Pending,
+                migration_from: None,
+                target_provider: None,
+                target_model: None,
+                automatic: false,
+                retry_after_ms: 0,
+                kinds: RepairKinds {
+                    model: false,
+                    migration: false,
+                    roots: true,
+                    lineage: false,
+                    images: false,
+                },
+            },
+            QueueItem {
+                thread_id: "t-fail".to_string(),
+                title: Some("模型不兼容".to_string()),
+                project: Some("demo".to_string()),
+                status: QueueStatus::Pending,
+                migration_from: None,
+                target_provider: Some("openai".to_string()),
+                target_model: Some("hcy-bad/model".to_string()),
+                automatic: false,
+                retry_after_ms: 0,
+                kinds: RepairKinds::model_only(),
+            },
+        ];
+
+        let summary = ar.execute_with_probe_summary(
+            None,
+            dir.path(),
+            &codex_home,
+            &mut |_, _, _, _, _| {},
+            |_| false,
+        );
+        assert_eq!(summary.done, 1);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.skipped, 0);
+        assert_eq!(summary.remaining, 0);
+        assert!(!summary.paused);
+        assert_eq!(summary.items.len(), 2);
+        assert_eq!(summary.items[0].thread_id, "t-done");
+        assert_eq!(summary.items[0].outcome, RepairOutcome::Done);
+        assert!(!summary.items[0].details.is_empty());
+        assert_eq!(summary.items[1].thread_id, "t-fail");
+        assert_eq!(summary.items[1].outcome, RepairOutcome::Failed);
+        assert!(summary.items[1]
+            .details
+            .iter()
+            .any(|d| d.contains("不兼容")));
     }
 }
