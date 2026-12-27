@@ -334,6 +334,23 @@ pub fn format_aggregated_model(entry_key: &str, real_model: &str) -> String {
     format!("{AGGREGATED_PREFIX}{entry_key}/{real_model}")
 }
 
+/// 收集当前所有已启用入口的聚合模型 ID（停用入口不并入）。
+pub fn enabled_aggregated_model_ids(routes: &[Route]) -> Vec<String> {
+    let mut out = Vec::new();
+    for route in routes {
+        if !route.enabled {
+            continue;
+        }
+        for model in &route.models {
+            let id = model.id.trim();
+            if !id.is_empty() {
+                out.push(format_aggregated_model(&route.name, id));
+            }
+        }
+    }
+    out
+}
+
 /// 校验 `entry_key` 是否合法（允许 ASCII 字母、数字、`-`、`_`，禁止 `/` / `:` / 空白）。
 pub fn is_valid_entry_key(key: &str) -> bool {
     !key.is_empty()

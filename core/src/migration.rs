@@ -346,7 +346,7 @@ fn read_codex_target_config(codex_home: &Path) -> (String, Option<String>) {
     (provider, model)
 }
 
-fn read_models_cache_candidates(codex_home: &Path, target_provider: &str) -> Vec<String> {
+pub(crate) fn read_models_cache_candidates(codex_home: &Path, target_provider: &str) -> Vec<String> {
     let Ok(bytes) = std::fs::read(codex_home.join("models_cache.json")) else {
         return Vec::new();
     };

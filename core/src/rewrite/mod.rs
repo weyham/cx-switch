@@ -157,6 +157,34 @@ impl ModelInfo {
         Self::from_settings(codex_home, &ModelSettings::load(codex_home)?)
     }
 
+    /// 加载模型信息，并在 `default_provider == "halcyon"` 时并入当前已启用入口的聚合模型。
+    pub fn load_with_routes(
+        codex_home: &std::path::Path,
+        halcyon_routes: &[crate::config::Route],
+    ) -> Option<Self> {
+        let mut info = Self::load(codex_home)?;
+        if info.default_provider == "halcyon" {
+            info.merge_available_models(crate::config::enabled_aggregated_model_ids(
+                halcyon_routes,
+            ));
+        }
+        Some(info)
+    }
+
+    /// 将动态可用模型列表并入 `available_models`（去重且忽略空白项）。
+    pub fn merge_available_models<I, S>(&mut self, models: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        for raw in models {
+            let trimmed = raw.into().trim().to_string();
+            if !trimmed.is_empty() {
+                self.available_models.insert(trimmed);
+            }
+        }
+    }
+
     fn from_settings(codex_home: &std::path::Path, settings: &ModelSettings) -> Option<Self> {
         let default_model = settings.model.as_deref()?.trim().to_string();
         let default_provider = settings
@@ -187,11 +215,17 @@ impl ModelInfo {
             }
         }
         available.insert(default_model.clone());
-        Some(Self {
+        let mut info = Self {
             default_model,
             default_provider,
             available_models: available,
-        })
+        };
+        if info.default_provider == "openai" {
+            info.merge_available_models(crate::migration::read_models_cache_candidates(
+                codex_home, "openai",
+            ));
+        }
+        Some(info)
     }
 }
 
@@ -779,6 +813,67 @@ model_catalog_json = "missing.json"
             HashSet::from(["glm-5.3".to_string()]),
             "未显式引用目录时不得隐式绑定 CCS 文件名"
         );
+    }
+
+    #[test]
+    fn model_info_load_with_routes_merges_enabled_aggregated_models_only() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "model_provider = \"halcyon\"\nmodel = \"hcy-kimi/k3\"\n",
+        )
+        .unwrap();
+        let mk_route = |name: &str, enabled: bool, model: &str| crate::config::Route {
+            name: name.to_string(),
+            display_name: name.to_string(),
+            enabled,
+            preset: crate::config::Preset::Generic,
+            upstream: "https://example.invalid/v1".to_string(),
+            models: vec![crate::config::EntryModel {
+                id: model.to_string(),
+                ..Default::default()
+            }],
+            web_search: "note".to_string(),
+            web_search_note_max: 20,
+            balance: None,
+            compat: crate::config::EffectiveCompat::default(),
+        };
+        let routes = vec![
+            mk_route("kimi", true, "k3.2-flash"),
+            mk_route("disabled_ep", false, "legacy-m"),
+        ];
+        let info = ModelInfo::load_with_routes(dir.path(), &routes).unwrap();
+        assert!(info.available_models.contains("hcy-kimi/k3"));
+        assert!(info.available_models.contains("hcy-kimi/k3.2-flash"));
+        assert!(
+            !info.available_models.contains("hcy-disabled_ep/legacy-m"),
+            "停用入口模型不得并入 available_models"
+        );
+    }
+
+    #[test]
+    fn model_info_openai_merges_models_cache_and_unions_with_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "model_provider = \"openai\"\nmodel = \"gpt-5\"\nmodel_catalog_json = \"catalog.json\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("catalog.json"),
+            r#"{"models":[{"slug":"gpt-catalog"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("models_cache.json"),
+            r#"{"models":[{"slug":"gpt-5-mini"},{"slug":"hcy-kimi/should-ignore"}]}"#,
+        )
+        .unwrap();
+        let info = ModelInfo::load(dir.path()).unwrap();
+        assert!(info.available_models.contains("gpt-5"));
+        assert!(info.available_models.contains("gpt-catalog"));
+        assert!(info.available_models.contains("gpt-5-mini"));
+        assert!(!info.available_models.contains("hcy-kimi/should-ignore"));
     }
 
     #[test]

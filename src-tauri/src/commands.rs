@@ -639,9 +639,17 @@ pub fn refresh_balances(app: AppHandle) {
     }
 }
 
-fn load_model_info() -> Result<halcyon_core::rewrite::ModelInfo, String> {
+fn load_model_info_opt(
+    app: &AppHandle,
+    codex_dir: &std::path::Path,
+) -> Option<halcyon_core::rewrite::ModelInfo> {
+    let routes = app.state::<ShimState>().routes.lock().unwrap().clone();
+    halcyon_core::rewrite::ModelInfo::load_with_routes(codex_dir, &routes)
+}
+
+fn load_model_info(app: &AppHandle) -> Result<halcyon_core::rewrite::ModelInfo, String> {
     let codex_dir = halcyon_core::codex_paths::codex_home().ok_or("找不到用户主目录")?;
-    halcyon_core::rewrite::ModelInfo::load(&codex_dir).ok_or_else(|| {
+    load_model_info_opt(app, &codex_dir).ok_or_else(|| {
         "无法读取模型配置（config.toml 缺失或未设置顶层 model）：请先在「设置」页点击「写入桌面版配置」，或在 ~/.codex/config.toml 补充默认模型后重试"
             .to_string()
     })
@@ -794,15 +802,16 @@ pub async fn execute_auto_repair_now(app: AppHandle) -> Result<Value, String> {
 /// 迁移预检只读取单个任务，不派发修复，不请求上游。
 #[tauri::command]
 pub async fn preview_migration(
+    app: AppHandle,
     input: String,
 ) -> Result<halcyon_core::migration::MigrationPreview, String> {
     static PREVIEW: std::sync::Mutex<()> = std::sync::Mutex::new(());
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = PREVIEW.try_lock().map_err(|_| "已有迁移预检正在进行")?;
         let home = crate::auto_repair_loop::codex_home().ok_or("找不到用户主目录")?;
-        let info = load_model_info()?;
+        let info = load_model_info(&app)?;
         let report = halcyon_core::migration::preview(&home, &input, &info)?;
-        let latest = load_model_info()?;
+        let latest = load_model_info(&app)?;
         if info.default_provider != latest.default_provider
             || info.default_model != latest.default_model
         {
@@ -818,18 +827,25 @@ pub async fn preview_migration(
 /// `include_archived` 开启时一并只读扫描 `archived_sessions`（归档任务不可自动修复）。
 #[tauri::command]
 pub async fn scan_unified(
+    app: AppHandle,
     input: Option<String>,
     include_archived: Option<bool>,
 ) -> Result<Value, String> {
     // 需遍历会话目录并流式读取 `.jsonl` / `.jsonl.zst` 元数据，放到阻塞线程池避免阻塞主线程。
     let include_archived = include_archived.unwrap_or(false);
-    tauri::async_runtime::spawn_blocking(move || scan_unified_blocking(input, include_archived))
-        .await
-        .map_err(|e| format!("扫描失败：{e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        scan_unified_blocking(&app, input, include_archived)
+    })
+    .await
+    .map_err(|e| format!("扫描失败：{e}"))?
 }
 
-fn scan_unified_blocking(input: Option<String>, include_archived: bool) -> Result<Value, String> {
-    let info = load_model_info()?;
+fn scan_unified_blocking(
+    app: &AppHandle,
+    input: Option<String>,
+    include_archived: bool,
+) -> Result<Value, String> {
+    let info = load_model_info(app)?;
     let sessions = codex_sessions_root()?;
     let home = crate::auto_repair_loop::codex_home().ok_or("找不到用户主目录")?;
     let tasks = match input.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -875,7 +891,7 @@ pub async fn enqueue_unified_repairs(
 }
 
 fn enqueue_unified_blocking(app: &AppHandle, thread_ids: Vec<String>) -> Result<usize, String> {
-    let info = load_model_info()?;
+    let info = load_model_info(app)?;
     let sessions = codex_sessions_root()?;
     let home = crate::auto_repair_loop::codex_home().ok_or("找不到用户主目录")?;
     if halcyon_core::migration::has_pending_migration(&home) {
@@ -883,7 +899,7 @@ fn enqueue_unified_blocking(app: &AppHandle, thread_ids: Vec<String>) -> Result<
     }
     let ids = thread_ids.into_iter().collect();
     let selected = halcyon_core::unified_scan::scan_selected(&home, &sessions, &info, Some(&ids));
-    let latest = load_model_info()?;
+    let latest = load_model_info(app)?;
     if info.default_provider != latest.default_provider
         || info.default_model != latest.default_model
     {
@@ -1014,6 +1030,7 @@ pub async fn cleanup_repair_backups(
 /// 列出 Codex 任务中心的任务摘要（纯只读），并下发已登记提供商清单与当前活跃提供商/模型。
 #[tauri::command]
 pub async fn list_codex_tasks(
+    app: AppHandle,
     filter: Option<halcyon_core::task_center::TaskFilter>,
 ) -> Result<Value, String> {
     let home = crate::auto_repair_loop::codex_home()
@@ -1021,7 +1038,7 @@ pub async fn list_codex_tasks(
     let f = filter.unwrap_or_default();
     let (tasks, default_provider, default_model, registered_providers) =
         tauri::async_runtime::spawn_blocking(move || {
-            let info = halcyon_core::rewrite::ModelInfo::load(&home);
+            let info = load_model_info_opt(&app, &home);
             let tasks = halcyon_core::task_center::list_tasks(&home, info.as_ref(), &f);
             let (dp, dm, reg) = halcyon_core::migration::list_registered_providers(&home);
             (tasks, dp, dm, reg)
@@ -1040,11 +1057,11 @@ pub async fn list_codex_tasks(
 
 /// 获取单个 Codex 任务的只读详情（分片明细、失效目录、血缘断链与回放错误）。
 #[tauri::command]
-pub async fn get_codex_task_detail(thread_id: String) -> Result<Value, String> {
+pub async fn get_codex_task_detail(app: AppHandle, thread_id: String) -> Result<Value, String> {
     let home = crate::auto_repair_loop::codex_home()
         .ok_or_else(|| "找不到用户主目录，无法读取任务详情".to_string())?;
     let detail = tauri::async_runtime::spawn_blocking(move || {
-        let info = halcyon_core::rewrite::ModelInfo::load(&home);
+        let info = load_model_info_opt(&app, &home);
         halcyon_core::task_center::get_task_detail(&home, info.as_ref(), &thread_id)
     })
     .await
@@ -1234,11 +1251,11 @@ pub async fn manage_codex_tasks(
 
 /// 打开指定任务的工作目录（不存在时回退至其会话分片所在目录）。不接受前端任意路径。
 #[tauri::command]
-pub async fn open_task_folder(thread_id: String) -> Result<Value, String> {
+pub async fn open_task_folder(app: AppHandle, thread_id: String) -> Result<Value, String> {
     let home =
         crate::auto_repair_loop::codex_home().ok_or_else(|| "找不到用户主目录".to_string())?;
     let target_dir = tauri::async_runtime::spawn_blocking(move || {
-        let info = halcyon_core::rewrite::ModelInfo::load(&home);
+        let info = load_model_info_opt(&app, &home);
         let detail = halcyon_core::task_center::get_task_detail(&home, info.as_ref(), &thread_id)?;
         if let Some(cwd) = detail.summary.cwd.as_deref() {
             let p = std::path::Path::new(cwd);
@@ -1272,6 +1289,7 @@ pub async fn open_task_folder(thread_id: String) -> Result<Value, String> {
 /// 导出脱敏任务报告（弹原生保存对话框，仅写元数据与诊断标志）。
 #[tauri::command]
 pub async fn export_tasks_report(
+    app: AppHandle,
     format: String,
     filter: Option<halcyon_core::task_center::TaskFilter>,
 ) -> Result<Option<String>, String> {
@@ -1283,7 +1301,7 @@ pub async fn export_tasks_report(
         crate::auto_repair_loop::codex_home().ok_or_else(|| "找不到用户主目录".to_string())?;
     let f = filter.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
-        let info = halcyon_core::rewrite::ModelInfo::load(&home);
+        let info = load_model_info_opt(&app, &home);
         let tasks = halcyon_core::task_center::list_tasks(&home, info.as_ref(), &f);
         let (default_name, filter_label, contents) = if fmt == "json" {
             (
