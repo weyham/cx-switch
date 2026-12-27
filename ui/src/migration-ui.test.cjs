@@ -481,3 +481,107 @@ test('更改提供商弹窗按提供商分组并显示用户命名（不含 hcy-
         moduleCache.delete(modalPath);
     }
 });
+
+test('修复与更改结果弹窗展示完整原因、默认筛选失败并支持切换与关闭', () => {
+    const modalPath = path.resolve(path.join(__dirname, 'components/RepairResultModal.tsx'));
+    const savedReact = mocks.react;
+    const renderModal = (summary, overrideFilter, handlers = {}) => {
+        const captured = { buttons: [] };
+        let usedFilter = null;
+        let stateIdx = 0;
+        mocks.react = {
+            ...savedReact,
+            useState: (init) => {
+                const val = typeof init === 'function' ? init() : init;
+                if (stateIdx === 0) {
+                    usedFilter = overrideFilter ?? val;
+                    stateIdx++;
+                    return [usedFilter, () => {}];
+                }
+                stateIdx++;
+                return [val, () => {}];
+            },
+            useRef: (init) => ({ current: init }),
+            useEffect: () => {},
+        };
+        moduleCache.delete(modalPath);
+        const modal = loadTsModule(modalPath);
+        const tree = modal.default({
+            summary,
+            onClose: handlers.onClose ?? (() => {}),
+            onOpenLog: handlers.onOpenLog ?? (() => {}),
+        });
+        const collectButtons = (el) => {
+            if (!el || typeof el !== 'object') return;
+            if (Array.isArray(el)) { el.forEach(collectButtons); return; }
+            if (el.type === 'button') captured.buttons.push(el);
+            collectButtons(el.props?.children);
+        };
+        collectButtons(tree);
+        return { html: ssr(tree), buttons: captured.buttons, usedFilter };
+    };
+    try {
+        let closed = 0;
+        let openedLog = 0;
+        const mixed = {
+            done: 1,
+            failed: 1,
+            skipped: 3,
+            remaining: 2,
+            elapsedMs: 5400,
+            paused: true,
+            items: [
+                { threadId: 't-ok', title: '任务A', project: 'demo', outcome: 'done', details: ['模型：已切换'] },
+                { threadId: 't-err', title: '任务B', project: 'demo', outcome: 'failed', details: ['错误：目标不兼容'] },
+                { threadId: 't-s1', title: '任务C', project: null, outcome: 'skipped', phase: 'enqueue', details: ['原因一'] },
+                { threadId: 't-s2', title: '任务D', project: null, outcome: 'skipped', phase: 'enqueue', details: ['原因二'] },
+                { threadId: 't-s3', title: '任务E', project: null, outcome: 'skipped', details: ['原因三'] },
+            ],
+        };
+        const r1 = renderModal(mixed, undefined, {
+            onClose: () => { closed++; },
+            onOpenLog: () => { openedLog++; },
+        });
+        assert.equal(r1.usedFilter, 'failed');
+        assert.match(r1.html, /成功 1/);
+        assert.match(r1.html, /失败 1/);
+        assert.match(r1.html, /跳过 3/);
+        assert.match(r1.html, /待执行 2/);
+        assert.match(r1.html, /5\.4s/);
+        assert.match(r1.html, /剩余 2 项待执行/);
+        assert.match(r1.html, /错误：目标不兼容/);
+        assert.doesNotMatch(r1.html, /任务A/);
+
+        const logBtn = r1.buttons.find((b) => [].concat(b.props.children).join('').includes('查看修复记录'));
+        assert.ok(logBtn);
+        logBtn.props.onClick();
+        assert.equal(openedLog, 1);
+        assert.equal(closed, 1);
+
+        const skipOnly = {
+            title: '未能入队',
+            done: 0,
+            failed: 0,
+            skipped: 4,
+            remaining: 0,
+            elapsedMs: 0,
+            paused: false,
+            items: [
+                { threadId: 's1', title: '跳过1', project: null, outcome: 'skipped', phase: 'enqueue', details: ['完整原因一'] },
+                { threadId: 's2', title: '跳过2', project: null, outcome: 'skipped', phase: 'enqueue', details: ['完整原因二'] },
+                { threadId: 's3', title: '跳过3', project: null, outcome: 'skipped', phase: 'enqueue', details: ['完整原因三'] },
+                { threadId: 's4', title: '跳过4', project: null, outcome: 'skipped', phase: 'enqueue', details: ['完整原因四'] },
+            ],
+        };
+        const r2 = renderModal(skipOnly);
+        assert.equal(r2.usedFilter, 'all');
+        assert.match(r2.html, /未能入队/);
+        assert.match(r2.html, /入队跳过/);
+        for (const reason of ['完整原因一', '完整原因二', '完整原因三', '完整原因四']) {
+            assert.match(r2.html, new RegExp(reason));
+        }
+    } finally {
+        mocks.react = savedReact;
+        moduleCache.delete(modalPath);
+    }
+});

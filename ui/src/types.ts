@@ -306,6 +306,26 @@ export interface ProviderChangeReport {
   skipped: ProviderChangeSkip[];
 }
 
+export interface BatchRepairEntry {
+  threadId: string;
+  title: string | null;
+  project: string | null;
+  outcome: "done" | "failed" | "skipped";
+  details: string[];
+  phase?: "execute" | "enqueue";
+}
+
+export interface BatchRepairSummary {
+  done: number;
+  failed: number;
+  skipped: number;
+  remaining: number;
+  elapsedMs: number;
+  paused: boolean;
+  items: BatchRepairEntry[];
+  title?: string;
+}
+
 export interface BatchItemOutcome {
   threadId: string;
   status: "done" | "failed" | "aborted";

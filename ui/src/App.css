@@ -924,3 +924,50 @@ button.danger-btn:hover:not(:disabled) { background: #e04a3a; border-color: #e04
 .cp-provider-name { font-size: 13px; font-weight: 600; }
 .cp-provider-id { font-family: Consolas, monospace; font-size: 11px; color: #9a9aa5; margin-right: auto; }
 .cp-model-input { width: 100%; }
+
+/* 统一修复与更改结果弹窗 */
+.repair-result-modal { width: 620px; max-width: 92vw; }
+.rr-subtitle { margin: 4px 0 0; }
+.rr-summary { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.rr-tabs { display: inline-flex; gap: 4px; background: #1a1b20; border: 1px solid #32343e; border-radius: 8px; padding: 3px; margin-bottom: 10px; }
+.rr-list {
+  max-height: 360px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 14px;
+  padding-right: 4px;
+}
+.rr-item {
+  background: #1a1b20;
+  border: 1px solid #32343e;
+  border-radius: 8px;
+  padding: 9px 11px;
+}
+.rr-item-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.rr-item-title { font-size: 13px; font-weight: 600; color: #e6e6ea; word-break: break-word; }
+.rr-item-badges { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.rr-details { margin: 6px 0 0; padding-left: 16px; font-size: 12px; color: #b5b7c2; display: flex; flex-direction: column; gap: 3px; word-break: break-word; }
+.rr-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.rr-badge-ok { background: rgba(46, 160, 67, 0.16); color: #56d364; border: 1px solid rgba(46, 160, 67, 0.35); }
+.rr-badge-err { background: rgba(248, 81, 73, 0.16); color: #ff7b72; border: 1px solid rgba(248, 81, 73, 0.35); }
+.rr-badge-skip { background: rgba(210, 153, 34, 0.16); color: #e3b341; border: 1px solid rgba(210, 153, 34, 0.35); }
+.rr-badge-pending { background: rgba(79, 140, 255, 0.14); color: #79b8ff; border: 1px solid rgba(79, 140, 255, 0.35); }
+.rr-phase-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: #b5b7c2;
+  background: #272933;
+  border: 1px solid #3c3f4c;
+}

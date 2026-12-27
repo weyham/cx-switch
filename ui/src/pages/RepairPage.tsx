@@ -468,6 +468,9 @@ export default function RepairPage({
   compatCopied,
   onRunCompatCheck,
   onCopyCompatSummary,
+  batchRefreshSeq = 0,
+  lastBatchThreadIds,
+  onProviderChangeReport,
 }: {
   autoQueue: AutoQueueState | null;
   autoQueueError: string | null;
@@ -507,6 +510,9 @@ export default function RepairPage({
   compatCopied: boolean;
   onRunCompatCheck: () => void;
   onCopyCompatSummary: () => void;
+  batchRefreshSeq?: number;
+  lastBatchThreadIds?: string[];
+  onProviderChangeReport?: (report: ProviderChangeReport) => void;
 }) {
   const codexRunning = autoQueue?.codex_running ?? false;
   const queueItems = autoQueue?.queue?.items ?? [];
@@ -534,6 +540,8 @@ export default function RepairPage({
   const [showQueuePanel, setShowQueuePanel] = useState(true);
   const [showBackupPanel, setShowBackupPanel] = useState(false);
   const selectAllRef = useRef<HTMLInputElement>(null);
+  const prevExecutingRef = useRef(false);
+  const lastRefreshSeqRef = useRef(0);
 
   // ---------- 任务详情抽屉 ----------
   const [detailOpenId, setDetailOpenId] = useState<string | null>(null);
@@ -574,7 +582,7 @@ export default function RepairPage({
     void loadInventory();
   }, [loadInventory, setIncludeArchived, viewTab]);
 
-  const openDetail = async (threadId: string) => {
+  const openDetail = useCallback(async (threadId: string) => {
     setDetailOpenId(threadId);
     setDetailLoading(true);
     setDetailError(null);
@@ -587,7 +595,26 @@ export default function RepairPage({
     } finally {
       setDetailLoading(false);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    const isExecuting = Boolean(autoQueue?.executing);
+    const finishedByEvent = batchRefreshSeq > lastRefreshSeqRef.current;
+    const finishedByFlag = prevExecutingRef.current && !isExecuting;
+    prevExecutingRef.current = isExecuting;
+    if (finishedByEvent || finishedByFlag) {
+      lastRefreshSeqRef.current = batchRefreshSeq;
+      void loadInventory();
+      if (
+        detailOpenId &&
+        (!lastBatchThreadIds ||
+          lastBatchThreadIds.length === 0 ||
+          lastBatchThreadIds.includes(detailOpenId))
+      ) {
+        void openDetail(detailOpenId);
+      }
+    }
+  }, [autoQueue?.executing, batchRefreshSeq, detailOpenId, lastBatchThreadIds, loadInventory, openDetail]);
 
   const runManageAction = async (
     action: "archive" | "unarchive" | "delete" | "rename",
@@ -1342,9 +1369,10 @@ export default function RepairPage({
           onClose={() => setChangeProviderIds(null)}
           onSuccess={(report: ProviderChangeReport, tp: string) => {
             setChangeProviderIds(null);
+            onProviderChangeReport?.(report);
             const skipNote =
               report.skipped.length > 0
-                ? `（跳过 ${report.skipped.length} 项：${report.skipped.slice(0, 2).map((s) => s.reason).join("；")}）`
+                ? `（跳过 ${report.skipped.length} 项，详情见结果弹窗）`
                 : "";
             setBatchMessage({
               kind: report.enqueued > 0 ? "ok" : "err",

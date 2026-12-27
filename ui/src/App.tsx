@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import UsageDialog from "./UsageDialog";
+import RepairResultModal from "./components/RepairResultModal";
 import UsagePage from "./pages/UsagePage";
 import RepairLogPage from "./pages/RepairLogPage";
 import RepairPage from "./pages/RepairPage";
@@ -18,12 +19,16 @@ import {
   type AppInfo,
   type AutoQueueState,
   type AutoRepairResult,
+  type BatchRepairEntry,
+  type BatchRepairSummary,
   type CompatReport,
   type EntryRow,
   type MigrationConfirmation,
   type MigrationPreview,
   type Page,
   type PreviewState,
+  type ProviderChangeReport,
+  type ProviderChangeSkip,
   type RepairProgress,
   type RepairRecord,
   type RouteBalance,
@@ -82,6 +87,10 @@ export default function App() {
   const [unifiedScannedAt, setUnifiedScannedAt] = useState<string | null>(null);
   const [autoQueue, setAutoQueue] = useState<AutoQueueState | null>(null);
   const [autoQueueError, setAutoQueueError] = useState<string | null>(null);
+  const [batchSummary, setBatchSummary] = useState<BatchRepairSummary | null>(null);
+  const [batchRefreshSeq, setBatchRefreshSeq] = useState(0);
+  const [lastBatchThreadIds, setLastBatchThreadIds] = useState<string[]>([]);
+  const pendingEnqueueSkipsRef = useRef<ProviderChangeSkip[]>([]);
   const [repairLog, setRepairLog] = useState<RepairRecord[] | null>(null);
   const [repairLogQuery, setRepairLogQuery] = useState("");
   const [defaultModel, setDefaultModel] = useState<string | null>(null);
@@ -468,9 +477,62 @@ export default function App() {
     }
   }, [appInfo]);
 
+  const handleProviderChangeReport = useCallback((report: ProviderChangeReport) => {
+    if (report.enqueued === 0 && report.skipped.length > 0) {
+      pendingEnqueueSkipsRef.current = [];
+      const skipItems: BatchRepairEntry[] = report.skipped.map((s) => ({
+        threadId: s.threadId,
+        title: s.title ?? null,
+        project: null,
+        outcome: "skipped",
+        phase: "enqueue",
+        details: [s.reason],
+      }));
+      setBatchSummary({
+        title: "未能入队",
+        done: 0,
+        failed: 0,
+        skipped: skipItems.length,
+        remaining: 0,
+        elapsedMs: 0,
+        paused: false,
+        items: skipItems,
+      });
+    } else if (report.enqueued > 0 && report.skipped.length > 0) {
+      pendingEnqueueSkipsRef.current = report.skipped;
+    } else {
+      pendingEnqueueSkipsRef.current = [];
+    }
+  }, []);
+
   useEffect(() => {
     void refreshAutoQueue();
     const unlisten = listen("auto-repair-changed", () => void refreshAutoQueue());
+    const unlistenBatch = listen<BatchRepairSummary>("auto-repair-batch-finished", ({ payload }) => {
+      if (!payload) return;
+      const stashedSkips = pendingEnqueueSkipsRef.current;
+      pendingEnqueueSkipsRef.current = [];
+      const enqueueSkipEntries: BatchRepairEntry[] = stashedSkips.map((s) => ({
+        threadId: s.threadId,
+        title: s.title ?? null,
+        project: null,
+        outcome: "skipped",
+        phase: "enqueue",
+        details: [s.reason],
+      }));
+      const mergedItems = [...(payload.items ?? []), ...enqueueSkipEntries];
+      const merged: BatchRepairSummary = {
+        ...payload,
+        skipped: (payload.skipped ?? 0) + enqueueSkipEntries.length,
+        items: mergedItems,
+      };
+      setLastBatchThreadIds((payload.items ?? []).map((i) => i.threadId));
+      setBatchRefreshSeq((seq) => seq + 1);
+      if (mergedItems.length > 0 || merged.paused) {
+        setBatchSummary(merged);
+      }
+      void refreshAutoQueue();
+    });
     const unlistenProgress = listen<RepairProgress>("auto-repair-progress", ({ payload }) => {
       setRepairResult(null);
       setRepairProgress(payload);
@@ -499,6 +561,8 @@ export default function App() {
       setUnifiedError(null);
       setUnifiedScannedAt(null);
       setRepairResult(null);
+      setBatchSummary(null);
+      pendingEnqueueSkipsRef.current = [];
       changeRepairInput("");
     });
     const unlistenUpdate = listen("update-availability", () => {
@@ -523,6 +587,7 @@ export default function App() {
     return () => {
       clearInterval(timer);
       void unlisten.then((f) => f());
+      void unlistenBatch.then((f) => f());
       void unlistenProgress.then((f) => f());
       void unlistenHidden.then((f) => f());
       void unlistenUpdate.then((f) => f());
@@ -700,6 +765,9 @@ export default function App() {
             compatCopied={compatCopied}
             onRunCompatCheck={runCompatCheck}
             onCopyCompatSummary={copyCompatSummary}
+            batchRefreshSeq={batchRefreshSeq}
+            lastBatchThreadIds={lastBatchThreadIds}
+            onProviderChangeReport={handleProviderChangeReport}
           />
         )}
         {page === "settings" && (
@@ -738,6 +806,16 @@ export default function App() {
           />
         )}
       </main>
+      {batchSummary && (
+        <RepairResultModal
+          summary={batchSummary}
+          onClose={() => setBatchSummary(null)}
+          onOpenLog={() => {
+            setBatchSummary(null);
+            setPage("log");
+          }}
+        />
+      )}
       {usageEdit !== null && rows[usageEdit] && (
         <UsageDialog
           routeName={rows[usageEdit].key.trim() || `入口 ${usageEdit + 1}`}
