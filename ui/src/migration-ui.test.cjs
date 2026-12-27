@@ -307,7 +307,7 @@ test('提供商迁移确认、队列、预检和历史', async (context) => {
     context.diagnostic('通过空入队结果检查');
     await setQueue([{ threadId: 'queued', status: 'pending', migrationFrom: 'custom' }]);
     assert.match(html, /含 1 个提供商迁移/);
-    assert.match(html, /修改提供商：custom → openai/);
+    assert.match(html, /更改提供商：custom → openai/);
     assert.equal(button('执行队列').disabled, true);
     await button('取消').onClick();
     await tick();
@@ -433,4 +433,51 @@ test('toEntryRows 与 toConfig 严格保留 entry_order 并去重容错', () => 
     assert.deepEqual(saved.entry_order, ['beta', 'gamma', 'alpha']);
     const exported = JSON.parse(types.exportRoutesPayload(reordered));
     assert.deepEqual(exported.entry_order, ['beta', 'gamma', 'alpha']);
+});
+
+test('更改提供商弹窗按提供商分组并显示用户命名（不含 hcy- 前缀）', () => {
+    const modalPath = path.resolve(path.join(__dirname, 'components/ChangeProviderModal.tsx'));
+    const savedReact = mocks.react;
+    const states = ['halcyon', {
+        targetProvider: 'halcyon',
+        defaultModel: 'hcy-k1/m1',
+        candidateModels: ['hcy-k1/m1', 'hcy-k1/m2', 'hcy-z1/g1'],
+        candidateModelOptions: [
+            { id: 'hcy-k1/m1', displayName: '主力模型', group: 'Kimi 主力', realModel: 'm1' },
+            { id: 'hcy-k1/m2', displayName: 'm2', group: 'Kimi 主力', realModel: 'm2' },
+            { id: 'hcy-z1/g1', displayName: 'g1', group: 'z1', realModel: 'g1' },
+        ],
+        missingKeyWarning: null,
+        sourceNote: '',
+    }, 'hcy-k1/m1', false, false, null];
+    let idx = 0;
+    mocks.react = {
+        ...savedReact,
+        useState: (init) => [idx < states.length ? states[idx++] : (typeof init === 'function' ? init() : init), () => {}],
+        useRef: (init) => ({ current: init }),
+        useEffect: () => {},
+    };
+    moduleCache.delete(modalPath);
+    try {
+        const modal = loadTsModule(modalPath);
+        const rendered = ssr(modal.default({
+            tasks: [{ threadId: 't1', modelProvider: 'halcyon' }],
+            registeredProviders: [{ id: 'halcyon', name: 'Codex Switch', isActive: true }],
+            defaultProvider: 'halcyon',
+            codexRunning: false,
+            onClose: () => {},
+            onSuccess: () => {},
+        }));
+        assert.match(rendered, /更改提供商（1 个任务）/);
+        assert.match(rendered, /<optgroup label="Kimi 主力">/);
+        assert.match(rendered, /<optgroup label="z1">/);
+        assert.match(rendered, /<option value="hcy-k1\/m1"[^>]*>主力模型<\/option>/);
+        assert.match(rendered, /<option value="hcy-k1\/m2"[^>]*>m2<\/option>/);
+        assert.match(rendered, /<option value="hcy-z1\/g1"[^>]*>g1<\/option>/);
+        assert.doesNotMatch(rendered, /<option[^>]*>hcy-/);
+        assert.match(rendered, /也支持在同一提供商下切换模型/);
+    } finally {
+        mocks.react = savedReact;
+        moduleCache.delete(modalPath);
+    }
 });

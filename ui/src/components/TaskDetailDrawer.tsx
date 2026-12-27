@@ -233,7 +233,7 @@ export default function TaskDetailDrawer({
                   title={s.archived ? "已归档任务请先取消归档" : undefined}
                   onClick={() => onOpenChangeProvider(s.threadId)}
                 >
-                  修改提供商
+                  更改提供商
                 </button>
                 <button disabled={actionBusy} onClick={() => onScanSingle(s.threadId)}>
                   诊断此任务

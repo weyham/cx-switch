@@ -1117,7 +1117,7 @@ pub async fn get_migration_target_options(
     serde_json::to_value(opts).map_err(|e| e.to_string())
 }
 
-/// 独立「修改提供商」入队命令：允许将所选任务切换至 Codex 已登记的任意提供商
+/// 独立「更改提供商」入队命令：允许将所选任务切换至 Codex 已登记的任意提供商
 /// （不要求等于 `config.toml` 当前全局活跃提供商），Codex 退出后串行执行。
 #[tauri::command]
 pub async fn enqueue_provider_change(
@@ -1131,7 +1131,7 @@ pub async fn enqueue_provider_change(
         return Err("请至少选择一个任务".to_string());
     }
     let home = crate::auto_repair_loop::codex_home()
-        .ok_or_else(|| "找不到用户主目录，无法修改提供商".to_string())?;
+        .ok_or_else(|| "找不到用户主目录，无法更改提供商".to_string())?;
     let state = app.state::<ShimState>();
     if *state.auto_repair_executing.lock().unwrap() {
         return Err("正在执行修复队列，请等待本轮结束".to_string());
@@ -1147,7 +1147,7 @@ pub async fn enqueue_provider_change(
         Ok::<_, String>((ar, r))
     })
     .await
-    .map_err(|e| format!("修改提供商入队异常：{e}"))??;
+    .map_err(|e| format!("更改提供商入队异常：{e}"))??;
     let (updated_ar, summary) = report;
     let mut reason_counts: std::collections::BTreeMap<&str, usize> =
         std::collections::BTreeMap::new();
@@ -1164,7 +1164,7 @@ pub async fn enqueue_provider_change(
             .join(", ")
     };
     log::info!(
-        "修改提供商入队完成：enqueued={} skipped={} reasons=[{}]",
+        "更改提供商入队完成：enqueued={} skipped={} reasons=[{}]",
         summary.enqueued,
         summary.skipped.len(),
         skipped_summary

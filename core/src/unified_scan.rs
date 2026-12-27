@@ -62,7 +62,7 @@ pub struct LineageBreak {
 }
 
 impl UnifiedTask {
-    /// 仅统计真正的待修复问题；跨提供商差异不再视为任务故障，交由独立「修改提供商」处理。
+    /// 仅统计真正的待修复问题；跨提供商差异不再视为任务故障，交由独立「更改提供商」处理。
     pub fn has_issues(&self) -> bool {
         self.model_mismatch.is_some()
             || !self.stale_roots.is_empty()

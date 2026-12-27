@@ -1588,7 +1588,7 @@ mod tests {
         )
         .unwrap();
         let target = ModelInfo::load(home).unwrap();
-        // 提供商差异不再视为待修复项；独立「修改提供商」通过 enqueue_provider_change 入队。
+        // 提供商差异不再视为待修复项；独立「更改提供商」通过 enqueue_provider_change 入队。
         let tasks = crate::unified_scan::scan_all(home, &sessions, &target);
         assert!(tasks.is_empty(), "纯提供商差异不应混入修复扫描: {tasks:?}");
         let report = queue

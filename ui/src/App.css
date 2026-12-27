@@ -901,7 +901,7 @@ button.danger-btn:hover:not(:disabled) { background: #e04a3a; border-color: #e04
 .drawer-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .drawer-actions button { padding: 5px 10px; font-size: 12px; }
 
-/* 修改提供商弹窗 */
+/* 更改提供商弹窗 */
 .change-provider-modal { width: 520px; }
 .cp-legacy-note { margin-bottom: 10px; padding: 6px 10px; border-radius: 6px; background: #23242c; border: 1px solid #353742; }
 .cp-section { margin-bottom: 12px; }
