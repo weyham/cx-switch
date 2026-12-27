@@ -346,14 +346,11 @@ pub fn sync_codex_desktop_config(
     write_config_toml: bool,
     default_model: Option<String>,
 ) -> Result<Value, String> {
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(std::path::PathBuf::from)
-        .ok_or("找不到用户主目录")?;
+    let codex_dir = halcyon_core::codex_paths::codex_home().ok_or("找不到用户主目录")?;
     let (raw, _) = config::load_default();
     let resolved = config::ResolvedConfig::try_from(raw).map_err(|e| e.to_string())?;
     let result = halcyon_core::codex_integration::apply_codex_desktop_config(
-        &home.join(".codex"),
+        &codex_dir,
         &resolved,
         default_model.as_deref(),
         write_config_toml,
@@ -643,22 +640,16 @@ pub fn refresh_balances(app: AppHandle) {
 }
 
 fn load_model_info() -> Result<halcyon_core::rewrite::ModelInfo, String> {
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(std::path::PathBuf::from)
-        .ok_or("找不到用户主目录")?;
-    halcyon_core::rewrite::ModelInfo::load(&home.join(".codex")).ok_or_else(|| {
+    let codex_dir = halcyon_core::codex_paths::codex_home().ok_or("找不到用户主目录")?;
+    halcyon_core::rewrite::ModelInfo::load(&codex_dir).ok_or_else(|| {
         "无法读取模型配置（config.toml 缺失或未设置顶层 model）：请先在「设置」页点击「写入桌面版配置」，或在 ~/.codex/config.toml 补充默认模型后重试"
             .to_string()
     })
 }
 
 fn codex_sessions_root() -> Result<std::path::PathBuf, String> {
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(std::path::PathBuf::from)
-        .ok_or("找不到用户主目录")?;
-    let root = home.join(".codex").join("sessions");
+    let codex_dir = halcyon_core::codex_paths::codex_home().ok_or("找不到用户主目录")?;
+    let root = halcyon_core::codex_paths::sessions_dir(&codex_dir);
     if !root.is_dir() {
         return Err(format!("sessions 目录不存在：{}", root.display()));
     }

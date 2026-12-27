@@ -174,7 +174,7 @@ pub fn scan_selected_with_options(
     let mut links: Vec<(String, String, u64, String)> = Vec::new(); // (thread_id, parent_ref, offset, shard_name)
     let mut stack = vec![(sessions_root.to_path_buf(), false)];
     if include_archived {
-        let archived_root = codex_home.join("archived_sessions");
+        let archived_root = crate::codex_paths::archived_sessions_dir(codex_home);
         if archived_root.is_dir() {
             stack.push((archived_root, true));
         }
@@ -284,7 +284,9 @@ pub fn scan_selected_with_options(
             archived: entry.archived,
             stale_roots: entry.stale_roots,
             lineage_breaks: entry.lineage_breaks,
-            oversized_images: entry.oversized_images.saturating_sub(5),
+            oversized_images: entry
+                .oversized_images
+                .saturating_sub(crate::config::DEFAULT_IMAGE_SLIM_KEEP_RECENT),
         })
         .filter(UnifiedTask::has_issues)
         .collect();

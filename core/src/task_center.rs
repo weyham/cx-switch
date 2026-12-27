@@ -24,7 +24,7 @@ use crate::repair::{
 };
 use crate::rewrite::ModelInfo;
 
-const MAX_SCAN_DECODED_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_SCAN_DECODED_BYTES: u64 = crate::codex_paths::MAX_SHARD_BYTES;
 
 /// 任务中心列表过滤参数。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -249,7 +249,7 @@ fn scan_shard_metadata(path: &Path, in_archived_dir: bool) -> Option<ScannedShar
     let file = std::fs::File::open(path).ok()?;
     let stream: Box<dyn Read> = if compressed {
         let mut decoder = zstd::stream::read::Decoder::new(file).ok()?;
-        let _ = decoder.window_log_max(26);
+        let _ = decoder.window_log_max(crate::codex_paths::ZSTD_WINDOW_LOG_MAX);
         Box::new(decoder.take(MAX_SCAN_DECODED_BYTES))
     } else {
         Box::new(file)
@@ -357,11 +357,11 @@ fn scan_shard_metadata(path: &Path, in_archived_dir: bool) -> Option<ScannedShar
 fn collect_all_shards(codex_home: &Path) -> Vec<ScannedShard> {
     let mut shards = Vec::new();
     let mut stack = Vec::new();
-    let sessions_root = codex_home.join("sessions");
+    let sessions_root = crate::codex_paths::sessions_dir(codex_home);
     if sessions_root.is_dir() {
         stack.push((sessions_root, false));
     }
-    let archived_root = codex_home.join("archived_sessions");
+    let archived_root = crate::codex_paths::archived_sessions_dir(codex_home);
     if archived_root.is_dir() {
         stack.push((archived_root, true));
     }
@@ -446,7 +446,7 @@ struct BuiltTask {
 }
 
 fn build_inventory(codex_home: &Path, info: Option<&ModelInfo>) -> Vec<BuiltTask> {
-    let sessions_root = codex_home.join("sessions");
+    let sessions_root = crate::codex_paths::sessions_dir(codex_home);
     let display = load_display_index(&sessions_root);
     let (db_rows, migration_schema, project_names) = load_db_threads(&sessions_root);
     let shards = collect_all_shards(codex_home);
@@ -553,7 +553,7 @@ fn scan_ancestor_checkpoint_complex(
     let file = std::fs::File::open(path).map_err(|_| ())?;
     let stream: Box<dyn Read> = if is_compressed_shard(path) {
         let mut decoder = zstd::stream::read::Decoder::new(file).map_err(|_| ())?;
-        let _ = decoder.window_log_max(26);
+        let _ = decoder.window_log_max(crate::codex_paths::ZSTD_WINDOW_LOG_MAX);
         Box::new(decoder.take(MAX_SCAN_DECODED_BYTES))
     } else {
         Box::new(file)
@@ -662,7 +662,8 @@ fn build_one_task(
     let total_bytes: u64 = owned_shards.iter().map(|s| s.bytes).sum();
     let shard_count = owned_shards.len();
     let raw_oversized: usize = owned_shards.iter().map(|s| s.oversized_images).sum();
-    let oversized_images = raw_oversized.saturating_sub(5);
+    let oversized_images =
+        raw_oversized.saturating_sub(crate::config::DEFAULT_IMAGE_SLIM_KEEP_RECENT);
 
     let rollout_path = db_row.as_ref().and_then(|r| r.rollout_path.clone());
     let active_shard = rollout_path
@@ -1045,13 +1046,10 @@ pub fn backup_thread_shards(
     if shard_paths.is_empty() {
         return Err("未找到可备份的会话分片文件，已中止删除".to_string());
     }
-    let allowed_roots: Vec<PathBuf> = [
-        codex_home.join("sessions"),
-        codex_home.join("archived_sessions"),
-    ]
-    .into_iter()
-    .filter_map(|r| r.canonicalize().ok())
-    .collect();
+    let allowed_roots: Vec<PathBuf> = crate::codex_paths::all_sessions_dirs(codex_home)
+        .into_iter()
+        .filter_map(|r| r.canonicalize().ok())
+        .collect();
     if allowed_roots.is_empty() {
         return Err("会话目录不存在，无法校验并备份分片".to_string());
     }
@@ -1068,9 +1066,8 @@ pub fn backup_thread_shards(
     }
 
     let stamp = jiff::Zoned::now().strftime("%Y%m%d-%H%M%S").to_string();
-    let backup_dir = data_dir
-        .join("deleted-backups")
-        .join(format!("{stamp}-{thread_id}"));
+    let backup_dir =
+        crate::codex_paths::deleted_backups_dir(data_dir).join(format!("{stamp}-{thread_id}"));
     std::fs::create_dir_all(&backup_dir).map_err(|e| format!("创建备份目录失败：{e}"))?;
 
     let mut manifest_files = Vec::with_capacity(verified_sources.len());

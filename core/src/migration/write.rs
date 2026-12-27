@@ -23,7 +23,7 @@ const SETTINGS: &str = "任务索引与活动设置不一致或格式未知";
 const BACKUP_ERROR: &str = "无法创建或验证一致的相邻备份";
 const GUARD_ERROR: &str = "迁移条件已改变，操作中止";
 const PENDING: &str = "发现未完成的任务迁移，请使用相邻备份核对恢复后再试";
-const MAX_FILE: u64 = 512 * 1024 * 1024;
+const MAX_FILE: u64 = crate::codex_paths::MAX_SHARD_BYTES;
 const MARKER: &str = "state_5.halcyon-migration.pending";
 static MIGRATION: Mutex<()> = Mutex::new(());
 
@@ -700,7 +700,7 @@ fn scan_fast_repair_plan(path: &Path, id: &str, baseline: &Row) -> Result<FastPl
         let mut decoder =
             zstd::stream::read::Decoder::new(file).map_err(|_| "无法初始化压缩分片解压器")?;
         decoder
-            .window_log_max(26)
+            .window_log_max(crate::codex_paths::ZSTD_WINDOW_LOG_MAX)
             .map_err(|_| "无法配置压缩分片解压窗口")?;
         Box::new(decoder)
     } else {
@@ -835,7 +835,7 @@ fn fast_repair_model_inner(
     let Ok(home) = home.canonicalize() else {
         return Ok(FastRepairOutcome::Fallback("无法解析 Codex 主目录".into()));
     };
-    let root = home.join("sessions");
+    let root = crate::codex_paths::sessions_dir(&home);
     if root.canonicalize().ok().as_ref() != Some(&root) || is_network_path(&root) {
         return Ok(FastRepairOutcome::Fallback("会话目录不可用".into()));
     }
@@ -1136,7 +1136,7 @@ fn prepare(home: &Path, id: &str, source: &str, info: &ModelInfo) -> Outcome<Opt
         .map_err(|_| "任务标识无效")?
         .to_string();
     let home = home.canonicalize().map_err(|_| FILE_ERROR)?;
-    let root = home.join("sessions");
+    let root = crate::codex_paths::sessions_dir(&home);
     if root.canonicalize().map_err(|_| FILE_ERROR)? != root || is_network_path(&root) {
         return Err(FILE_ERROR.into());
     }
@@ -1217,7 +1217,9 @@ fn prepare(home: &Path, id: &str, source: &str, info: &ModelInfo) -> Outcome<Opt
 fn verify_compressed_backup_digest(backup: &Path, expected_len: u64) -> Outcome<[u8; 32]> {
     let file = File::open(backup).map_err(|_| BACKUP_ERROR)?;
     let mut decoder = zstd::stream::read::Decoder::new(file).map_err(|_| BACKUP_ERROR)?;
-    decoder.window_log_max(26).map_err(|_| BACKUP_ERROR)?;
+    decoder
+        .window_log_max(crate::codex_paths::ZSTD_WINDOW_LOG_MAX)
+        .map_err(|_| BACKUP_ERROR)?;
     let (count, digest) =
         copy_digest(decoder.take(expected_len + 1), io::sink()).map_err(|_| BACKUP_ERROR)?;
     if count != expected_len {

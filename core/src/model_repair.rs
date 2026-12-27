@@ -411,20 +411,7 @@ pub fn global_project_names(codex_home: &Path) -> HashMap<String, String> {
 
 /// 在 codex_home 下找版本号最大的 `state_<N>.sqlite`。
 fn find_state_db(codex_home: &Path) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(codex_home).ok()?;
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().to_str()?.to_string();
-            let version = name
-                .strip_prefix("state_")?
-                .strip_suffix(".sqlite")?
-                .parse::<u64>()
-                .ok()?;
-            Some((version, entry.path()))
-        })
-        .max_by_key(|(version, _)| *version)
-        .map(|(_, path)| path)
+    crate::codex_paths::find_latest_state_db(codex_home)
 }
 
 /// 状态库只允许只读打开。不可用时仍可根据 rollout 判断。
@@ -576,14 +563,16 @@ fn extract_owner_from_shard_filename(path: &Path) -> Option<&str> {
 /// 逐行读取（自动支持 `.jsonl` 与 `.jsonl.zst`，带解压上限防炸弹）。
 /// 损坏的 JSON 或 UTF-8 只跳过本行，不能遮住后面的有效记录。
 fn rollout_records(path: &Path, metadata_only: bool) -> impl Iterator<Item = Value> {
-    const MAX_DECODED_BYTES: u64 = 512 * 1024 * 1024;
+    const MAX_DECODED_BYTES: u64 = crate::codex_paths::MAX_SHARD_BYTES;
     static META: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(|| {
         regex::bytes::Regex::new("session_meta|thread_settings_applied|turn_context").unwrap()
     });
     let reader: Option<BufReader<Box<dyn Read>>> = File::open(path).ok().and_then(|file| {
         let stream: Box<dyn Read> = if crate::repair::is_compressed_shard(path) {
             let mut decoder = zstd::stream::read::Decoder::new(file).ok()?;
-            decoder.window_log_max(26).ok()?;
+            decoder
+                .window_log_max(crate::codex_paths::ZSTD_WINDOW_LOG_MAX)
+                .ok()?;
             Box::new(decoder.take(MAX_DECODED_BYTES))
         } else {
             Box::new(file)
@@ -713,7 +702,7 @@ pub(crate) fn scan_for_threads_with_options(
     let mut roots = vec![(sessions_root.to_path_buf(), false)];
     if include_archived {
         if let Some(home) = sessions_root.parent() {
-            let archived_root = home.join("archived_sessions");
+            let archived_root = crate::codex_paths::archived_sessions_dir(home);
             if archived_root.is_dir() {
                 roots.push((archived_root, true));
             }

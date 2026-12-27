@@ -11,8 +11,8 @@ use std::time::SystemTime;
 
 const MAX_SHARDS: usize = 128;
 const MAX_ENTRIES: usize = 250_000;
-const MAX_BYTES: u64 = 512 * 1024 * 1024;
-pub(super) const MAX_LINE: u64 = 64 * 1024 * 1024;
+const MAX_BYTES: u64 = crate::codex_paths::MAX_SHARD_BYTES;
+pub(super) const MAX_LINE: u64 = crate::codex_paths::MAX_LINE_BYTES;
 const MAX_TOOLS: usize = 32_768;
 const LIMIT: &str = "历史超过只读预检的资源上限";
 const INVALID: &str = "历史记录不完整或无法识别";
@@ -164,7 +164,9 @@ fn open(root: &Path, path: &Path) -> Check<BufReader<Box<dyn Read>>> {
     let file = File::open(path).map_err(|_| READ_ERROR)?;
     let reader: Box<dyn Read> = if path.extension().is_some_and(|ext| ext == "zst") {
         let mut decoder = zstd::stream::read::Decoder::new(file).map_err(|_| READ_ERROR)?;
-        decoder.window_log_max(26).map_err(|_| READ_ERROR)?;
+        decoder
+            .window_log_max(crate::codex_paths::ZSTD_WINDOW_LOG_MAX)
+            .map_err(|_| READ_ERROR)?;
         Box::new(decoder)
     } else {
         Box::new(file)

@@ -61,8 +61,26 @@ pub fn is_rollout_shard(path: &Path) -> bool {
     is_writable_rollout_shard(path) || is_compressed_shard(path)
 }
 
-/// 解压/读取分片文本的安全上限（256 MiB，防压缩炸弹）。
-pub const MAX_SHARD_READ_BYTES: u64 = 256 * 1024 * 1024;
+/// 解压/读取分片文本的安全上限（512 MiB，防压缩炸弹）。
+pub const MAX_SHARD_READ_BYTES: u64 = crate::codex_paths::MAX_SHARD_BYTES;
+
+fn open_zstd_decoder(
+    file: std::fs::File,
+    path: &Path,
+) -> Result<zstd::stream::read::Decoder<'static, std::io::BufReader<std::fs::File>>, String> {
+    let mut decoder = zstd::stream::read::Decoder::new(file)
+        .map_err(|e| format!("解压初始化失败 {}: {e}", path.display()))?;
+    decoder
+        .window_log_max(crate::codex_paths::ZSTD_WINDOW_LOG_MAX)
+        .map_err(|e| format!("配置解压窗口失败 {}: {e}", path.display()))?;
+    Ok(decoder)
+}
+
+/// 扫描与离线瘦身共用的可瘦身图片行判定（统一 `> 64 KB` 字节门槛）。
+pub(crate) fn is_slimmable_image_line(line: &str, payload: &Value) -> bool {
+    crate::rewrite::is_image_output(payload)
+        && line.len() > crate::codex_paths::MIN_SLIMMABLE_IMAGE_LINE_BYTES
+}
 
 /// 读取分片的首行文本（自动支持 `.jsonl` 与 `.jsonl.zst`）。
 pub fn read_shard_first_line(path: &Path) -> Result<String, String> {
@@ -70,15 +88,12 @@ pub fn read_shard_first_line(path: &Path) -> Result<String, String> {
     let file =
         std::fs::File::open(path).map_err(|e| format!("打开失败 {}: {e}", path.display()))?;
     let reader: Box<dyn Read> = if is_compressed_shard(path) {
-        Box::new(
-            zstd::stream::read::Decoder::new(file)
-                .map_err(|e| format!("解压初始化失败 {}: {e}", path.display()))?,
-        )
+        Box::new(open_zstd_decoder(file, path)?)
     } else {
         Box::new(file)
     };
     let mut line = String::new();
-    let mut buf = std::io::BufReader::new(reader.take(16 * 1024 * 1024));
+    let mut buf = std::io::BufReader::new(reader.take(crate::codex_paths::MAX_LINE_BYTES));
     buf.read_line(&mut line)
         .map_err(|e| format!("读取首行失败 {}: {e}", path.display()))?;
     while line.ends_with(['\n', '\r']) {
@@ -93,10 +108,7 @@ pub fn read_shard_text_limited(path: &Path, max_bytes: u64) -> Result<String, St
     let file =
         std::fs::File::open(path).map_err(|e| format!("打开失败 {}: {e}", path.display()))?;
     let reader: Box<dyn Read> = if is_compressed_shard(path) {
-        Box::new(
-            zstd::stream::read::Decoder::new(file)
-                .map_err(|e| format!("解压初始化失败 {}: {e}", path.display()))?,
-        )
+        Box::new(open_zstd_decoder(file, path)?)
     } else {
         Box::new(file)
     };
@@ -122,8 +134,7 @@ pub fn shard_uncompressed_len(path: &Path) -> Result<u64, String> {
     use std::io::Read;
     let file =
         std::fs::File::open(path).map_err(|e| format!("打开失败 {}: {e}", path.display()))?;
-    let mut decoder = zstd::stream::read::Decoder::new(file)
-        .map_err(|e| format!("解压初始化失败 {}: {e}", path.display()))?;
+    let mut decoder = open_zstd_decoder(file, path)?;
     let mut total = 0u64;
     let mut buf = [0u8; 32 * 1024];
     loop {
@@ -388,7 +399,7 @@ pub fn scan_file(path: &Path) -> ScanResult {
                     .push(format!("行 {}: 空 reasoning", number + 1));
             }
         }
-        if crate::rewrite::is_image_output(&payload) && line.len() > 64 * 1024 {
+        if is_slimmable_image_line(line, &payload) {
             result.image_outputs += 1;
             if result.samples.len() < 5 {
                 let cid = payload
@@ -465,7 +476,7 @@ pub fn slim_thread_images(
             let Some(payload) = payload_of(line) else {
                 continue;
             };
-            if crate::rewrite::is_image_output(&payload) {
+            if is_slimmable_image_line(line, &payload) {
                 entries.push(ImgEntry {
                     file: file_lines.len(),
                     line: i,
@@ -478,7 +489,7 @@ pub fn slim_thread_images(
     if slimmable == 0 {
         return Ok(report);
     }
-    let keep: std::collections::HashSet<(usize, usize)> = entries[slimmable..]
+    let to_slim: std::collections::HashSet<(usize, usize)> = entries[..slimmable]
         .iter()
         .map(|e| (e.file, e.line))
         .collect();
@@ -494,9 +505,7 @@ pub fn slim_thread_images(
                 out.push(line.clone());
                 continue;
             };
-            let is_img =
-                crate::rewrite::is_image_output(&payload) && !keep.contains(&(file_idx, i));
-            if !is_img {
+            if !to_slim.contains(&(file_idx, i)) {
                 out.push(line.clone());
                 continue;
             }

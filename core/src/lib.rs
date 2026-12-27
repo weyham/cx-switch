@@ -5,6 +5,7 @@ pub mod backup_cleanup;
 pub mod balance;
 pub mod codex_compat_check;
 pub mod codex_integration;
+pub mod codex_paths;
 pub mod config;
 pub mod data_dir;
 pub mod global_state;

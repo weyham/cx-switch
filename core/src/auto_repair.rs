@@ -302,11 +302,11 @@ fn should_followup_image_slim(
         && !already_slimming_images
         && was_compressed_before
         && is_plain_jsonl_after
-        && image_outputs_after > 5
+        && image_outputs_after > crate::config::DEFAULT_IMAGE_SLIM_KEEP_RECENT
 }
 
 fn thread_active_rollout_path(codex_home: &Path, thread_id: &str) -> Option<PathBuf> {
-    let db = codex_home.join("state_5.sqlite");
+    let db = crate::codex_paths::state_db_path(codex_home);
     if !db.is_file() {
         return None;
     }
@@ -325,14 +325,16 @@ fn thread_active_rollout_path(codex_home: &Path, thread_id: &str) -> Option<Path
         return None;
     }
     let raw_path = Path::new(&trimmed);
-    if let Ok(sessions_root) = codex_home.join("sessions").canonicalize() {
+    if let Ok(sessions_root) = crate::codex_paths::sessions_dir(codex_home).canonicalize() {
         if let Ok(resolved) = crate::migration::resolve_active_shard_path(&sessions_root, raw_path)
         {
             return Some(resolved);
         }
     }
     if raw_path.starts_with("archived_sessions") {
-        if let Ok(archived_root) = codex_home.join("archived_sessions").canonicalize() {
+        if let Ok(archived_root) =
+            crate::codex_paths::archived_sessions_dir(codex_home).canonicalize()
+        {
             let rel = raw_path.strip_prefix("archived_sessions").ok()?;
             return crate::migration::resolve_active_shard_path(&archived_root, rel).ok();
         }
@@ -359,11 +361,9 @@ fn run_image_slim_pipeline(
     errors: &mut Vec<String>,
     reason_suffix: &str,
 ) {
-    let roots = [
-        codex_home.join("sessions"),
-        codex_home.join("archived_sessions"),
-    ];
-    match crate::repair::slim_thread_images(thread_id, &roots, 5) {
+    let roots = crate::codex_paths::all_sessions_dirs(codex_home);
+    let keep_recent = crate::config::DEFAULT_IMAGE_SLIM_KEEP_RECENT;
+    match crate::repair::slim_thread_images(thread_id, &roots, keep_recent) {
         Ok(report) if report.slimmed == 0 => {
             details.push(format!("图片瘦身：扫描已无需瘦身{reason_suffix}"));
         }
@@ -371,7 +371,7 @@ fn run_image_slim_pipeline(
             let saved_mb =
                 report.bytes_before.saturating_sub(report.bytes_after) as f64 / 1024.0 / 1024.0;
             details.push(format!(
-                "图片瘦身：替换 {} 张（保留最近 5 张），回放体积缩小 {saved_mb:.1} MB{reason_suffix}",
+                "图片瘦身：替换 {} 张（保留最近 {keep_recent} 张），回放体积缩小 {saved_mb:.1} MB{reason_suffix}",
                 report.slimmed
             ));
             details.extend(
@@ -1029,7 +1029,7 @@ impl AutoRepair {
                 || crate::migration::has_pending_migration(codex_home);
             return make_summary(&self.queue, counts, items, paused);
         }
-        let sessions = codex_home.join("sessions");
+        let sessions = crate::codex_paths::sessions_dir(codex_home);
         let display = crate::model_repair::load_display_index(&sessions);
         let mut client: Option<AppServerClient> = None;
         let active_child_pid = std::sync::atomic::AtomicU32::new(0);
@@ -1169,10 +1169,7 @@ impl AutoRepair {
                 }
             }
             if kinds.lineage && errors.is_empty() {
-                let roots = [
-                    codex_home.join("sessions"),
-                    codex_home.join("archived_sessions"),
-                ];
+                let roots = crate::codex_paths::all_sessions_dirs(codex_home);
                 let (fixes, lineage_errors) =
                     crate::repair::repair_lineage_breaks(&thread_id, &roots);
                 if !fixes.is_empty() {
@@ -1828,7 +1825,7 @@ mod tests {
     fn enqueue_provider_change_allows_same_provider_model_switch_and_skips_identical() {
         let dir = tempfile::tempdir().unwrap();
         let codex_home = dir.path().join("codex");
-        let sessions = codex_home.join("sessions");
+        let sessions = crate::codex_paths::sessions_dir(codex_home);
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(&sessions).unwrap();
         std::fs::create_dir_all(&ws).unwrap();
@@ -2122,7 +2119,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let codex_home = dir.path().join("codex");
-        let sessions = codex_home.join("sessions");
+        let sessions = crate::codex_paths::sessions_dir(codex_home);
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(&sessions).unwrap();
         std::fs::create_dir_all(&ws).unwrap();

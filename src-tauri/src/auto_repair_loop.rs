@@ -39,10 +39,7 @@ impl Drop for ExecutionGate {
 }
 
 pub fn codex_home() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .map(|h| h.join(".codex"))
+    halcyon_core::codex_paths::codex_home()
 }
 
 pub fn now_ms() -> u64 {

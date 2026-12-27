@@ -535,7 +535,7 @@ fn check_rollout_format(codex_home: &Path) -> CheckItem {
     let mut checked_paths = 0usize;
     let mut unresolved_paths = 0usize;
     if let (Some(conn), Ok(sessions_canon)) = (
-        open_ro(&codex_home.join("state_5.sqlite")),
+        open_ro(&crate::codex_paths::state_db_path(codex_home)),
         sessions.canonicalize(),
     ) {
         let cols = table_columns(&conn, "threads");
@@ -760,7 +760,7 @@ fn read_catalog_model_count(codex_home: &Path, catalog_raw: &str) -> Option<usiz
 }
 
 fn check_record_schema_sample(codex_home: &Path) -> CheckItem {
-    let sessions = codex_home.join("sessions");
+    let sessions = crate::codex_paths::sessions_dir(codex_home);
     if !sessions.is_dir() {
         return CheckItem {
             id: "record_schema_sample".into(),
@@ -823,7 +823,10 @@ fn check_record_schema_sample(codex_home: &Path) -> CheckItem {
             let Ok(mut decoder) = zstd::stream::read::Decoder::new(file) else {
                 continue;
             };
-            if decoder.window_log_max(26).is_err() {
+            if decoder
+                .window_log_max(crate::codex_paths::ZSTD_WINDOW_LOG_MAX)
+                .is_err()
+            {
                 continue;
             }
             Box::new(decoder.take(MAX_SAMPLE_BYTES))

@@ -143,19 +143,21 @@ fn missing(path: &Path) -> Option<bool> {
 
 /// 限制单行内存和总输入量，可识别分片中的权威设置。回放完整性由 inspect 另行检查。
 fn read_authority(path: &Path, id: &str) -> Result<RolloutAuthority, String> {
-    const MAX_BYTES: u64 = 512 * 1024 * 1024;
-    let max_line: u64 = crate::migration_history::MAX_LINE;
+    let max_bytes: u64 = crate::codex_paths::MAX_SHARD_BYTES;
+    let max_line: u64 = crate::codex_paths::MAX_LINE_BYTES;
     let file = std::fs::File::open(path).map_err(|_| "无法读取活动分片")?;
     let stream: Box<dyn Read> = if crate::repair::is_compressed_shard(path) {
         let mut decoder = zstd::stream::read::Decoder::new(file).map_err(|_| "无法解压活动分片")?;
-        decoder.window_log_max(26).map_err(|_| "无法解压活动分片")?;
+        decoder
+            .window_log_max(crate::codex_paths::ZSTD_WINDOW_LOG_MAX)
+            .map_err(|_| "无法解压活动分片")?;
         Box::new(decoder)
     } else {
         Box::new(file)
     };
     let mut reader = BufReader::new(stream);
     let mut authority = RolloutAuthority::default();
-    let mut remaining = MAX_BYTES;
+    let mut remaining = max_bytes;
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -170,7 +172,7 @@ fn read_authority(path: &Path, id: &str) -> Result<RolloutAuthority, String> {
         if size > limit {
             return Err("活动分片超过预检资源上限".into());
         }
-        let first = remaining == MAX_BYTES;
+        let first = remaining == max_bytes;
         remaining -= size;
         let record = serde_json::from_slice::<Value>(&line).ok();
         if first
@@ -189,7 +191,7 @@ fn read_authority(path: &Path, id: &str) -> Result<RolloutAuthority, String> {
             authority.observe(record, &record["payload"]);
         }
     }
-    if remaining == MAX_BYTES {
+    if remaining == max_bytes {
         return Err("活动分片为空".into());
     }
     Ok(authority)
@@ -201,8 +203,7 @@ pub fn preview(home: &Path, input: &str, info: &ModelInfo) -> Result<MigrationPr
     let id = uuid::Uuid::parse_str(&id)
         .map_err(|_| "请输入有效的任务 ID 或深链")?
         .to_string();
-    let root = home
-        .join("sessions")
+    let root = crate::codex_paths::sessions_dir(home)
         .canonicalize()
         .map_err(|_| "找不到会话目录")?;
     let initial = binding(&root, &id)?;
