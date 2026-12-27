@@ -583,6 +583,92 @@ pub(super) struct AppendPlan {
     pub active_ends_with_newline: bool,
 }
 
+const RETAINED_CONTEXT_KEYS: [&str; 8] = [
+    "assistant_messages",
+    "assistant_messages_incomplete",
+    "incomplete",
+    "next_order",
+    "sender_deliveries",
+    "user_messages",
+    "user_messages_incomplete",
+    "verified_answers",
+];
+const RESUME_METADATA_KEYS: [&str; 5] = [
+    "multi_agent_version",
+    "last_started_turn_id",
+    "turn_attribution",
+    "dynamic_tools",
+    "previous_turn_settings",
+];
+
+fn is_valid_retained_context(value: &Value) -> bool {
+    value.as_object().is_some_and(|map| {
+        map.keys()
+            .all(|k| RETAINED_CONTEXT_KEYS.contains(&k.as_str()))
+    })
+}
+
+fn is_valid_guardian_history(value: &Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|items| items.iter().all(Value::is_object))
+}
+
+fn is_valid_resume_metadata(value: &Value) -> bool {
+    value.as_object().is_some_and(|map| {
+        map.keys()
+            .all(|k| RESUME_METADATA_KEYS.contains(&k.as_str()))
+    })
+}
+
+/// 单一事实源：判定 `compacted` 检查点 payload 中是否含未知结构或非法类型的复杂字段。
+/// 已知结构可在迁移时安全重建；任一校验不通过时一律 fail closed 返回 `true`。
+pub(crate) fn is_unsupported_checkpoint_payload(payload: &Value) -> bool {
+    let retained = &payload["retained_context"];
+    if !retained.is_null() && !is_valid_retained_context(retained) {
+        return true;
+    }
+    let guardian = &payload["guardian_history"];
+    if !guardian.is_null() && !is_valid_guardian_history(guardian) {
+        return true;
+    }
+    let resume = &payload["resume_metadata"];
+    if !resume.is_null() && !is_valid_resume_metadata(resume) {
+        return true;
+    }
+    false
+}
+
+/// 使用独立的工具配对状态清洗 `guardian_history`，不污染主回放 `replay.tools`。
+/// 遇到无法识别的条目类型时按安全口径 fail closed 返回错误。
+fn sanitize_guardian_history(items: Vec<Value>) -> Result<(Vec<Value>, usize), String> {
+    let mut g_replay = Replay::default();
+    for item in &items {
+        if !item.is_object() {
+            return Err(INVALID.to_string());
+        }
+        g_replay.item(item).map_err(|e| e.to_string())?;
+    }
+    let mut omitted = 0usize;
+    let mut clean = Vec::with_capacity(items.len());
+    for item in items {
+        let kind = item["type"].as_str().unwrap_or_default();
+        let keep = !matches!(
+            kind,
+            "reasoning" | "additional_tools" | "configuration_update"
+        ) && (tool_family(kind).is_none()
+            || item["call_id"]
+                .as_str()
+                .is_some_and(|id| matches!(g_replay.tools.get(id), Some(Tool::Complete))));
+        if keep {
+            clean.push(item);
+        } else {
+            omitted += 1;
+        }
+    }
+    Ok((clean, omitted))
+}
+
 /// 规划一次有效回放。配对和保留决定都基于最后一个已识别的 compaction。
 pub(super) fn plan_append(root: &Path, id: &str, path: &Path) -> Result<AppendPlan, String> {
     use serde_json::json;
@@ -594,6 +680,9 @@ pub(super) fn plan_append(root: &Path, id: &str, path: &Path) -> Result<AppendPl
     let mut ordinal = None;
     let mut unsupported_checkpoint_fields = Vec::new();
     let mut compatible_metadata = serde_json::Map::new();
+    let mut retained_context: Option<Value> = None;
+    let mut guardian_history: Option<Vec<Value>> = None;
+    let mut resume_metadata: Option<serde_json::Map<String, Value>> = None;
     let mut token_usage = None;
     let mut digest = Sha256::new();
 
@@ -635,11 +724,25 @@ pub(super) fn plan_append(root: &Path, id: &str, path: &Path) -> Result<AppendPl
                     _ => return Err(INVALID),
                 }
                 unsupported_checkpoint_fields.clear();
-                unsupported_checkpoint_fields.extend(
-                    ["retained_context", "guardian_history"]
-                        .into_iter()
-                        .filter(|key| !payload[*key].is_null()),
-                );
+                retained_context = None;
+                guardian_history = None;
+                resume_metadata = None;
+                if !payload["retained_context"].is_null() {
+                    if is_valid_retained_context(&payload["retained_context"]) {
+                        retained_context = Some(payload["retained_context"].take());
+                    } else {
+                        unsupported_checkpoint_fields.push("retained_context");
+                    }
+                }
+                if !payload["guardian_history"].is_null() {
+                    if is_valid_guardian_history(&payload["guardian_history"]) {
+                        if let Value::Array(items) = payload["guardian_history"].take() {
+                            guardian_history = Some(items);
+                        }
+                    } else {
+                        unsupported_checkpoint_fields.push("guardian_history");
+                    }
+                }
                 compatible_metadata.clear();
                 for key in [
                     "mcp_resource_origins",
@@ -669,37 +772,81 @@ pub(super) fn plan_append(root: &Path, id: &str, path: &Path) -> Result<AppendPl
                     }
                 }
                 if !payload["resume_metadata"].is_null() {
-                    // 复用旧检查点的恢复信息会掩盖其后的工具目录、归属和 ID 更新。
-                    // 在能重建这些字段前，识别到这种格式就保留旧检查点并中止迁移。
-                    unsupported_checkpoint_fields.push("resume_metadata");
+                    if is_valid_resume_metadata(&payload["resume_metadata"]) {
+                        if let Value::Object(map) = payload["resume_metadata"].take() {
+                            resume_metadata = Some(map);
+                        }
+                    } else {
+                        unsupported_checkpoint_fields.push("resume_metadata");
+                    }
                 }
                 if !payload["latest_token_usage_record"].is_null() {
                     token_usage = Some(payload["latest_token_usage_record"].take());
                 }
             }
             "token_usage_record" => token_usage = Some(record["payload"].take()),
-            "event_msg" if active && record["payload"]["type"] == "thread_settings_applied" => {
-                let timestamp = record
-                    .get("timestamp")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.contains('['))
-                    .and_then(|s| s.parse::<jiff::Timestamp>().ok());
-                let payload = &mut record["payload"];
-                if timestamp.is_none()
-                    || (!payload["thread_id"].is_null() && payload["thread_id"] != id)
-                    || !payload["thread_settings"].is_object()
-                {
-                    // 旧格式或损坏的快照可被后续有效权威设置取代；若它是最新快照，
-                    // settings 保持为空，函数末尾仍会 fail closed。
-                    settings = None;
-                } else {
-                    settings = Some(payload["thread_settings"].take());
+            "dynamic_tools_updated" => {
+                if let Some(rm) = resume_metadata.as_mut() {
+                    let payload = &mut record["payload"];
+                    let thread_matches =
+                        payload["thread_id"].is_null() || payload["thread_id"] == id;
+                    if thread_matches && payload["tools"].is_array() {
+                        rm.insert("dynamic_tools".to_owned(), payload["tools"].take());
+                    }
+                }
+            }
+            "event_msg" => {
+                let event_type = record["payload"]["type"].as_str().unwrap_or_default();
+                if event_type == "task_started" {
+                    if let Some(rm) = resume_metadata.as_mut() {
+                        let payload = &mut record["payload"];
+                        if let Some(turn_id) = payload["turn_id"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            rm.insert(
+                                "last_started_turn_id".to_owned(),
+                                Value::String(turn_id.to_owned()),
+                            );
+                        }
+                        if payload["turn_attribution"].is_object() {
+                            rm.insert(
+                                "turn_attribution".to_owned(),
+                                payload["turn_attribution"].take(),
+                            );
+                        }
+                    }
+                } else if active && event_type == "thread_settings_applied" {
+                    let timestamp = record
+                        .get("timestamp")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.contains('['))
+                        .and_then(|s| s.parse::<jiff::Timestamp>().ok());
+                    let payload = &mut record["payload"];
+                    if timestamp.is_none()
+                        || (!payload["thread_id"].is_null() && payload["thread_id"] != id)
+                        || !payload["thread_settings"].is_object()
+                    {
+                        // 旧格式或损坏的快照可被后续有效权威设置取代；若它是最新快照，
+                        // settings 保持为空，函数末尾仍会 fail closed。
+                        settings = None;
+                    } else {
+                        settings = Some(payload["thread_settings"].take());
+                    }
                 }
             }
             _ => {}
         }
         Ok(())
     })?;
+
+    if !unsupported_checkpoint_fields.is_empty() {
+        return Err(format!(
+            "检查点含有未知结构或不受支持的字段：{}",
+            unsupported_checkpoint_fields.join("、")
+        ));
+    }
 
     let next_ordinal = ordinal.and_then(|n| n.checked_add(1)).ok_or(BOUNDARY)?;
     let mut omitted = 0;
@@ -715,16 +862,17 @@ pub(super) fn plan_append(root: &Path, id: &str, path: &Path) -> Result<AppendPl
         omitted += usize::from(!keep);
         keep
     });
-    let checkpoint = if omitted == 0 {
+    let (clean_guardian, guardian_omitted) = match guardian_history {
+        Some(items) => {
+            let (clean, count) = sanitize_guardian_history(items)?;
+            (Some(clean), count)
+        }
+        None => (None, 0),
+    };
+    let total_omitted = omitted + guardian_omitted;
+    let checkpoint = if omitted == 0 && guardian_omitted == 0 {
         None
     } else {
-        // 不丢失无法安全替换的检查点状态，也不裁掉任何可保留的回放条目。
-        if !unsupported_checkpoint_fields.is_empty() {
-            return Err(format!(
-                "需要重建回放，但检查点仍含有无法安全重建的字段：{}",
-                unsupported_checkpoint_fields.join("、")
-            ));
-        }
         let (items, metadata): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
         let mut payload = Value::Object(compatible_metadata);
         payload["message"] = json!("");
@@ -737,6 +885,15 @@ pub(super) fn plan_append(root: &Path, id: &str, path: &Path) -> Result<AppendPl
                     .collect(),
             );
         }
+        if let Some(rc) = retained_context {
+            payload["retained_context"] = rc;
+        }
+        if let Some(gh) = clean_guardian {
+            payload["guardian_history"] = Value::Array(gh);
+        }
+        if let Some(rm) = resume_metadata {
+            payload["resume_metadata"] = Value::Object(rm);
+        }
         if let Some(record) = token_usage {
             payload["latest_token_usage_record"] = record;
         }
@@ -746,7 +903,7 @@ pub(super) fn plan_append(root: &Path, id: &str, path: &Path) -> Result<AppendPl
         settings: settings.ok_or(UNKNOWN_SETTINGS)?,
         next_ordinal,
         checkpoint,
-        omitted,
+        omitted: total_omitted,
         active_sha256: digest.finalize().into(),
         active_bytes: summary.active_bytes,
         active_ends_with_newline: summary.active_ends_with_newline,
@@ -1244,5 +1401,224 @@ mod tests {
         over.push(b'\n');
         let err = next_record(&mut BufReader::new(&over[..]), &mut budget, None).unwrap_err();
         assert_eq!(err, LIMIT);
+    }
+
+    #[test]
+    fn plan_b_rebuilds_known_checkpoint_fields_with_isolated_guardian_sanitization() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        let retained = json!({
+            "assistant_messages": ["a1"],
+            "assistant_messages_incomplete": false,
+            "incomplete": false,
+            "next_order": 5,
+            "sender_deliveries": [],
+            "user_messages": ["u1"],
+            "user_messages_incomplete": false,
+            "verified_answers": []
+        });
+        let active = write(
+            root,
+            OWNER_ID,
+            &lines(&[
+                meta(OWNER_ID, None),
+                json!({
+                    "type": "compacted",
+                    "ordinal": 1,
+                    "payload": {
+                        "message": "",
+                        "window_id": {"salt": "s", "ordinal": 1, "value": 9},
+                        "first_window_id": "w-first",
+                        "previous_window_id": "w-prev",
+                        "mcp_resource_origins": {"srv": "https://example.invalid"},
+                        "replacement_history": [
+                            {"type": "message", "role": "user", "content": []},
+                            {"type": "reasoning", "encrypted_content": "opaque"},
+                            {"type": "function_call", "call_id": "shared-id", "name": "f", "arguments": "{}"},
+                            {"type": "function_call_output", "call_id": "shared-id", "output": "ok"}
+                        ],
+                        "retained_context": retained,
+                        "guardian_history": [
+                            {"type": "message", "role": "user", "content": []},
+                            {"type": "reasoning", "encrypted_content": "guardian-opaque"},
+                            {"type": "additional_tools", "tools": []},
+                            {"type": "function_call", "call_id": "shared-id", "name": "g", "arguments": "{}"},
+                            {"type": "function_call_output", "call_id": "shared-id", "output": "g-ok"},
+                            {"type": "function_call", "call_id": "orphan-g", "name": "g", "arguments": "{}"}
+                        ],
+                        "resume_metadata": {
+                            "multi_agent_version": 2,
+                            "last_started_turn_id": "old-turn",
+                            "turn_attribution": {"origin": "old"},
+                            "dynamic_tools": [{"name": "old-tool"}],
+                            "previous_turn_settings": {"model": "old-model", "approval_policy": "never"}
+                        }
+                    }
+                }),
+                json!({
+                    "type": "event_msg",
+                    "ordinal": 2,
+                    "payload": {
+                        "type": "task_started",
+                        "turn_id": "new-turn",
+                        "turn_attribution": {"origin": "new"}
+                    }
+                }),
+                json!({
+                    "type": "dynamic_tools_updated",
+                    "ordinal": 3,
+                    "payload": {
+                        "thread_id": OWNER_ID,
+                        "tools": [{"name": "new-tool"}]
+                    }
+                }),
+                json!({
+                    "type": "event_msg",
+                    "ordinal": 4,
+                    "timestamp": "2025-01-01T00:00:00Z",
+                    "payload": {
+                        "type": "thread_settings_applied",
+                        "thread_id": OWNER_ID,
+                        "thread_settings": {"model": "current"}
+                    }
+                }),
+            ]),
+        );
+
+        let plan = plan_append(root, OWNER_ID, &active).unwrap();
+        // 主回放剔除 1 条 reasoning，guardian_history 剔除 reasoning + additional_tools + orphan-g = 3 条。
+        assert_eq!(plan.omitted, 4);
+        let cp = plan.checkpoint.unwrap();
+        assert_eq!(cp["retained_context"], retained);
+        // 主回放保留 message + 完整 shared-id 工具对。
+        assert_eq!(cp["replacement_history"].as_array().unwrap().len(), 3);
+        // guardian_history 独立配对未污染主回放，且仅留 message + 完整工具对。
+        let gh = cp["guardian_history"].as_array().unwrap();
+        assert_eq!(gh.len(), 3);
+        assert!(gh
+            .iter()
+            .all(|i| i["type"] != "reasoning" && i["type"] != "additional_tools"));
+        assert!(gh.iter().all(|i| i["call_id"] != "orphan-g"));
+        // resume_metadata 已按后续记录刷新。
+        assert_eq!(cp["resume_metadata"]["last_started_turn_id"], "new-turn");
+        assert_eq!(cp["resume_metadata"]["turn_attribution"]["origin"], "new");
+        assert_eq!(
+            cp["resume_metadata"]["dynamic_tools"],
+            json!([{"name": "new-tool"}])
+        );
+        assert_eq!(
+            cp["resume_metadata"]["previous_turn_settings"]["model"],
+            "old-model"
+        );
+        assert_eq!(cp["first_window_id"], "w-first");
+        assert_eq!(cp["previous_window_id"], "w-prev");
+        assert!(cp.get("window_number").is_none());
+    }
+
+    #[test]
+    fn plan_b_emits_checkpoint_when_only_guardian_history_needs_sanitizing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let active = write(
+            root,
+            OWNER_ID,
+            &lines(&[
+                meta(OWNER_ID, None),
+                json!({
+                    "type": "compacted",
+                    "ordinal": 1,
+                    "payload": {
+                        "message": "",
+                        "replacement_history": [
+                            {"type": "message", "role": "user", "content": []}
+                        ],
+                        "guardian_history": [
+                            {"type": "message", "role": "user", "content": []},
+                            {"type": "reasoning", "encrypted_content": "g-enc"}
+                        ]
+                    }
+                }),
+                json!({
+                    "type": "event_msg",
+                    "ordinal": 2,
+                    "timestamp": "2025-01-01T00:00:00Z",
+                    "payload": {
+                        "type": "thread_settings_applied",
+                        "thread_id": OWNER_ID,
+                        "thread_settings": {"model": "current"}
+                    }
+                }),
+            ]),
+        );
+
+        let plan = plan_append(root, OWNER_ID, &active).unwrap();
+        assert_eq!(plan.omitted, 1);
+        let cp = plan
+            .checkpoint
+            .expect("必须生成检查点以清洗 guardian_history");
+        assert_eq!(cp["guardian_history"].as_array().unwrap().len(), 1);
+        assert_eq!(cp["replacement_history"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn plan_b_fails_closed_on_unknown_keys_or_invalid_shapes() {
+        assert!(!is_unsupported_checkpoint_payload(&json!({
+            "retained_context": {"user_messages": []},
+            "guardian_history": [{"type": "message"}],
+            "resume_metadata": {"dynamic_tools": []}
+        })));
+        assert!(is_unsupported_checkpoint_payload(&json!({
+            "retained_context": {"unknown_key": 1}
+        })));
+        assert!(is_unsupported_checkpoint_payload(&json!({
+            "resume_metadata": {"unknown_meta": true}
+        })));
+        assert!(is_unsupported_checkpoint_payload(&json!({
+            "guardian_history": "not-an-array"
+        })));
+        assert!(is_unsupported_checkpoint_payload(&json!({
+            "guardian_history": [123]
+        })));
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (name, bad_payload) in [
+            (
+                "bad-rc",
+                json!({"message": "", "replacement_history": [], "retained_context": {"unknown_key": 1}}),
+            ),
+            (
+                "bad-rm",
+                json!({"message": "", "replacement_history": [], "resume_metadata": {"unknown_meta": 1}}),
+            ),
+            (
+                "bad-gh",
+                json!({"message": "", "replacement_history": [], "guardian_history": {"not": "array"}}),
+            ),
+        ] {
+            let active = write(
+                root,
+                name,
+                &lines(&[
+                    meta(name, None),
+                    json!({"type": "compacted", "ordinal": 1, "payload": bad_payload}),
+                    json!({
+                        "type": "event_msg",
+                        "ordinal": 2,
+                        "timestamp": "2025-01-01T00:00:00Z",
+                        "payload": {
+                            "type": "thread_settings_applied",
+                            "thread_id": name,
+                            "thread_settings": {"model": "current"}
+                        }
+                    }),
+                ]),
+            );
+            assert!(
+                plan_append(root, name, &active).is_err(),
+                "{name} must fail closed"
+            );
+        }
     }
 }

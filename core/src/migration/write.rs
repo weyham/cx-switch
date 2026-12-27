@@ -355,14 +355,26 @@ fn references_path(value: Option<&Value>, path: &str) -> bool {
     }
 }
 
-fn encode_tail(plan: crate::migration_history::AppendPlan, id: &str) -> Outcome<Vec<u8>> {
+fn encode_tail(
+    plan: crate::migration_history::AppendPlan,
+    id: &str,
+    target_model: &str,
+) -> Outcome<Vec<u8>> {
     let ts = jiff::Timestamp::now()
         .to_zoned(jiff::tz::TimeZone::UTC)
         .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
         .to_string();
     let mut ordinal = plan.next_ordinal;
     let mut tail = Vec::new();
-    if let Some(checkpoint) = plan.checkpoint {
+    if let Some(mut checkpoint) = plan.checkpoint {
+        if let Some(pts) = checkpoint
+            .get_mut("resume_metadata")
+            .and_then(Value::as_object_mut)
+            .and_then(|rm| rm.get_mut("previous_turn_settings"))
+            .and_then(Value::as_object_mut)
+        {
+            pts.insert("model".to_owned(), Value::String(target_model.to_owned()));
+        }
         // 不设快速恢复窗口编号，使 Codex 保留完整元数据扫描。
         let mut record = json!({"type": "compacted", "ordinal": ordinal, "timestamp": ts});
         record["payload"] = checkpoint;
@@ -1163,7 +1175,7 @@ fn prepare(home: &Path, id: &str, source: &str, info: &ModelInfo) -> Outcome<Opt
     let omitted = plan.omitted;
     let active_sha256 = plan.active_sha256;
     let active_bytes = plan.active_bytes;
-    let tail = encode_tail(plan, &id)?;
+    let tail = encode_tail(plan, &id, &info.default_model)?;
     if active_bytes
         .checked_add(tail.len() as u64)
         .is_none_or(|n| n > MAX_FILE)
@@ -1668,6 +1680,7 @@ mod tests {
         exercise_compressed_active_shard();
         exercise_fast_repair_and_batch_snapshot();
         exercise_enqueue_provider_change();
+        exercise_plan_b_checkpoint_migration();
         // 同一个进程的迁移测试顺序执行，避免生产互斥锁和普通测试调度竞争。
         for (source, target) in [("halcyon", "openai"), ("openai", "halcyon")] {
             let sample = fixture(source, target);
@@ -2378,5 +2391,103 @@ mod tests {
         let row = read_row(&sample.db(), &sample.id).unwrap();
         assert_eq!(row.provider, "openai");
         assert_eq!(row.model, "gpt-5");
+    }
+
+    fn exercise_plan_b_checkpoint_migration() {
+        let sample = fixture("custom", "openai");
+        let cwd = sample.home.path().join("project");
+        let retained = json!({
+            "assistant_messages": ["a1"],
+            "assistant_messages_incomplete": false,
+            "incomplete": false,
+            "next_order": 3,
+            "sender_deliveries": [],
+            "user_messages": ["u1"],
+            "user_messages_incomplete": false,
+            "verified_answers": []
+        });
+        let settings = json!({
+            "model": "source-model",
+            "model_provider_id": "custom",
+            "cwd": cwd,
+            "reasoning_effort": "low",
+            "approval_policy": "never",
+            "approvals_reviewer": "user",
+            "permission_profile": {"type": "disabled"},
+            "collaboration_mode": {"mode": "default", "settings": {"model": "source-model", "reasoning_effort": "low"}}
+        });
+        let records = [
+            json!({"type": "session_meta", "ordinal": 0, "payload": {"id": sample.id, "model_provider": "custom"}}),
+            json!({
+                "type": "compacted",
+                "ordinal": 1,
+                "payload": {
+                    "message": "",
+                    "replacement_history": [
+                        {"type": "message", "role": "user", "content": []},
+                        {"type": "reasoning", "encrypted_content": "main-enc"}
+                    ],
+                    "retained_context": retained,
+                    "guardian_history": [
+                        {"type": "message", "role": "user", "content": []},
+                        {"type": "reasoning", "encrypted_content": "g-enc"},
+                        {"type": "function_call", "call_id": "g-orphan", "name": "f", "arguments": "{}"}
+                    ],
+                    "resume_metadata": {
+                        "multi_agent_version": 2,
+                        "last_started_turn_id": "old-turn",
+                        "turn_attribution": {"origin": "old"},
+                        "dynamic_tools": [{"name": "old"}],
+                        "previous_turn_settings": {"model": "source-model", "approval_policy": "never"}
+                    }
+                }
+            }),
+            json!({"type": "event_msg", "ordinal": 2, "payload": {"type": "task_started", "turn_id": "new-turn"}}),
+            json!({"type": "dynamic_tools_updated", "ordinal": 3, "payload": {"thread_id": sample.id, "tools": [{"name": "new"}]}}),
+            json!({
+                "type": "event_msg",
+                "ordinal": 4,
+                "timestamp": "2026-01-01T00:00:00Z",
+                "payload": {
+                    "type": "thread_settings_applied",
+                    "thread_id": sample.id,
+                    "thread_settings": settings
+                }
+            }),
+        ];
+        let mut body = String::new();
+        for r in &records {
+            body.push_str(&serde_json::to_string(r).unwrap());
+            body.push('\n');
+        }
+        fs::write(&sample.path, &body).unwrap();
+        let before_len = body.len();
+
+        sample.run("custom").unwrap();
+
+        let after = fs::read_to_string(&sample.path).unwrap();
+        assert!(after.starts_with(&body));
+        let tail: Vec<Value> = after[before_len..]
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail[0]["type"], "compacted");
+        let cp = &tail[0]["payload"];
+        assert_eq!(cp["retained_context"], retained);
+        assert_eq!(cp["guardian_history"].as_array().unwrap().len(), 1);
+        assert_eq!(cp["guardian_history"][0]["type"], "message");
+        assert_eq!(cp["resume_metadata"]["last_started_turn_id"], "new-turn");
+        assert_eq!(
+            cp["resume_metadata"]["dynamic_tools"],
+            json!([{"name": "new"}])
+        );
+        assert_eq!(
+            cp["resume_metadata"]["previous_turn_settings"]["model"],
+            "target-model"
+        );
+        let row = read_row(&sample.db(), &sample.id).unwrap();
+        assert_eq!(row.provider, "openai");
+        assert_eq!(row.model, "target-model");
     }
 }
