@@ -3,11 +3,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import UsageDialog from "./UsageDialog";
 import RepairResultModal from "./components/RepairResultModal";
+import SettingsModal from "./components/SettingsModal";
 import UsagePage from "./pages/UsagePage";
 import RepairLogPage from "./pages/RepairLogPage";
 import RepairPage from "./pages/RepairPage";
-import SettingsPage from "./pages/SettingsPage";
-import AboutPage from "./pages/AboutPage";
 import {
   canMigrateTask,
   emptyConfig,
@@ -33,6 +32,7 @@ import {
   type RepairRecord,
   type RouteBalance,
   type RuntimeInfo,
+  type SettingsTab,
   type ShimConfig,
   type Status,
   type UnifiedScanReport,
@@ -43,6 +43,7 @@ import "./App.css";
 
 export default function App() {
   const [page, setPage] = useState<Page>("usage");
+  const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
   const [updateBadge, setUpdateBadge] = useState<{
     version: string;
     ready: boolean;
@@ -570,7 +571,7 @@ export default function App() {
     });
     const unlistenNavAbout = listen("navigate-about", () => {
       setMigrationConfirmation(null);
-      setPage("about");
+      setSettingsTab("about");
     });
     const unlistenCompat = listen<CompatReport>("compat-report-updated", ({ payload }) => {
       setCompatReport(payload);
@@ -676,10 +677,8 @@ export default function App() {
           {(
             [
               ["usage", "用量"],
-              ["repair", "任务中心"],
+              ["repair", "任务"],
               ["log", "记录"],
-              ["settings", "设置"],
-              ["about", "关于"],
             ] as [Page, string][]
           ).map(([key, label]) => (
             <button
@@ -688,19 +687,44 @@ export default function App() {
               onClick={() => setPage(key)}
             >
               {label}
-              {key === "about" && updateBadge && (
-                <span
-                  className="nav-dot"
-                  title={
-                    updateBadge.ready
-                      ? `有更新 ${updateBadge.version} 已就绪，可安装`
-                      : `有更新 ${updateBadge.version} 可用`
-                  }
-                />
-              )}
             </button>
           ))}
         </nav>
+        <div className="side-footer">
+          <button
+            type="button"
+            className="side-settings-btn"
+            aria-haspopup="dialog"
+            title={
+              updateBadge
+                ? updateBadge.ready
+                  ? `有更新 ${updateBadge.version} 已就绪，可安装`
+                  : `有更新 ${updateBadge.version} 可用`
+                : "打开设置"
+            }
+            onClick={() => setSettingsTab("general")}
+          >
+            <span className="side-settings-left">
+              <svg
+                width="15"
+                height="15"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.9"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <circle cx="12" cy="12" r="3" />
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+              </svg>
+              <span>设置</span>
+              {updateBadge && <span className="nav-dot side-settings-dot" />}
+            </span>
+            <span className="side-settings-ver">v{appInfo?.version ?? "1.1.0"}</span>
+          </button>
+        </div>
       </aside>
 
       <main className="content">
@@ -713,7 +737,7 @@ export default function App() {
             onChangeDisplay={(mode) => void changeUsageDisplay(mode)}
             onRefreshAll={manualRefreshBalances}
             onRefreshEntry={refreshEntryBalance}
-            onGoSettings={() => setPage("settings")}
+            onGoSettings={() => setSettingsTab("entries")}
           />
         )}
         {page === "log" && (
@@ -770,42 +794,42 @@ export default function App() {
             onProviderChangeReport={handleProviderChangeReport}
           />
         )}
-        {page === "settings" && (
-          <SettingsPage
-            rows={rows}
-            base={base}
-            addr={addr}
-            saving={saving}
-            message={message}
-            setMessage={setMessage}
-            runtimeInfo={runtimeInfo}
-            runtimeError={runtimeError}
-            keyStatuses={keyStatuses}
-            aggregatedModels={aggregatedModels}
-            multiAgentNote={multiAgentNote}
-            onRefreshKeys={refreshKeyStatuses}
-            onRefreshAggregated={refreshAggregated}
-            onPersistConfig={persistConfig}
-            onEditUsage={setUsageEdit}
-          />
-        )}
-        {page === "about" && (
-          <AboutPage
-            appInfo={appInfo}
-            busy={updateBusy}
-            message={updateMessage}
-            onCheck={checkUpdate}
-            onDownload={downloadUpdate}
-            onInstall={installUpdate}
-            onOpenExternal={openExternal}
-            compatReport={compatReport}
-            compatBusy={compatBusy}
-            compatCopied={compatCopied}
-            onRunCompatCheck={runCompatCheck}
-            onCopyCompatSummary={copyCompatSummary}
-          />
-        )}
       </main>
+      {settingsTab !== null && (
+        <SettingsModal
+          activeTab={settingsTab}
+          onSelectTab={setSettingsTab}
+          onClose={() => setSettingsTab(null)}
+          updateBadge={updateBadge}
+          rows={rows}
+          base={base}
+          addr={addr}
+          saving={saving}
+          message={message}
+          setMessage={setMessage}
+          runtimeInfo={runtimeInfo}
+          runtimeError={runtimeError}
+          keyStatuses={keyStatuses}
+          aggregatedModels={aggregatedModels}
+          multiAgentNote={multiAgentNote}
+          onRefreshKeys={refreshKeyStatuses}
+          onRefreshAggregated={refreshAggregated}
+          onPersistConfig={persistConfig}
+          onEditUsage={setUsageEdit}
+          appInfo={appInfo}
+          updateBusy={updateBusy}
+          updateMessage={updateMessage}
+          onCheckUpdate={checkUpdate}
+          onDownloadUpdate={downloadUpdate}
+          onInstallUpdate={installUpdate}
+          onOpenExternal={openExternal}
+          compatReport={compatReport}
+          compatBusy={compatBusy}
+          compatCopied={compatCopied}
+          onRunCompatCheck={runCompatCheck}
+          onCopyCompatSummary={copyCompatSummary}
+        />
+      )}
       {batchSummary && (
         <RepairResultModal
           summary={batchSummary}

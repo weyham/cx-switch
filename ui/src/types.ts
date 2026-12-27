@@ -501,7 +501,8 @@ export interface CleanupResult {
   failed: string[];
 }
 
-export type Page = "usage" | "repair" | "log" | "settings" | "about";
+export type Page = "usage" | "repair" | "log";
+export type SettingsTab = "general" | "entries" | "compat" | "about";
 
 // ---------- 上游入口编辑态 ----------
 

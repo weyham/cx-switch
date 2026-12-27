@@ -208,7 +208,11 @@ const allowed = { ...conflict, canMigrate: true };
 test('提供商迁移确认、队列、预检和历史', async (context) => {
     render();
     await tick();
-    navigate('任务中心');
+    const navLabels = nodes
+        .filter(e => e.type === 'button' && e.props.className?.startsWith('nav-item'))
+        .map(e => [].concat(e.props.children).join(''));
+    assert.deepEqual(navLabels, ['用量', '任务', '记录']);
+    navigate('任务');
     tasks = [
         task('same', { modelMismatch: 'old' }),
         task('migrate', allowed),
@@ -580,6 +584,60 @@ test('修复与更改结果弹窗展示完整原因、默认筛选失败并支�
         for (const reason of ['完整原因一', '完整原因二', '完整原因三', '完整原因四']) {
             assert.match(r2.html, new RegExp(reason));
         }
+    } finally {
+        mocks.react = savedReact;
+        moduleCache.delete(modalPath);
+    }
+});
+
+test('独立设置弹窗展示 4 项左栏标签与更新红点', () => {
+    const modalPath = path.resolve(path.join(__dirname, 'components/SettingsModal.tsx'));
+    const savedReact = mocks.react;
+    mocks.react = {
+        ...savedReact,
+        useRef: (init) => ({ current: init }),
+        useEffect: () => {},
+    };
+    moduleCache.delete(modalPath);
+    try {
+        const modal = loadTsModule(modalPath);
+        const rendered = ssr(modal.default({
+            activeTab: 'about',
+            onSelectTab: () => {},
+            onClose: () => {},
+            updateBadge: { version: '1.2.0', ready: false, manualOnly: false },
+            rows: [],
+            base: { listen: '127.0.0.1:8788', log_level: 'info', log_file: '', entries: {}, orphan_header: true },
+            addr: null,
+            saving: false,
+            message: null,
+            setMessage: () => {},
+            runtimeInfo: null,
+            runtimeError: null,
+            keyStatuses: {},
+            aggregatedModels: [],
+            multiAgentNote: '',
+            onRefreshKeys: () => {},
+            onRefreshAggregated: () => {},
+            onPersistConfig: async () => null,
+            onEditUsage: () => {},
+            appInfo: null,
+            updateBusy: false,
+            updateMessage: null,
+            onCheckUpdate: () => {},
+            onDownloadUpdate: () => {},
+            onInstallUpdate: () => {},
+            onOpenExternal: () => {},
+            compatReport: null,
+            compatBusy: false,
+            compatCopied: false,
+            onRunCompatCheck: () => {},
+            onCopyCompatSummary: () => {},
+        }));
+        const labels = [...rendered.matchAll(/class="settings-nav-item[^"]*"[^>]*><span>([^<]+)<\/span>/g)].map(m => m[1]);
+        assert.deepEqual(labels, ['全局与接入', '上游入口', '兼容自检', '关于与更新']);
+        assert.match(rendered, /nav-dot/);
+        assert.match(rendered, /<h3>关于与更新<\/h3>/);
     } finally {
         mocks.react = savedReact;
         moduleCache.delete(modalPath);

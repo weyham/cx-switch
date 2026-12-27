@@ -19,6 +19,7 @@ export default function AboutPage({
   compatCopied,
   onRunCompatCheck,
   onCopyCompatSummary,
+  section = "all",
 }: {
   appInfo: AppInfo | null;
   busy: boolean;
@@ -32,6 +33,7 @@ export default function AboutPage({
   compatCopied: boolean;
   onRunCompatCheck: () => void;
   onCopyCompatSummary: () => void;
+  section?: "all" | "compat" | "about";
 }) {
   const info = appInfo ?? {
     version: "1.1.0",
@@ -44,8 +46,12 @@ export default function AboutPage({
     release_url: null,
   };
   const overallMeta = compatReport ? compatStatusMeta(compatReport.overall) : null;
+  const showAbout = section === "all" || section === "about";
+  const showCompat = section === "all" || section === "compat";
   return (
-    <div className="page-body">
+    <div className={section === "all" ? "page-body" : "settings-section-body"}>
+      {showAbout && (
+      <>
       <div className="page-head">
         <div>
           <h2>{info.product}</h2>
@@ -86,6 +92,9 @@ export default function AboutPage({
         </div>
         {info.available_version && <p className="hint about-note">可用版本：{info.available_version}</p>}
       </section>
+      </>
+      )}
+      {showCompat && (
       <section className="card about-update">
         <div className="card-head-row">
           <div className="card-title">Codex 兼容自检</div>
@@ -134,6 +143,7 @@ export default function AboutPage({
           </div>
         )}
       </section>
+      )}
     </div>
   );
 }

@@ -53,6 +53,7 @@ export default function SettingsPage({
   onRefreshAggregated,
   onPersistConfig,
   onEditUsage,
+  section = "all",
 }: {
   rows: EntryRow[];
   base: ShimConfig;
@@ -69,6 +70,7 @@ export default function SettingsPage({
   onRefreshAggregated: () => void;
   onPersistConfig: (nextRows: EntryRow[], nextBase: ShimConfig, okText?: string) => Promise<string | null>;
   onEditUsage: (i: number) => void;
+  section?: "all" | "general" | "entries";
 }) {
   const [globalDraft, setGlobalDraft] = useState<ShimConfig>(base);
   const [globalDirty, setGlobalDirty] = useState(false);
@@ -225,13 +227,21 @@ export default function SettingsPage({
         ? rows[editingIndex] ?? null
         : null;
 
-  return (
-    <div className="page-body">
-      <div className="page-head">
-        <h2>设置</h2>
-        {message && <div className={`msg inline-msg ${message.kind}`}>{message.text}</div>}
-      </div>
+  const showGeneral = section === "all" || section === "general";
+  const showEntries = section === "all" || section === "entries";
 
+  return (
+    <div className={section === "all" ? "page-body" : "settings-section-body"}>
+      {section === "all" ? (
+        <div className="page-head">
+          <h2>设置</h2>
+          {message && <div className={`msg inline-msg ${message.kind}`}>{message.text}</div>}
+        </div>
+      ) : (
+        message && <div className={`msg inline-msg settings-section-msg ${message.kind}`}>{message.text}</div>
+      )}
+
+      {showGeneral && (
       <section className="card">
         <div className="card-head-row">
           <div className="card-title">全局默认</div>
@@ -285,7 +295,10 @@ export default function SettingsPage({
           </div>
         </div>
       </section>
+      )}
 
+      {showEntries && (
+      <>
       <div className="routes-head">
         <h3>上游入口（{rows.length}）</h3>
         <div className="routes-actions">
@@ -490,7 +503,11 @@ export default function SettingsPage({
           );
         })}
       </div>
+      </>
+      )}
 
+      {showGeneral && (
+      <>
       <section className="card runtime-card">
         <div className="card-title">Codex 接入参数 &amp; 聚合预览</div>
         <div className="codex-params-box">
@@ -585,6 +602,8 @@ export default function SettingsPage({
           <div className="hint">读取中…</div>
         )}
       </section>
+      </>
+      )}
 
       {editingRow && (
         <EntryEditorModal
