@@ -778,7 +778,8 @@ fn handle_request(stream: &mut TcpStream, req: &Request, ctx: &Ctx) -> io::Resul
     ctx.stats.record_client(&originator);
 
     // 统一由入口 `preset` + `compat` 覆盖项驱动，不再按路由名硬编码。
-    let options = RewriteOptions::from(&route.compat);
+    let mut options = RewriteOptions::from(&route.compat);
+    options.raw_body_bytes = Some(req.body.len());
     let (mut rewritten, report) = rewrite_request_body_with_options(&parsed_body, &options);
     rewritten["model"] = Value::String(real_model.to_string());
     let outgoing: Vec<u8> = serde_json::to_string(&rewritten)

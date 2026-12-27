@@ -16,6 +16,8 @@ pub struct RewriteOptions {
     pub multi_image_tool_mode: ImageMultiToolMode,
     /// 是否额外剥离带有可读明文的 opaque `encrypted_content`（默认保守关闭）。
     pub strip_encrypted_reasoning: bool,
+    /// 入站 HTTP 原始请求体字节数（用于 `slim_oversized_images` 未超限时的 O(1) 短路）。
+    pub raw_body_bytes: Option<usize>,
 }
 
 impl Default for RewriteOptions {
@@ -28,6 +30,7 @@ impl Default for RewriteOptions {
             image_slim_keep_recent: DEFAULT_IMAGE_SLIM_KEEP_RECENT,
             multi_image_tool_mode: ImageMultiToolMode::Passthrough,
             strip_encrypted_reasoning: false,
+            raw_body_bytes: None,
         }
     }
 }
@@ -42,6 +45,7 @@ impl From<&EffectiveCompat> for RewriteOptions {
             image_slim_keep_recent: compat.image_slim_keep_recent,
             multi_image_tool_mode: compat.multi_image_tool_mode,
             strip_encrypted_reasoning: compat.strip_encrypted_reasoning,
+            raw_body_bytes: None,
         }
     }
 }

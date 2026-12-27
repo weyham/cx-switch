@@ -249,6 +249,7 @@ pub fn rewrite_request_body_with_options(
         &mut report,
         options.image_slim_keep_recent,
         options.image_slim_threshold_bytes,
+        options.raw_body_bytes,
     );
     let rewritten =
         images::apply_multi_image_tool_mode(rewritten, options.multi_image_tool_mode, &mut report);
@@ -358,6 +359,7 @@ mod tests {
                 image_slim_keep_recent,
                 multi_image_tool_mode: crate::config::ImageMultiToolMode::Passthrough,
                 strip_encrypted_reasoning: false,
+                raw_body_bytes: None,
             },
         )
     }
@@ -385,6 +387,7 @@ mod tests {
                     crate::config::ImageMultiToolMode::Passthrough
                 },
                 strip_encrypted_reasoning: false,
+                raw_body_bytes: None,
             },
         )
     }
@@ -1145,7 +1148,7 @@ model_catalog_json = "models.json"
             .collect();
         let mut report = RewriteReport::default();
         // 阈值设为 5 MB：10 张 x 1 MB = 10 MB > 5 MB，需要替换到 <= 5 MB
-        let result = slim_oversized_images(items, &mut report, 3, 5 * 1024 * 1024);
+        let result = slim_oversized_images(items, &mut report, 3, 5 * 1024 * 1024, None);
         assert!(report.images_slimmed > 0, "超阈值应触发瘦身");
         assert!(report.images_slimmed <= 7, "最多替换到只剩 3 张");
         // 最后 3 张不动
@@ -1155,6 +1158,33 @@ model_catalog_json = "models.json"
                 "最近 3 张不应被替换"
             );
         }
+        // 已替换的旧图在最前面，且回落阈值以下即停。
+        let slimmed = report.images_slimmed as usize;
+        for item in &result[..slimmed] {
+            assert_eq!(item["output"][0]["type"], "input_text");
+        }
+        assert_eq!(
+            result[slimmed]["output"][0]["type"], "input_image",
+            "一旦低于阈值应立即停止替换后续图片"
+        );
+    }
+
+    #[test]
+    fn slim_short_circuits_when_raw_body_bytes_under_threshold() {
+        let items: Vec<Value> = (0..6)
+            .map(|i| img_output(&format!("img_{i}"), 1.0))
+            .collect();
+        let mut report = RewriteReport::default();
+        // 即使真实 items 体积为 6 MB > 2 MB 阈值，入站原始字节数 <= 阈值时必须 O(1) 短路不改写。
+        let result = slim_oversized_images(
+            items.clone(),
+            &mut report,
+            2,
+            2 * 1024 * 1024,
+            Some(1024 * 1024),
+        );
+        assert_eq!(report.images_slimmed, 0);
+        assert_eq!(result, items);
     }
 
     #[test]
@@ -1163,7 +1193,7 @@ model_catalog_json = "models.json"
             .map(|i| img_output(&format!("img_{i}"), 0.5))
             .collect();
         let mut report = RewriteReport::default();
-        let result = slim_oversized_images(items.clone(), &mut report, 2, 80 * 1024 * 1024);
+        let result = slim_oversized_images(items.clone(), &mut report, 2, 80 * 1024 * 1024, None);
         assert_eq!(report.images_slimmed, 0, "不超阈值不应瘦身");
         assert_eq!(result.len(), items.len());
     }
@@ -1174,7 +1204,7 @@ model_catalog_json = "models.json"
             .map(|i| img_output(&format!("img_{i}"), 1.0))
             .collect();
         let mut report = RewriteReport::default();
-        let _ = slim_oversized_images(items, &mut report, 5, 1);
+        let _ = slim_oversized_images(items, &mut report, 5, 1, None);
         assert_eq!(report.images_slimmed, 0, "图片数不超过保留数时不瘦身");
     }
 
@@ -1186,7 +1216,7 @@ model_catalog_json = "models.json"
         items.push(paired_output());
         items.push(orphan());
         let mut report = RewriteReport::default();
-        let result = slim_oversized_images(items, &mut report, 3, 4 * 1024 * 1024);
+        let result = slim_oversized_images(items, &mut report, 3, 4 * 1024 * 1024, None);
         assert!(report.images_slimmed > 0);
         // 非图片条目不受影响
         let last_two = &result[result.len() - 2..];

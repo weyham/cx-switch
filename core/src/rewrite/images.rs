@@ -57,7 +57,11 @@ pub(super) fn slim_oversized_images(
     report: &mut RewriteReport,
     keep_recent: usize,
     threshold_bytes: usize,
+    raw_body_bytes: Option<usize>,
 ) -> Vec<Value> {
+    if threshold_bytes == usize::MAX || raw_body_bytes.is_some_and(|n| n <= threshold_bytes) {
+        return items;
+    }
     let img_indices: Vec<usize> = items
         .iter()
         .enumerate()
@@ -67,8 +71,9 @@ pub(super) fn slim_oversized_images(
     if img_indices.len() <= keep_recent {
         return items;
     }
-    // 有足够多的图片才可能触发，先算总大小
-    let total_before: usize = items.iter().map(|i| i.to_string().len()).sum();
+    // 一次性计算并缓存每个条目序列化长度，避免后续循环重复 `to_string()`。
+    let item_sizes: Vec<usize> = items.iter().map(|i| i.to_string().len()).collect();
+    let total_before: usize = item_sizes.iter().sum();
     if total_before <= threshold_bytes {
         return items;
     }
@@ -78,11 +83,11 @@ pub(super) fn slim_oversized_images(
         if total <= threshold_bytes {
             break;
         }
-        let old_size = items[idx].to_string().len();
+        let old_size = item_sizes[idx];
         let new_item = slim_image_output(&items[idx]);
         let new_size = new_item.to_string().len();
         items[idx] = new_item;
-        total = total - old_size + new_size;
+        total = total.saturating_sub(old_size).saturating_add(new_size);
         report.images_slimmed += 1;
     }
     if report.images_slimmed > 0 {

@@ -252,7 +252,7 @@ nginx 体积限制（Kimi 实测 `413 Payload Too Large`，阈值约 100 MB）�
 
 **处理规则**（只在上游兼容改写之后触发）：
 
-- 请求体超过阈值（`image_slim_threshold_mb`，默认 15 MB，base64 口径，0=禁用）时触发；
+- 请求体超过阈值（`image_slim_threshold_mb`，默认 15 MB，base64 口径，0=禁用）时触发；入站原始请求体字节数未超阈值时 O(1) 快速短路，避免无谓序列化扫描；
 - 收集所有含 `input_image` 的 `function_call_output` 条目，按位置（=时间顺序）排序；
 - 保留最近 `image_slim_keep_recent` 张（默认 5）不动；
 - 从最旧开始，把 `input_image` 替换为 `input_text` 占位文本（含原始大小与 call_id），
