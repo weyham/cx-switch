@@ -276,6 +276,16 @@ pub struct RegisteredProvider {
     pub is_active: bool,
 }
 
+/// 迁移/更改提供商弹窗中的单个候选模型展示项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationModelOption {
+    pub id: String,
+    pub display_name: String,
+    pub group: Option<String>,
+    pub real_model: String,
+}
+
 /// 目标迁移提供商的默认模型与候选清单（供任务中心与迁移对话框展示）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -283,6 +293,7 @@ pub struct MigrationTargetOptions {
     pub target_provider: String,
     pub default_model: Option<String>,
     pub candidate_models: Vec<String>,
+    pub candidate_model_options: Vec<MigrationModelOption>,
     pub missing_key_warning: Option<String>,
     pub source_note: String,
 }
@@ -427,12 +438,21 @@ pub fn resolve_migration_target_options_for_provider(
     let (active_provider, config_model) = read_codex_target_config(codex_home);
     if target_provider == crate::config::HALCYON_PROVIDER_ID {
         let mut candidate_models = Vec::new();
+        let mut candidate_model_options = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut first_with_key: Option<String> = None;
         for route in resolved.routes.iter().filter(|r| r.enabled) {
             if route.models.is_empty() {
                 continue;
             }
+            let group_name = {
+                let g = route.display_name.trim();
+                if g.is_empty() {
+                    route.name.clone()
+                } else {
+                    g.to_string()
+                }
+            };
             let has_key = configured_keys.contains(&route.name);
             for model in &route.models {
                 let id = crate::config::format_aggregated_model(&route.name, &model.id);
@@ -440,6 +460,19 @@ pub fn resolve_migration_target_options_for_provider(
                     if has_key && first_with_key.is_none() {
                         first_with_key = Some(id.clone());
                     }
+                    let display_name = model
+                        .display_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| model.id.clone());
+                    candidate_model_options.push(MigrationModelOption {
+                        id: id.clone(),
+                        display_name,
+                        group: Some(group_name.clone()),
+                        real_model: model.id.clone(),
+                    });
                     candidate_models.push(id);
                 }
             }
@@ -449,6 +482,7 @@ pub fn resolve_migration_target_options_for_provider(
                 target_provider,
                 default_model: Some(default_model),
                 candidate_models,
+                candidate_model_options,
                 missing_key_warning: None,
                 source_note: "按入口顺序优先选择已配置 API Key 的首个模型".to_string(),
             };
@@ -458,6 +492,7 @@ pub fn resolve_migration_target_options_for_provider(
                 target_provider,
                 default_model: Some(fallback),
                 candidate_models,
+                candidate_model_options,
                 missing_key_warning: Some(
                     "所有已启用入口均未配置 API Key，请先配置或核对目标模型".to_string(),
                 ),
@@ -469,6 +504,7 @@ pub fn resolve_migration_target_options_for_provider(
             target_provider,
             default_model: None,
             candidate_models,
+            candidate_model_options,
             missing_key_warning: Some("尚无可用聚合模型，请先启用入口并添加模型".to_string()),
             source_note: "未检测到任何已启用入口的聚合模型".to_string(),
         };
@@ -484,6 +520,15 @@ pub fn resolve_migration_target_options_for_provider(
                 candidate_models.insert(0, model.clone());
             }
         }
+        let candidate_model_options = candidate_models
+            .iter()
+            .map(|m| MigrationModelOption {
+                id: m.clone(),
+                display_name: m.clone(),
+                group: None,
+                real_model: m.clone(),
+            })
+            .collect();
         let source_note = if default_model.is_some() {
             "默认沿用兼容的官方模型（优先 config.toml，回退 models_cache.json）".to_string()
         } else {
@@ -493,6 +538,7 @@ pub fn resolve_migration_target_options_for_provider(
             target_provider,
             default_model,
             candidate_models,
+            candidate_model_options,
             missing_key_warning: None,
             source_note,
         };
@@ -503,7 +549,16 @@ pub fn resolve_migration_target_options_for_provider(
     } else {
         None
     };
-    let candidate_models = default_model.iter().cloned().collect();
+    let candidate_models: Vec<String> = default_model.iter().cloned().collect();
+    let candidate_model_options = candidate_models
+        .iter()
+        .map(|m| MigrationModelOption {
+            id: m.clone(),
+            display_name: m.clone(),
+            group: None,
+            real_model: m.clone(),
+        })
+        .collect();
     let source_note = if default_model.is_some() {
         "默认沿用 config.toml 中与目标提供商兼容的模型".to_string()
     } else {
@@ -513,6 +568,7 @@ pub fn resolve_migration_target_options_for_provider(
         target_provider,
         default_model,
         candidate_models,
+        candidate_model_options,
         missing_key_warning: None,
         source_note,
     }
@@ -646,7 +702,98 @@ mod target_options_tests {
         assert_eq!(opts.target_provider, "openai");
         assert_eq!(opts.default_model.as_deref(), Some("gpt-5"));
         assert_eq!(opts.candidate_models, vec!["gpt-5", "gpt-5-mini"]);
+        assert_eq!(
+            opts.candidate_model_options,
+            vec![
+                MigrationModelOption {
+                    id: "gpt-5".to_string(),
+                    display_name: "gpt-5".to_string(),
+                    group: None,
+                    real_model: "gpt-5".to_string(),
+                },
+                MigrationModelOption {
+                    id: "gpt-5-mini".to_string(),
+                    display_name: "gpt-5-mini".to_string(),
+                    group: None,
+                    real_model: "gpt-5-mini".to_string(),
+                },
+            ]
+        );
         assert!(opts.missing_key_warning.is_none());
+    }
+
+    #[test]
+    fn halcyon_target_options_use_display_names_and_provider_groups() {
+        let dir = TempWorkDir::new("mig-opt-groups");
+        std::fs::create_dir_all(&*dir).unwrap();
+        std::fs::write(dir.join("config.toml"), "model_provider = \"halcyon\"\n").unwrap();
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "k1".to_string(),
+            UpstreamEntry {
+                display_name: "  Kimi 主力  ".to_string(),
+                enabled: true,
+                upstream: "https://k1.example.invalid/v1".to_string(),
+                models: vec![
+                    EntryModel {
+                        id: "m-custom".to_string(),
+                        display_name: Some("  自定义模型名  ".to_string()),
+                        ..Default::default()
+                    },
+                    EntryModel {
+                        id: "m-plain".to_string(),
+                        display_name: Some("   ".to_string()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        entries.insert(
+            "z1".to_string(),
+            UpstreamEntry {
+                display_name: "".to_string(),
+                enabled: true,
+                upstream: "https://z1.example.invalid/v1".to_string(),
+                models: vec![EntryModel {
+                    id: "glm-x".to_string(),
+                    display_name: None,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let resolved = ResolvedConfig::try_from(Config {
+            entries,
+            entry_order: vec!["k1".to_string(), "z1".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+        let keys = std::collections::HashSet::from(["k1".to_string()]);
+        let opts = resolve_migration_target_options_for_provider(&dir, "halcyon", &resolved, &keys);
+        assert_eq!(
+            opts.candidate_model_options,
+            vec![
+                MigrationModelOption {
+                    id: "hcy-k1/m-custom".to_string(),
+                    display_name: "自定义模型名".to_string(),
+                    group: Some("Kimi 主力".to_string()),
+                    real_model: "m-custom".to_string(),
+                },
+                MigrationModelOption {
+                    id: "hcy-k1/m-plain".to_string(),
+                    display_name: "m-plain".to_string(),
+                    group: Some("Kimi 主力".to_string()),
+                    real_model: "m-plain".to_string(),
+                },
+                MigrationModelOption {
+                    id: "hcy-z1/glm-x".to_string(),
+                    display_name: "glm-x".to_string(),
+                    group: Some("z1".to_string()),
+                    real_model: "glm-x".to_string(),
+                },
+            ]
+        );
     }
 
     #[test]

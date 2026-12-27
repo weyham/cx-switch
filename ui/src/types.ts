@@ -273,10 +273,18 @@ export interface TaskDetail {
   replayError: string | null;
 }
 
+export interface MigrationModelOption {
+  id: string;
+  displayName: string;
+  group: string | null;
+  realModel: string;
+}
+
 export interface MigrationTargetOptions {
   targetProvider: string;
   defaultModel: string | null;
   candidateModels: string[];
+  candidateModelOptions?: MigrationModelOption[];
   missingKeyWarning: string | null;
   sourceNote: string;
 }
@@ -314,6 +322,7 @@ export interface AutoQueueItem {
   migrationFrom?: string | null;
   targetProvider?: string | null;
   targetModel?: string | null;
+  kinds?: { model?: boolean; roots?: boolean; lineage?: boolean; images?: boolean; migration?: boolean };
   status: "pending" | "done" | { failed: string };
 }
 

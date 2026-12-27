@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  MigrationModelOption,
   MigrationTargetOptions,
   ProviderChangeReport,
   RegisteredProvider,
@@ -92,6 +93,32 @@ export default function ChangeProviderModal({
     }
   };
 
+  const modelOptions: MigrationModelOption[] = options
+    ? options.candidateModelOptions && options.candidateModelOptions.length > 0
+      ? options.candidateModelOptions
+      : options.candidateModels.map((m) => ({
+          id: m,
+          displayName: m,
+          group: null,
+          realModel: m,
+        }))
+    : [];
+  const hasGroups = modelOptions.some((m) => Boolean(m.group));
+  const groupedOptions: Array<{ group: string | null; items: MigrationModelOption[] }> = [];
+  if (hasGroups) {
+    const byGroup = new Map<string, MigrationModelOption[]>();
+    for (const m of modelOptions) {
+      const key = m.group ?? "";
+      let list = byGroup.get(key);
+      if (!list) {
+        list = [];
+        byGroup.set(key, list);
+        groupedOptions.push({ group: m.group, items: list });
+      }
+      list.push(m);
+    }
+  }
+
   return (
     <dialog
       ref={dialog}
@@ -100,7 +127,7 @@ export default function ChangeProviderModal({
       onCancel={onClose}
     >
       <div className="page-head">
-        <h2 id="change-provider-title">修改提供商（{tasks.length} 个任务）</h2>
+        <h2 id="change-provider-title">更改提供商（{tasks.length} 个任务）</h2>
         <button onClick={onClose}>关闭</button>
       </div>
 
@@ -137,16 +164,30 @@ export default function ChangeProviderModal({
         <div className="cp-label">目标模型</div>
         {loadingOpts ? (
           <p className="hint">正在加载候选模型…</p>
-        ) : options && options.candidateModels.length > 0 ? (
+        ) : modelOptions.length > 0 ? (
           <select
             className="cp-model-input"
             aria-label="目标模型"
             value={targetModel}
             onChange={(e) => setTargetModel(e.target.value)}
           >
-            {options.candidateModels.map((m) => (
-              <option key={m} value={m}>{m}</option>
-            ))}
+            {hasGroups
+              ? groupedOptions.map((g) =>
+                  g.group ? (
+                    <optgroup key={g.group} label={g.group}>
+                      {g.items.map((m) => (
+                        <option key={m.id} value={m.id}>{m.displayName}</option>
+                      ))}
+                    </optgroup>
+                  ) : (
+                    g.items.map((m) => (
+                      <option key={m.id} value={m.id}>{m.displayName}</option>
+                    ))
+                  ),
+                )
+              : modelOptions.map((m) => (
+                  <option key={m.id} value={m.id}>{m.displayName}</option>
+                ))}
           </select>
         ) : (
           <input
@@ -164,7 +205,7 @@ export default function ChangeProviderModal({
       </div>
 
       <p className="hint">
-        改动将在 Codex 完全退出后串行执行，改前创建一致备份；已是目标提供商、已归档或含复杂检查点的任务会自动跳过。
+        改动将在 Codex 完全退出后串行执行，改前创建一致备份；也支持在同一提供商下切换模型。已是目标提供商和模型、已归档或跨提供商迁移时含复杂检查点的任务会自动跳过。
         {codexRunning ? " 当前 Codex 正在运行，确认后将先进入队列。" : ""}
       </p>
 
