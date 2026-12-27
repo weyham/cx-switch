@@ -397,6 +397,32 @@ export default function App() {
     }
   };
 
+  const enqueueImageSlim = async (threadIds: string[]): Promise<ProviderChangeReport | null> => {
+    if (repairUnavailable || submittingRepairs.current || threadIds.length === 0) return null;
+    submittingRepairs.current = true;
+    setUnifiedBusy(true);
+    setUnifiedError(null);
+    try {
+      const report = await invoke<ProviderChangeReport>("enqueue_image_slim", { threadIds });
+      handleProviderChangeReport(report);
+      if (report.enqueued > 0 && !autoQueue?.codex_running) {
+        try {
+          await runAutoRepair();
+        } catch {
+          /* 队列由后台 tick 接管 */
+        }
+      }
+      return report;
+    } catch (e) {
+      setUnifiedError(`${e}`);
+      return null;
+    } finally {
+      submittingRepairs.current = false;
+      setUnifiedBusy(false);
+      void refreshAutoQueue();
+    }
+  };
+
   const refreshAutoQueue = useCallback(async () => {
     try {
       const st = await invoke<AutoQueueState>("get_auto_repair_queue");
@@ -694,6 +720,7 @@ export default function App() {
             defaultModel={defaultModel}
             onScan={scanUnified}
             onRepairSelected={enqueueRepairs}
+            onEnqueueImageSlim={enqueueImageSlim}
             repairUnavailable={repairUnavailable}
             compatReport={compatReport}
             compatBusy={compatBusy}

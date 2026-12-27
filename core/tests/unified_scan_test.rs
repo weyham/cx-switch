@@ -255,12 +255,11 @@ fn unified_scan_includes_only_offline_issue_kinds() {
         .expect("t-b 应在结果中");
     assert_eq!(b.stale_roots.len(), 1);
     assert!(b.model_mismatch.is_none());
-    let images = tasks
-        .iter()
-        .find(|t| t.thread_id == "t-images")
-        .expect("纯图片瘦身任务也应在结果中");
-    assert_eq!(images.oversized_images, 1);
-    assert_eq!(tasks.len(), 3, "无问题线程不应出现");
+    assert!(
+        !tasks.iter().any(|t| t.thread_id == "t-images"),
+        "纯图片瘦身任务不再进入修复扫描结果"
+    );
+    assert_eq!(tasks.len(), 2, "仅保留真正待修复项");
     assert!(!tasks.iter().any(|t| t.thread_id == "t-c"));
     assert!(!tasks.iter().any(|t| t.thread_id == "t-guardian"));
 }

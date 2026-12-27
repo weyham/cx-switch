@@ -429,7 +429,7 @@ export interface MigrationPreview {
 export type PreviewState = MigrationPreview | "loading" | "error" | null;
 
 export function hasIndependentRepair(t: UnifiedTask) {
-  return t.staleRoots.length > 0 || t.lineageBreaks.length > 0 || t.oversizedImages > 0;
+  return t.staleRoots.length > 0 || t.lineageBreaks.length > 0;
 }
 
 export function selectableTaskIds(tasks: UnifiedTask[], state: AutoQueueState | null) {

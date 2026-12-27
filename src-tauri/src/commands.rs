@@ -872,8 +872,9 @@ fn scan_unified_blocking(
     }))
 }
 
-/// 修复页「修复所选」：仅处理独立修复项（同提供商模型、目录失效、血缘断链、图片瘦身）。
-/// 跨提供商迁移与显式模型切换统一走 `enqueue_provider_change`。
+/// 修复页「修复所选」：仅处理独立修复项（同提供商模型、目录失效、血缘断链）。
+/// 跨提供商迁移与显式模型切换统一走 `enqueue_provider_change`；
+/// 离线历史图片瘦身统一走 `enqueue_image_slim`（显式专项优化）。
 /// Codex 未运行时的立即执行由前端再调 execute_auto_repair_now。
 #[tauri::command]
 pub async fn enqueue_unified_repairs(
@@ -888,6 +889,44 @@ pub async fn enqueue_unified_repairs(
     let state = app.state::<ShimState>();
     crate::auto_repair_loop::emit_queue(&app, &state);
     Ok(json!({ "enqueued": touched }))
+}
+
+/// 独立专项「图片瘦身」入队命令：仅针对明文 `.jsonl` 存在超限历史图片的任务显式入队。
+#[tauri::command]
+pub async fn enqueue_image_slim(app: AppHandle, thread_ids: Vec<String>) -> Result<Value, String> {
+    if thread_ids.is_empty() {
+        return Err("请至少选择一个包含可瘦身图片的任务".to_string());
+    }
+    let home = crate::auto_repair_loop::codex_home()
+        .ok_or_else(|| "找不到用户主目录，无法执行图片瘦身".to_string())?;
+    let handle = app.clone();
+    let summary = tauri::async_runtime::spawn_blocking(move || {
+        let state = handle.state::<ShimState>();
+        let _mutation = state.auto_repair_mutation.lock().unwrap();
+        let mut ar = {
+            let guard = state.auto_repair.lock().unwrap();
+            if *state.auto_repair_executing.lock().unwrap() {
+                return Err("正在执行修复队列，请等待本轮结束".to_string());
+            }
+            guard
+                .clone()
+                .ok_or_else(|| "任务队列未初始化".to_string())?
+        };
+        let summary = ar.enqueue_image_slim(&home, &thread_ids)?;
+        {
+            let mut guard = state.auto_repair.lock().unwrap();
+            if *state.auto_repair_executing.lock().unwrap() {
+                return Err("正在执行修复队列，请等待本轮结束".to_string());
+            }
+            *guard = Some(ar);
+        }
+        Ok::<_, String>(summary)
+    })
+    .await
+    .map_err(|e| format!("图片瘦身入队异常：{e}"))??;
+    let state = app.state::<ShimState>();
+    crate::auto_repair_loop::emit_queue(&app, &state);
+    serde_json::to_value(summary).map_err(|e| e.to_string())
 }
 
 fn enqueue_unified_blocking(app: &AppHandle, thread_ids: Vec<String>) -> Result<usize, String> {

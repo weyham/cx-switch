@@ -398,6 +398,7 @@ pub fn run() {
             commands::scan_unified,
             commands::preview_migration,
             commands::enqueue_unified_repairs,
+            commands::enqueue_image_slim,
             commands::get_repair_history,
             commands::delete_repair_history_record,
             commands::clear_repair_history,

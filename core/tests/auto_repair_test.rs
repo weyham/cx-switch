@@ -244,23 +244,43 @@ fn migration_requires_explicit_confirmation_target() {
         provider_mismatch: Some("halcyon".to_string()),
         can_migrate: true,
         archived: false,
-        stale_roots: vec![],
+        stale_roots: vec![halcyon_core::roots_repair::StaleRoot {
+            path: "gone".to_string(),
+            action: halcyon_core::roots_repair::RootAction::Remove,
+        }],
         lineage_breaks: vec![],
         oversized_images: 3,
     }];
-    // 「修复」流程绝不入队跨提供商迁移或跨提供商模型切换，
-    // 但会正常保留并入队同一任务上的图片瘦身等独立修复项。
+    // 「修复」流程绝不入队跨提供商迁移、跨提供商模型切换或离线图片瘦身，
+    // 但会正常保留并入队同一任务上的目录失效等独立修复项。
     assert_eq!(ar.enqueue_unified(&target, &tasks), 1);
     assert_eq!(ar.queue.items.len(), 1);
     assert!(!ar.queue.items[0].kinds.migration);
     assert!(!ar.queue.items[0].kinds.model);
-    assert!(ar.queue.items[0].kinds.images);
+    assert!(ar.queue.items[0].kinds.roots);
+    assert!(!ar.queue.items[0].kinds.images);
     assert!(!ar.queue.items[0].automatic);
     assert_eq!(ar.queue.items[0].migration_from, None);
     ar.save();
 
     let mut ar = AutoRepair::load(dir.path());
     assert!(ar.cancel(&id));
+    assert!(ar.queue.items.is_empty());
+
+    // 纯超大历史图片任务不再通过 enqueue_unified 入队。
+    let img_only = vec![halcyon_core::unified_scan::UnifiedTask {
+        thread_id: id.clone(),
+        title: None,
+        project: None,
+        model_mismatch: None,
+        provider_mismatch: None,
+        can_migrate: false,
+        archived: false,
+        stale_roots: vec![],
+        lineage_breaks: vec![],
+        oversized_images: 3,
+    }];
+    assert_eq!(ar.enqueue_unified(&target, &img_only), 0);
     assert!(ar.queue.items.is_empty());
 
     // 纯跨提供商任务（无独立修复项）不会被「修复」流程入队。

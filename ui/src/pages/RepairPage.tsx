@@ -50,7 +50,7 @@ function formatRelativeTime(ts: number | null): string {
 
 type BackupModeChoice = "keep" | "older" | "all";
 type TaskViewTab = "active" | "archived" | "all";
-type TaskStatusFilter = "all" | "healthy" | "needs_repair" | "complex";
+type TaskStatusFilter = "all" | "healthy" | "needs_repair" | "complex" | "has_images";
 
 interface UnifiedListRow {
   threadId: string;
@@ -74,13 +74,12 @@ interface UnifiedListRow {
   inv: TaskSummary | null;
 }
 
-/// 仅统计真正的待修复项（提供商差异不再计入任务故障，跨提供商任务不计模型不匹配）。
+/// 仅统计真正的待修复项（提供商差异交由更改提供商处理，超大历史图片瘦身作为独立专项优化）。
 function rowHasIssue(r: UnifiedListRow): boolean {
   return (
     (r.providerMismatch == null && r.modelMismatch != null) ||
     r.staleRootsCount > 0 ||
-    r.lineageBreaksCount > 0 ||
-    r.oversizedImages > 0
+    r.lineageBreaksCount > 0
   );
 }
 
@@ -296,7 +295,9 @@ function AutoRepairSection({
                     ? `更改提供商：${item.migrationFrom} → ${item.targetProvider || queue?.targetProvider || "目标提供商"}`
                     : item.targetProvider && item.targetModel && item.kinds?.model
                       ? `更改模型：${item.targetProvider} / ${item.targetModel}`
-                      : "待执行"}
+                      : item.kinds?.images && !item.kinds?.model && !item.kinds?.roots && !item.kinds?.lineage
+                        ? "图片瘦身"
+                        : "待执行"}
                   <button className="link-btn" disabled={executing} onClick={() => onCancel(item.threadId)}>
                     取消
                   </button>
@@ -440,6 +441,7 @@ export default function RepairPage({
   defaultModel,
   onScan,
   onRepairSelected,
+  onEnqueueImageSlim,
   repairUnavailable,
   scanning,
   repairProgress,
@@ -471,6 +473,7 @@ export default function RepairPage({
   defaultModel: string | null;
   onScan: (single: boolean, includeArchived: boolean) => Promise<UnifiedTask[] | null>;
   onRepairSelected: (threadIds: string[]) => Promise<boolean>;
+  onEnqueueImageSlim: (threadIds: string[]) => Promise<ProviderChangeReport | null>;
   repairUnavailable: boolean;
   scanning: boolean;
   repairProgress: RepairProgress | null;
@@ -506,6 +509,7 @@ export default function RepairPage({
   const [actionBusy, setActionBusy] = useState(false);
   const [batchMessage, setBatchMessage] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [deleteTargetIds, setDeleteTargetIds] = useState<string[] | null>(null);
+  const [imageSlimConfirmIds, setImageSlimConfirmIds] = useState<string[] | null>(null);
   const [backupBeforeDelete, setBackupBeforeDelete] = useState(false);
   const [showQueuePanel, setShowQueuePanel] = useState(true);
   const [showBackupPanel, setShowBackupPanel] = useState(false);
@@ -607,6 +611,7 @@ export default function RepairPage({
       setDetailError(null);
       setChangeProviderIds(null);
       setDeleteTargetIds(null);
+      setImageSlimConfirmIds(null);
       setBatchMessage(null);
       setSelectedIds([]);
     }
@@ -764,6 +769,7 @@ export default function RepairPage({
     if (statusFilter === "healthy" && (rowHasIssue(r) || r.hasComplexCheckpoint)) return false;
     if (statusFilter === "needs_repair" && !rowHasIssue(r)) return false;
     if (statusFilter === "complex" && !r.hasComplexCheckpoint) return false;
+    if (statusFilter === "has_images" && r.oversizedImages === 0) return false;
     const q = searchQuery.trim().toLowerCase();
     if (q) {
       const hay = [r.threadId, r.title, r.project, r.inv?.cwd, r.model, r.modelProvider]
@@ -830,6 +836,15 @@ export default function RepairPage({
   const visibleSelectedRepairIds = visibleRepairableIds.filter((id) => effectiveSelectedSet.has(id));
   const manageSelectedIds = filteredRows
     .filter((r) => r.fromInventory && !queuedIds.has(r.threadId) && effectiveSelectedSet.has(r.threadId))
+    .map((r) => r.threadId);
+  const imageSlimSelectedIds = filteredRows
+    .filter(
+      (r) =>
+        !r.archived &&
+        !queuedIds.has(r.threadId) &&
+        r.oversizedImages > 0 &&
+        effectiveSelectedSet.has(r.threadId),
+    )
     .map((r) => r.threadId);
   const anyCheckedCount = visibleCheckableIds.filter((id) => effectiveSelectedSet.has(id)).length;
   const visibleSelectableCount = visibleRepairableIds.length;
@@ -1031,6 +1046,7 @@ export default function RepairPage({
             <option value="all">全部状态</option>
             <option value="healthy">正常</option>
             <option value="needs_repair">有待修复项</option>
+            <option value="has_images">可瘦身图片</option>
             <option value="complex">复杂检查点</option>
           </select>
         </div>
@@ -1114,6 +1130,18 @@ export default function RepairPage({
                 {codexRunning
                   ? `排队修复所选 (${visibleSelectedRepairCount})`
                   : `修复所选 (${visibleSelectedRepairCount})`}
+              </button>
+              <button
+                disabled={repairUnavailable || imageSlimSelectedIds.length === 0}
+                title={
+                  imageSlimSelectedIds.length === 0
+                    ? "请先勾选含可瘦身明文大图（> 64 KB 且超出保留 5 张）的未归档任务"
+                    : "显式将所选任务中的旧工具大图永久替换为占位文本"
+                }
+                aria-haspopup="dialog"
+                onClick={() => setImageSlimConfirmIds(imageSlimSelectedIds)}
+              >
+                图片瘦身 ({imageSlimSelectedIds.length})
               </button>
               <button
                 disabled={actionBusy || codexRunning || manageSelectedIds.length === 0}
@@ -1268,6 +1296,41 @@ export default function RepairPage({
           ) : (
             <MigrationDetails result={preview} />
           )}
+        </MigrationDialog>
+      )}
+
+      {imageSlimConfirmIds && imageSlimConfirmIds.length > 0 && (
+        <MigrationDialog
+          title="确认历史图片瘦身"
+          titleId="image-slim-confirm-title"
+          onClose={() => setImageSlimConfirmIds(null)}
+        >
+          <p>
+            将对所选 <strong>{imageSlimConfirmIds.length}</strong> 个任务永久替换历史中
+            <code> &gt; 64 KB </code> 的旧工具图片（保留最近 5 张不动）。
+          </p>
+          <p className="hint">
+            改写前会创建带时间戳备份、联动回填子分片血缘偏移并重置分页历史投影。
+            {codexRunning ? " Codex 正在运行，提交后将排队并在完全退出后执行。" : " 确认后立即执行。"}
+          </p>
+          <div className="dialog-actions">
+            <button onClick={() => setImageSlimConfirmIds(null)}>取消</button>
+            <button
+              className="primary"
+              disabled={repairUnavailable}
+              onClick={async () => {
+                const ids = [...imageSlimConfirmIds];
+                setImageSlimConfirmIds(null);
+                const report = await onEnqueueImageSlim(ids);
+                if (report && report.enqueued > 0) {
+                  setSelectedIds((prev) => prev.filter((id) => !ids.includes(id)));
+                  setShowQueuePanel(true);
+                }
+              }}
+            >
+              {codexRunning ? "确认并排队瘦身" : "确认瘦身"}
+            </button>
+          </div>
         </MigrationDialog>
       )}
 

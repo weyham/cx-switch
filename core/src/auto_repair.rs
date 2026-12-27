@@ -249,57 +249,6 @@ impl BatchRepairSummary {
     }
 }
 
-fn should_followup_image_slim(
-    is_explicit_target: bool,
-    already_slimming_images: bool,
-    was_compressed_before: bool,
-    is_plain_jsonl_after: bool,
-    image_outputs_after: usize,
-) -> bool {
-    !is_explicit_target
-        && !already_slimming_images
-        && was_compressed_before
-        && is_plain_jsonl_after
-        && image_outputs_after > crate::config::DEFAULT_IMAGE_SLIM_KEEP_RECENT
-}
-
-fn thread_active_rollout_path(codex_home: &Path, thread_id: &str) -> Option<PathBuf> {
-    let db = crate::codex_paths::state_db_path(codex_home);
-    if !db.is_file() {
-        return None;
-    }
-    let conn =
-        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .ok()?;
-    let raw: Option<String> = conn
-        .query_row(
-            "SELECT rollout_path FROM threads WHERE id = ?1",
-            [thread_id],
-            |r| r.get(0),
-        )
-        .ok()?;
-    let trimmed = raw?.trim().to_string();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let raw_path = Path::new(&trimmed);
-    if let Ok(sessions_root) = crate::codex_paths::sessions_dir(codex_home).canonicalize() {
-        if let Ok(resolved) = crate::migration::resolve_active_shard_path(&sessions_root, raw_path)
-        {
-            return Some(resolved);
-        }
-    }
-    if raw_path.starts_with("archived_sessions") {
-        if let Ok(archived_root) =
-            crate::codex_paths::archived_sessions_dir(codex_home).canonicalize()
-        {
-            let rel = raw_path.strip_prefix("archived_sessions").ok()?;
-            return crate::migration::resolve_active_shard_path(&archived_root, rel).ok();
-        }
-    }
-    None
-}
-
 fn is_external_codex_running(
     active_child_pid: &std::sync::atomic::AtomicU32,
     running: &impl Fn(&[u32]) -> bool,
@@ -824,8 +773,134 @@ impl AutoRepair {
         Ok(ProviderChangeReport { enqueued, skipped })
     }
 
-    /// 修复页「修复所选」：仅处理独立修复项（同提供商模型不匹配、目录失效、血缘断链、图片瘦身）。
-    /// 跨提供商迁移与显式模型切换统一走 `enqueue_provider_change`。
+    /// 独立专项「图片瘦身」入队：仅对未归档、非自动审查、明文 `.jsonl` 存在超限历史图片
+    /// 且不与待执行迁移/显式目标变更冲突的任务置位 `kinds.images = true`。
+    pub fn enqueue_image_slim(
+        &mut self,
+        codex_home: &Path,
+        thread_ids: &[String],
+    ) -> Result<ProviderChangeReport, String> {
+        if crate::migration::has_pending_migration(codex_home) {
+            return Err("发现未完成的迁移，请先核对相邻备份并恢复".to_string());
+        }
+        let inventory = crate::task_center::list_tasks(
+            codex_home,
+            None,
+            &crate::task_center::TaskFilter {
+                include_archived: true,
+                include_guardian_review: true,
+                ..Default::default()
+            },
+        );
+        let by_id: std::collections::HashMap<&str, &crate::task_center::TaskSummary> = inventory
+            .iter()
+            .map(|t| (t.thread_id.as_str(), t))
+            .collect();
+
+        let mut seen = std::collections::HashSet::new();
+        let mut enqueued = 0usize;
+        let mut skipped = Vec::new();
+        for raw_id in thread_ids {
+            let tid = raw_id.trim();
+            if tid.is_empty() || !seen.insert(tid.to_string()) {
+                continue;
+            }
+            if self.queue.items.iter().any(|item| {
+                item.thread_id == tid && item.status == QueueStatus::Pending && item.kinds.images
+            }) {
+                skipped.push(ProviderChangeSkip {
+                    thread_id: tid.to_string(),
+                    title: by_id.get(tid).and_then(|t| t.title.clone()),
+                    reason: "已在待执行队列中".to_string(),
+                });
+                continue;
+            }
+            if self.queue.items.iter().any(|item| {
+                item.thread_id == tid
+                    && item.status == QueueStatus::Pending
+                    && (item.explicit_target().is_some() || item.kinds.migration)
+            }) {
+                skipped.push(ProviderChangeSkip {
+                    thread_id: tid.to_string(),
+                    title: by_id.get(tid).and_then(|t| t.title.clone()),
+                    reason: "该任务已有待执行的提供商/模型变更，请先等待完成或取消".to_string(),
+                });
+                continue;
+            }
+            let Some(task) = by_id.get(tid) else {
+                skipped.push(ProviderChangeSkip {
+                    thread_id: tid.to_string(),
+                    title: None,
+                    reason: "未找到该任务".to_string(),
+                });
+                continue;
+            };
+            if task.archived {
+                skipped.push(ProviderChangeSkip {
+                    thread_id: tid.to_string(),
+                    title: task.title.clone(),
+                    reason: "已归档任务不可瘦身，请先取消归档".to_string(),
+                });
+                continue;
+            }
+            if task.source == "guardian_review" {
+                skipped.push(ProviderChangeSkip {
+                    thread_id: tid.to_string(),
+                    title: task.title.clone(),
+                    reason: "自动审查任务不支持图片瘦身".to_string(),
+                });
+                continue;
+            }
+            if task.oversized_images == 0 {
+                skipped.push(ProviderChangeSkip {
+                    thread_id: tid.to_string(),
+                    title: task.title.clone(),
+                    reason: format!(
+                        "无可瘦身的超大明文图片（保留最近 {} 张后无需处理，压缩分片暂不支持原地瘦身）",
+                        crate::config::DEFAULT_IMAGE_SLIM_KEEP_RECENT
+                    ),
+                });
+                continue;
+            }
+            if let Some(existing) = self.queue.items.iter_mut().find(|item| {
+                item.thread_id == tid
+                    && item.explicit_target().is_none()
+                    && !item.kinds.migration
+                    && matches!(item.status, QueueStatus::Pending | QueueStatus::Failed(_))
+            }) {
+                existing.kinds.images = true;
+                existing.status = QueueStatus::Pending;
+            } else {
+                self.queue.items.push(QueueItem {
+                    thread_id: tid.to_string(),
+                    title: task.title.clone(),
+                    project: task.project.clone(),
+                    status: QueueStatus::Pending,
+                    migration_from: None,
+                    target_provider: None,
+                    target_model: None,
+                    automatic: false,
+                    retry_after_ms: 0,
+                    kinds: RepairKinds {
+                        model: false,
+                        migration: false,
+                        roots: false,
+                        lineage: false,
+                        images: true,
+                    },
+                });
+            }
+            enqueued += 1;
+        }
+        if enqueued > 0 {
+            self.save();
+        }
+        Ok(ProviderChangeReport { enqueued, skipped })
+    }
+
+    /// 修复页「修复所选」：仅处理独立修复项（同提供商模型不匹配、目录失效、血缘断链）。
+    /// 跨提供商迁移与显式模型切换统一走 `enqueue_provider_change`；
+    /// 离线历史图片瘦身统一走 `enqueue_image_slim`（显式专项优化）。
     /// 遇到 `provider_mismatch.is_some()` 时仅跳过模型修复，保留其余独立修复项。
     pub fn enqueue_unified(&mut self, info: &ModelInfo, tasks: &[UnifiedTask]) -> usize {
         let target_compatible = crate::config::is_provider_model_compatible(
@@ -860,7 +935,7 @@ impl AutoRepair {
             }) {
                 continue;
             }
-            // 内容形态问题只走请求出口实时改写，不做静态离线修复。
+            // 内容形态问题只走请求出口实时改写；离线图片瘦身已拆为显式专项优化。
             let kinds = RepairKinds {
                 migration: false,
                 model: target_compatible
@@ -868,7 +943,7 @@ impl AutoRepair {
                     && task.provider_mismatch.is_none(),
                 roots: !task.stale_roots.is_empty(),
                 lineage: !task.lineage_breaks.is_empty(),
-                images: task.oversized_images > 0,
+                images: false,
             };
             if kinds.is_empty() {
                 continue;
@@ -1240,14 +1315,6 @@ impl AutoRepair {
                         loaded
                     };
                     if let Some(target_info) = target_info_opt {
-                        let active_before = if !is_explicit && !kinds.images {
-                            thread_active_rollout_path(codex_home, &thread_id)
-                        } else {
-                            None
-                        };
-                        let was_compressed_before = active_before
-                            .as_deref()
-                            .is_some_and(crate::repair::is_compressed_shard);
                         if client.is_none() && spawn_error.is_none() {
                             match codex_exe
                                 .ok_or_else(|| "找不到 Codex app-server".to_owned())
@@ -1356,56 +1423,6 @@ impl AutoRepair {
                         match step {
                             ModelRepairStep::Done(msgs) => {
                                 details.extend(msgs);
-                                // 修复流程下若 app-server 将 .jsonl.zst 解压落盘为明文 .jsonl，
-                                // 顺手检查并清理新暴露的超大历史图片，避免用户二次手动修复。
-                                if was_compressed_before
-                                    && errors.is_empty()
-                                    && !is_external_codex_running(&active_child_pid, &running)
-                                {
-                                    let active_after = thread_active_rollout_path(
-                                        codex_home, &thread_id,
-                                    )
-                                    .or_else(|| {
-                                        active_before.as_deref().map(|p| {
-                                            let name = p
-                                                .file_name()
-                                                .and_then(|n| n.to_str())
-                                                .unwrap_or("");
-                                            if let Some(stem) = name.strip_suffix(".zst") {
-                                                p.with_file_name(stem)
-                                            } else {
-                                                p.to_path_buf()
-                                            }
-                                        })
-                                    });
-                                    let is_plain_after = active_after.as_deref().is_some_and(|p| {
-                                        p.is_file() && crate::repair::is_writable_rollout_shard(p)
-                                    });
-                                    let image_outputs_after = if is_plain_after {
-                                        active_after
-                                            .as_deref()
-                                            .map(|p| crate::repair::scan_file(p).image_outputs)
-                                            .unwrap_or(0)
-                                    } else {
-                                        0
-                                    };
-                                    if should_followup_image_slim(
-                                        is_explicit,
-                                        kinds.images,
-                                        was_compressed_before,
-                                        is_plain_after,
-                                        image_outputs_after,
-                                    ) {
-                                        run_image_slim_pipeline(
-                                            codex_home,
-                                            &thread_id,
-                                            false,
-                                            &mut details,
-                                            &mut errors,
-                                            "（解压后联动）",
-                                        );
-                                    }
-                                }
                             }
                             ModelRepairStep::Skipped(msg) => {
                                 skipped = true;
@@ -2080,16 +2097,6 @@ mod tests {
     }
 
     #[test]
-    fn followup_image_slim_only_triggers_when_repair_decompresses_zst_with_excess_images() {
-        assert!(should_followup_image_slim(false, false, true, true, 6));
-        assert!(!should_followup_image_slim(false, false, true, true, 5));
-        assert!(!should_followup_image_slim(false, false, false, true, 12));
-        assert!(!should_followup_image_slim(false, false, true, false, 12));
-        assert!(!should_followup_image_slim(true, false, true, true, 12));
-        assert!(!should_followup_image_slim(false, true, true, true, 12));
-    }
-
-    #[test]
     fn explicit_target_and_non_coexistence_between_global_and_explicit_items() {
         let mk = |tp: Option<&str>, tm: Option<&str>| QueueItem {
             thread_id: "t1".to_string(),
@@ -2227,29 +2234,95 @@ mod tests {
     }
 
     #[test]
-    fn thread_active_rollout_path_falls_back_to_compressed_zst_shard() {
+    fn enqueue_image_slim_validates_plain_images_archived_and_explicit_targets() {
         let dir = tempfile::tempdir().unwrap();
-        let sessions = dir.path().join("sessions");
+        let home = dir.path();
+        let sessions = crate::codex_paths::sessions_dir(home);
+        let archived = crate::codex_paths::archived_sessions_dir(home);
         std::fs::create_dir_all(&sessions).unwrap();
-        let tid = "019a0000-0000-7000-8000-000000000202";
-        let zst_path = sessions.join(format!("rollout-2026-01-01T00-00-00-{tid}.jsonl.zst"));
-        std::fs::write(&zst_path, b"zst-placeholder").unwrap();
+        std::fs::create_dir_all(&archived).unwrap();
 
-        let db = rusqlite::Connection::open(dir.path().join("state_5.sqlite")).unwrap();
-        db.execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT);")
+        let big = "I".repeat(70 * 1024);
+        let make_img_rollout = |path: &Path, tid: &str, count: usize| {
+            let mut lines = vec![format!(
+                r#"{{"timestamp":"2026-09-21T00:00:00Z","type":"session_meta","payload":{{"id":"{tid}"}}}}"#
+            )];
+            for i in 0..count {
+                lines.push(format!(
+                    r#"{{"timestamp":"2026-09-21T00:00:00Z","type":"response_item","payload":{{"type":"function_call_output","call_id":"c{i}","output":[{{"type":"input_image","image_url":"data:image/png;base64,{big}"}}]}}}}"#
+                ));
+            }
+            std::fs::write(path, format!("{}\n", lines.join("\n"))).unwrap();
+        };
+
+        let id_ok = "019e0000-0000-7000-8000-000000000001";
+        let id_small = "019e0000-0000-7000-8000-000000000002";
+        let id_archived = "019e0000-0000-7000-8000-000000000003";
+        let id_explicit = "019e0000-0000-7000-8000-000000000004";
+        make_img_rollout(
+            &sessions.join(format!("rollout-2026-09-21T00-00-01-{id_ok}.jsonl")),
+            id_ok,
+            6,
+        );
+        make_img_rollout(
+            &sessions.join(format!("rollout-2026-09-21T00-00-02-{id_small}.jsonl")),
+            id_small,
+            3,
+        );
+        make_img_rollout(
+            &archived.join(format!("rollout-2026-09-21T00-00-03-{id_archived}.jsonl")),
+            id_archived,
+            6,
+        );
+        make_img_rollout(
+            &sessions.join(format!("rollout-2026-09-21T00-00-04-{id_explicit}.jsonl")),
+            id_explicit,
+            6,
+        );
+
+        let mut ar = AutoRepair::load(home);
+        ar.queue.items.push(QueueItem {
+            thread_id: id_explicit.to_string(),
+            title: None,
+            project: None,
+            status: QueueStatus::Pending,
+            migration_from: None,
+            target_provider: Some("halcyon".to_string()),
+            target_model: Some("hcy-demo/m1".to_string()),
+            automatic: false,
+            retry_after_ms: 0,
+            kinds: RepairKinds::model_only(),
+        });
+
+        let report = ar
+            .enqueue_image_slim(
+                home,
+                &[
+                    id_ok.to_string(),
+                    id_small.to_string(),
+                    id_archived.to_string(),
+                    id_explicit.to_string(),
+                    "missing-id".to_string(),
+                ],
+            )
             .unwrap();
-        db.execute(
-            "INSERT INTO threads VALUES (?1, ?2)",
-            rusqlite::params![
-                tid,
-                format!("sessions/rollout-2026-01-01T00-00-00-{tid}.jsonl")
-            ],
-        )
-        .unwrap();
+        assert_eq!(report.enqueued, 1);
+        assert_eq!(report.skipped.len(), 4);
+        assert!(ar
+            .queue
+            .items
+            .iter()
+            .any(|i| i.thread_id == id_ok && i.kinds.images && !i.kinds.model && !i.kinds.migration));
+        assert!(ar
+            .queue
+            .items
+            .iter()
+            .any(|i| i.thread_id == id_explicit && !i.kinds.images && i.explicit_target().is_some()));
 
-        let resolved = thread_active_rollout_path(dir.path(), tid).expect("应回退命中 .jsonl.zst");
-        assert_eq!(resolved, zst_path.canonicalize().unwrap());
-        assert!(crate::repair::is_compressed_shard(&resolved));
+        // 重复入队同一任务应被跳过。
+        let dup = ar.enqueue_image_slim(home, &[id_ok.to_string()]).unwrap();
+        assert_eq!(dup.enqueued, 0);
+        assert_eq!(dup.skipped.len(), 1);
     }
 
     #[test]

@@ -882,17 +882,16 @@ fn matches_filter(task: &TaskSummary, filter: &TaskFilter) -> bool {
                 task.model_mismatch.is_none()
                     && task.stale_roots_count == 0
                     && task.lineage_breaks_count == 0
-                    && task.oversized_images == 0
                     && !task.has_complex_checkpoint
             }
             "complex" => task.has_complex_checkpoint,
+            "has_images" => task.oversized_images > 0,
             "migratable" => task.can_migrate,
             "blocked" => task.provider_mismatch.is_some() && !task.can_migrate,
             "needs_repair" => {
                 task.model_mismatch.is_some()
                     || task.stale_roots_count > 0
                     || task.lineage_breaks_count > 0
-                    || task.oversized_images > 0
             }
             "archived" => task.archived,
             "cwd_missing" => task.cwd_exists == Some(false),
@@ -1784,6 +1783,64 @@ mod tests {
         );
         assert!(!needs_repair.iter().any(|t| t.thread_id == id_normal));
         assert!(!needs_repair.iter().any(|t| t.thread_id == id_complex));
+
+        // 验证 has_images 筛选与 needs_repair / healthy 解耦。
+        let mut pure_img = TaskSummary {
+            thread_id: "img-only".to_string(),
+            title: None,
+            project: None,
+            cwd: None,
+            cwd_exists: None,
+            model_provider: Some("openai".to_string()),
+            model: Some("gpt-5".to_string()),
+            reasoning_effort: None,
+            source: "normal".to_string(),
+            archived: false,
+            created_at: None,
+            updated_at: None,
+            rollout_path: None,
+            shard_format: ".jsonl".to_string(),
+            shard_count: 1,
+            total_bytes: 1024,
+            has_complex_checkpoint: false,
+            provider_mismatch: None,
+            model_mismatch: None,
+            can_migrate: false,
+            migrate_block_reason: None,
+            stale_roots_count: 0,
+            lineage_breaks_count: 0,
+            oversized_images: 2,
+            is_parent_of_others: false,
+        };
+        assert!(matches_filter(
+            &pure_img,
+            &TaskFilter {
+                status: Some("has_images".to_string()),
+                ..Default::default()
+            }
+        ));
+        assert!(matches_filter(
+            &pure_img,
+            &TaskFilter {
+                status: Some("healthy".to_string()),
+                ..Default::default()
+            }
+        ));
+        assert!(!matches_filter(
+            &pure_img,
+            &TaskFilter {
+                status: Some("needs_repair".to_string()),
+                ..Default::default()
+            }
+        ));
+        pure_img.oversized_images = 0;
+        assert!(!matches_filter(
+            &pure_img,
+            &TaskFilter {
+                status: Some("has_images".to_string()),
+                ..Default::default()
+            }
+        ));
     }
 
     #[test]

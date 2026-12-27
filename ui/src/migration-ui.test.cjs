@@ -79,6 +79,7 @@ const mocks = {
                     nextEnqueueCount = undefined;
                     return { enqueued };
                 }
+                case 'enqueue_image_slim': return { enqueued: args.threadIds.length, skipped: [] };
                 case 'execute_auto_repair_now': return { done: 0, failed: 0, skipped: 1 };
                 case 'cancel_auto_repair_item': return { cancelled: true };
                 case 'preview_migration': return new Promise(resolve => { resolvePreview = resolve; });
@@ -221,35 +222,36 @@ test('独立修复解耦、单一选择模型、导出筛选、队列、预检�
         task('flag', { canMigrate: true }),
     ];
     await scan();
-    // 纯提供商差异与无独立修复的任务不可被「修复所选」选中；
-    // 跨提供商但带独立修复项的任务（mixed/roots/images）与同提供商模型不匹配任务（same）默认勾选。
-    for (const id of ['migrate', 'legacy', 'blocked', 'flag']) {
+    // 纯提供商差异与纯超大图片任务不可被「修复所选」自动选中；
+    // 跨提供商但带独立修复项（mixed/roots）与同提供商模型不匹配（same）默认勾选。
+    for (const id of ['migrate', 'legacy', 'blocked', 'flag', 'images']) {
         assert.equal(box(id).disabled, true);
         assert.equal(box(id).checked, false);
     }
-    for (const id of ['same', 'mixed', 'roots', 'images']) {
+    for (const id of ['same', 'mixed', 'roots']) {
         assert.equal(box(id).disabled, false);
         assert.equal(box(id).checked, true);
     }
-    assert.match(html, /可修复 4/);
-    assert.match(html, /已选 4 \/ 4/);
+    assert.match(html, /可修复 3/);
+    assert.match(html, /已选 3 \/ 3/);
     assert.doesNotMatch(html, /有待修复\/冲突项/);
-    assert.match(html, /4 个待修复项/);
+    assert.match(html, /3 个待修复项/);
     let release;
     hold = new Promise(r => { release = r; });
-    const click = button('排队修复所选 (4)').onClick, one = click();
+    const click = button('排队修复所选 (3)').onClick, one = click();
     await click();
     assert.equal(enqueued().length, 1);
-    assert.deepEqual(enqueued(), [{ threadIds: ['same', 'mixed', 'roots', 'images'] }]);
+    assert.deepEqual(enqueued(), [{ threadIds: ['same', 'mixed', 'roots'] }]);
     release();
     await one;
     hold = null;
     await tick();
     assert.equal(dialog(), undefined);
     assert.equal(callArgs('execute_auto_repair_now').length, 0);
-    context.diagnostic('repair IPC sends threadIds only and keeps independent repairs on cross-provider tasks');
+    context.diagnostic('repair IPC sends threadIds only and excludes pure oversized image tasks');
 
-    // 单选/全选/筛选变化与提交计数严格一致，且导出报告携带 statusFilter。
+    // 单选/全选/筛选变化与提交计数严格一致，且导出报告携带 statusFilter；
+    // 专项「图片瘦身 (N)」需显式勾选并二次确认后调用 enqueue_image_slim。
     inventoryTasks = [
         {
             threadId: 'inv-healthy',
@@ -267,7 +269,7 @@ test('独立修复解耦、单一选择模型、导出筛选、队列、预检�
             modelMismatch: null,
             staleRootsCount: 0,
             lineageBreaksCount: 0,
-            oversizedImages: 0,
+            oversizedImages: 2,
             canMigrate: false,
         },
         {
@@ -305,10 +307,26 @@ test('独立修复解耦、单一选择模型、导出筛选、队列、预检�
     await tick();
     assert.match(html, /已选 1 \/ 1/);
     assert.equal(button('更改提供商 (1)').disabled, false);
+    assert.equal(button('图片瘦身 (1)').disabled, false);
     assert.equal(button('修复所选').disabled, true);
+    button('图片瘦身 (1)').onClick();
+    render();
+    assert.ok(dialog());
+    assert.match(html, /确认历史图片瘦身/);
+    await button('确认并排队瘦身').onClick();
+    await tick();
+    assert.deepEqual(callArgs('enqueue_image_slim'), [{ threadIds: ['inv-healthy'] }]);
+    assert.equal(dialog(), undefined);
     await button('导出 JSON').onClick();
     await tick();
     assert.equal(callArgs('export_tasks_report').at(-1).filter.status, 'healthy');
+    statusSelect().onChange({ target: { value: 'has_images' } });
+    render();
+    await tick();
+    assert.match(html, /全选 \(1\)/);
+    await button('导出 JSON').onClick();
+    await tick();
+    assert.equal(callArgs('export_tasks_report').at(-1).filter.status, 'has_images');
     statusSelect().onChange({ target: { value: 'complex' } });
     render();
     await tick();
