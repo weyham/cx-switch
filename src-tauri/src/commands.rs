@@ -1149,6 +1149,26 @@ pub async fn enqueue_provider_change(
     .await
     .map_err(|e| format!("修改提供商入队异常：{e}"))??;
     let (updated_ar, summary) = report;
+    let mut reason_counts: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    for item in &summary.skipped {
+        *reason_counts.entry(item.reason.as_str()).or_insert(0) += 1;
+    }
+    let skipped_summary = if reason_counts.is_empty() {
+        "无".to_string()
+    } else {
+        reason_counts
+            .into_iter()
+            .map(|(reason, count)| format!("{reason}={count}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    log::info!(
+        "修改提供商入队完成：enqueued={} skipped={} reasons=[{}]",
+        summary.enqueued,
+        summary.skipped.len(),
+        skipped_summary
+    );
     {
         let mut guard = state.auto_repair.lock().unwrap();
         if *state.auto_repair_executing.lock().unwrap() {
