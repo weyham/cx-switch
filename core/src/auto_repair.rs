@@ -354,20 +354,40 @@ fn is_external_codex_running(
     }
 }
 
+fn reset_projection_after_mutation(
+    codex_home: &Path,
+    thread_id: &str,
+    roots: &[PathBuf],
+    details: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) {
+    // 瘦身或血缘回填改变分片字节长度后，分页历史投影游标可能越过 EOF，
+    // 仅在确实发生改动时重置投影并创建一致性备份。
+    match crate::repair::reset_thread_projection(codex_home, thread_id, roots) {
+        Ok((summary, n)) => {
+            details.push(format!("投影重置：{summary}（清除 {n} 行）"));
+        }
+        Err(e) => errors.push(format!("投影重置失败: {e}")),
+    }
+}
+
 fn run_image_slim_pipeline(
     codex_home: &Path,
     thread_id: &str,
+    run_lineage_check: bool,
     details: &mut Vec<String>,
     errors: &mut Vec<String>,
     reason_suffix: &str,
 ) {
     let roots = crate::codex_paths::all_sessions_dirs(codex_home);
     let keep_recent = crate::config::DEFAULT_IMAGE_SLIM_KEEP_RECENT;
+    let mut mutated = false;
     match crate::repair::slim_thread_images(thread_id, &roots, keep_recent) {
         Ok(report) if report.slimmed == 0 => {
             details.push(format!("图片瘦身：扫描已无需瘦身{reason_suffix}"));
         }
         Ok(report) => {
+            mutated = true;
             let saved_mb =
                 report.bytes_before.saturating_sub(report.bytes_after) as f64 / 1024.0 / 1024.0;
             details.push(format!(
@@ -380,29 +400,35 @@ fn run_image_slim_pipeline(
                     .iter()
                     .map(|b| format!("备份 {}", b.display())),
             );
+            // 直接消费瘦身阶段产出的血缘回填与错误，避免重复跑一遍血缘修复。
+            if !report.lineage_backfills.is_empty() {
+                details.push(format!(
+                    "血缘断链：回填 {} 处（图片瘦身联动）",
+                    report.lineage_backfills.len()
+                ));
+                details.extend(report.lineage_backfills);
+            }
+            errors.extend(report.lineage_errors);
         }
         Err(e) => errors.push(format!("图片瘦身失败: {e}")),
     }
-    // 瘦身改变分片字节长度，血缘偏移必须重算——即使用户没勾选血缘类。
-    let (fixes, lineage_errors) = crate::repair::repair_lineage_breaks(thread_id, &roots);
-    if !fixes.is_empty() {
-        details.push(format!("血缘断链：回填 {} 处（图片瘦身联动）", fixes.len()));
-        details.extend(fixes);
-    }
-    let (fatal, warnings): (Vec<_>, Vec<_>) = lineage_errors
-        .into_iter()
-        .partition(crate::repair::LineageIssue::is_fatal);
-    for w in &warnings {
-        details.push(format!("血缘警告（跳过）：{w}"));
-    }
-    errors.extend(fatal.into_iter().map(|i| i.message));
-    // 瘦身同样让分页历史投影游标越过 EOF（最近的对话在 UI 消失），
-    // 重置投影让 Codex 从 rollout 重新投影。
-    match crate::repair::reset_thread_projection(codex_home, thread_id, &roots) {
-        Ok((summary, n)) => {
-            details.push(format!("投影重置：{summary}（清除 {n} 行）"));
+    if run_lineage_check && errors.is_empty() {
+        let (fixes, lineage_errors) = crate::repair::repair_lineage_breaks(thread_id, &roots);
+        if !fixes.is_empty() {
+            mutated = true;
+            details.push(format!("血缘断链：回填 {} 处", fixes.len()));
+            details.extend(fixes);
         }
-        Err(e) => errors.push(format!("投影重置失败: {e}")),
+        let (fatal, warnings): (Vec<_>, Vec<_>) = lineage_errors
+            .into_iter()
+            .partition(crate::repair::LineageIssue::is_fatal);
+        for w in &warnings {
+            details.push(format!("血缘警告（跳过）：{w}"));
+        }
+        errors.extend(fatal.into_iter().map(|i| i.message));
+    }
+    if mutated {
+        reset_projection_after_mutation(codex_home, thread_id, &roots, details, errors);
     }
 }
 
@@ -1168,11 +1194,21 @@ impl AutoRepair {
                     Err(e) => errors.push(format!("目录失效修复失败: {e}")),
                 }
             }
-            if kinds.lineage && errors.is_empty() {
+            if kinds.images && !kinds.migration && errors.is_empty() {
+                run_image_slim_pipeline(
+                    codex_home,
+                    &thread_id,
+                    kinds.lineage,
+                    &mut details,
+                    &mut errors,
+                    "",
+                );
+            } else if kinds.lineage && errors.is_empty() {
                 let roots = crate::codex_paths::all_sessions_dirs(codex_home);
                 let (fixes, lineage_errors) =
                     crate::repair::repair_lineage_breaks(&thread_id, &roots);
-                if !fixes.is_empty() {
+                let mutated = !fixes.is_empty();
+                if mutated {
                     details.push(format!("血缘断链：回填 {} 处", fixes.len()));
                     details.extend(fixes);
                 }
@@ -1183,16 +1219,15 @@ impl AutoRepair {
                     details.push(format!("血缘警告（跳过）：{w}"));
                 }
                 errors.extend(fatal.into_iter().map(|i| i.message));
-                // 回填改变分片字节长度，同步重置分页历史投影。
-                match crate::repair::reset_thread_projection(codex_home, &thread_id, &roots) {
-                    Ok((summary, n)) => {
-                        details.push(format!("投影重置：{summary}（清除 {n} 行）"));
-                    }
-                    Err(e) => errors.push(format!("投影重置失败: {e}")),
+                if mutated {
+                    reset_projection_after_mutation(
+                        codex_home,
+                        &thread_id,
+                        &roots,
+                        &mut details,
+                        &mut errors,
+                    );
                 }
-            }
-            if kinds.images && !kinds.migration && errors.is_empty() {
-                run_image_slim_pipeline(codex_home, &thread_id, &mut details, &mut errors, "");
             }
             let mut skipped = false;
             if kinds.model && !kinds.migration && errors.is_empty() {
@@ -1406,6 +1441,7 @@ impl AutoRepair {
                                         run_image_slim_pipeline(
                                             codex_home,
                                             &thread_id,
+                                            false,
                                             &mut details,
                                             &mut errors,
                                             "（解压后联动）",

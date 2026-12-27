@@ -472,7 +472,7 @@ export type CleanupPolicy =
 export interface BackupEntry {
   path: string;
   originalKey: string;
-  kind: "migration" | "slim" | "projection";
+  kind: "migration" | "slim" | "lineage" | "globalState" | "projection" | "deletedTask";
   bytes: number;
   modifiedMs: number;
 }

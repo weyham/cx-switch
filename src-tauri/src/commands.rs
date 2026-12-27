@@ -977,8 +977,9 @@ pub async fn scan_repair_backups(
 ) -> Result<halcyon_core::backup_cleanup::CleanupPreview, String> {
     let home = crate::auto_repair_loop::codex_home()
         .ok_or_else(|| "找不到用户主目录，无法扫描历史备份".to_string())?;
+    let data_dir = crate::auto_repair_loop::data_dir();
     tauri::async_runtime::spawn_blocking(move || {
-        halcyon_core::backup_cleanup::preview_cleanup(&home, policy)
+        halcyon_core::backup_cleanup::preview_cleanup_with_data_dir(&home, Some(&data_dir), policy)
     })
     .await
     .map_err(|e| format!("扫描历史备份失败：{e}"))
@@ -992,13 +993,19 @@ pub async fn cleanup_repair_backups(
 ) -> Result<halcyon_core::backup_cleanup::CleanupResult, String> {
     let home = crate::auto_repair_loop::codex_home()
         .ok_or_else(|| "找不到用户主目录，无法清理历史备份".to_string())?;
+    let data_dir = crate::auto_repair_loop::data_dir();
     let gate = crate::auto_repair_loop::ExecutionGate::try_acquire(
         &app.state::<ShimState>().auto_repair_executing,
     )
     .ok_or_else(|| "自动修复或任务操作正在执行，请等待本轮结束后再清理备份".to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
         let _gate = gate;
-        halcyon_core::backup_cleanup::cleanup_backups(&home, policy, false)
+        halcyon_core::backup_cleanup::cleanup_backups_with_data_dir(
+            &home,
+            Some(&data_dir),
+            policy,
+            false,
+        )
     })
     .await
     .map_err(|e| format!("清理历史备份失败：{e}"))?

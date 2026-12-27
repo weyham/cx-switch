@@ -1,13 +1,17 @@
-//! Halcyon 历史备份扫描与安全清理（B13）。
+//! Halcyon 历史备份扫描与安全清理。
 //!
-//! 仅扫描 Halcyon 自身生成的白名单备份文件（严禁触碰 `config.toml.bak-*`、
+//! 仅扫描 Halcyon 自身生成的白名单备份（严禁触碰 `config.toml.bak-*`、
 //! `plugins/`、`.tmp/`、`node_modules/` 等外部备份）：
 //! - `codex_home` 根目录（不递归）：
 //!   - `state_5.sqlite.bak-migration-*`
 //!   - `thread_history_1.sqlite.bak-projection-*`
+//!   - `.codex-global-state.sqlite.bak-halcyon-*`
 //! - `codex_home/sessions` 与 `codex_home/archived_sessions`（递归，不跟随符号链接）：
 //!   - `*.bak-migration-*`
 //!   - `*.bak-slim-*`
+//!   - `*.bak-lineage-*`
+//! - `<data_dir>/deleted-backups/`（仅直接一级子目录，不跟随符号链接）：
+//!   - `<YYYYMMDD>-<HHMMSS>-<thread_id>/`（内部仅含 `manifest.json` 与合法 rollout 分片）
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -22,7 +26,10 @@ const MS_PER_DAY: u64 = 86_400_000;
 pub enum BackupKind {
     Migration,
     Slim,
+    Lineage,
+    GlobalState,
     Projection,
+    DeletedTask,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +101,11 @@ fn classify_root_backup(file_name: &str) -> Option<(&'static str, BackupKind)> {
             return Some(("thread_history_1.sqlite", BackupKind::Projection));
         }
     }
+    if let Some(suffix) = file_name.strip_prefix(".codex-global-state.sqlite.bak-halcyon-") {
+        if !suffix.is_empty() {
+            return Some((".codex-global-state.sqlite", BackupKind::GlobalState));
+        }
+    }
     None
 }
 
@@ -108,7 +120,57 @@ fn classify_session_backup(file_name: &str) -> Option<(&str, BackupKind)> {
             return Some((base, BackupKind::Slim));
         }
     }
+    if let Some((base, suffix)) = file_name.split_once(".bak-lineage-") {
+        if !base.is_empty() && !suffix.is_empty() {
+            return Some((base, BackupKind::Lineage));
+        }
+    }
     None
+}
+
+/// 严格校验 `<data_dir>/deleted-backups/<YYYYMMDD>-<HHMMSS>-<thread_id>/` 目录名并返回 `thread_id`。
+fn classify_deleted_backup_dir(dir_name: &str) -> Option<&str> {
+    let bytes = dir_name.as_bytes();
+    if bytes.len() <= 16 || bytes[8] != b'-' || bytes[15] != b'-' {
+        return None;
+    }
+    if !bytes[..8].iter().all(u8::is_ascii_digit) || !bytes[9..15].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let tid = &dir_name[16..];
+    if tid.is_empty()
+        || !tid
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    Some(tid)
+}
+
+fn is_allowed_deleted_backup_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name == "manifest.json" || crate::repair::is_rollout_shard(path)
+}
+
+fn inspect_deleted_backup_dir(dir: &Path) -> Option<(u64, Vec<PathBuf>)> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut total_bytes = 0u64;
+    let mut files = Vec::new();
+    for entry in rd {
+        let entry = entry.ok()?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() || !is_allowed_deleted_backup_file(&path)
+        {
+            return None;
+        }
+        total_bytes = total_bytes.saturating_add(meta.len());
+        files.push(path);
+    }
+    Some((total_bytes, files))
 }
 
 fn normalize_rel_key(rel_dir: &Path, base_name: &str) -> String {
@@ -166,6 +228,11 @@ fn walk_session_dir(root_label: &str, dir: &Path, base_dir: &Path, out: &mut Vec
 
 /// 扫描 `codex_home` 下全部属于 Halcyon 白名单的历史备份文件（只读，不跟随符号链接）。
 pub fn scan_backups(codex_home: &Path) -> BackupScanSummary {
+    scan_backups_with_data_dir(codex_home, None)
+}
+
+/// 同 [`scan_backups`]，并可选扫描 `<data_dir>/deleted-backups/` 下的任务删前备份目录。
+pub fn scan_backups_with_data_dir(codex_home: &Path, data_dir: Option<&Path>) -> BackupScanSummary {
     let mut entries = Vec::new();
     if let Ok(rd) = std::fs::read_dir(codex_home) {
         for entry in rd.flatten() {
@@ -195,6 +262,41 @@ pub fn scan_backups(codex_home: &Path) -> BackupScanSummary {
         if let Ok(meta) = std::fs::symlink_metadata(&dir) {
             if meta.is_dir() && !meta.file_type().is_symlink() {
                 walk_session_dir(sub, &dir, &dir, &mut entries);
+            }
+        }
+    }
+    if let Some(data_dir) = data_dir {
+        let deleted_root = crate::codex_paths::deleted_backups_dir(data_dir);
+        if let Ok(root_meta) = std::fs::symlink_metadata(&deleted_root) {
+            if root_meta.is_dir() && !root_meta.file_type().is_symlink() {
+                if let Ok(rd) = std::fs::read_dir(&deleted_root) {
+                    for entry in rd.flatten() {
+                        let path = entry.path();
+                        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                            continue;
+                        };
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            continue;
+                        }
+                        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                            continue;
+                        };
+                        let Some(tid) = classify_deleted_backup_dir(name) else {
+                            continue;
+                        };
+                        let Some((bytes, _)) = inspect_deleted_backup_dir(&path) else {
+                            continue;
+                        };
+                        let original_key = format!("deleted-backups/{tid}");
+                        entries.push(BackupEntry {
+                            path,
+                            original_key,
+                            kind: BackupKind::DeletedTask,
+                            bytes,
+                            modified_ms: modified_ms_from_meta(&meta),
+                        });
+                    }
+                }
             }
         }
     }
@@ -253,7 +355,16 @@ pub fn select_for_cleanup(
 
 /// 生成清理预览（汇总 + 命中的数量与字节数）。
 pub fn preview_cleanup(codex_home: &Path, policy: CleanupPolicy) -> CleanupPreview {
-    let summary = scan_backups(codex_home);
+    preview_cleanup_with_data_dir(codex_home, None, policy)
+}
+
+/// 同 [`preview_cleanup`]，并可选包含 `<data_dir>/deleted-backups/` 下的任务删前备份目录。
+pub fn preview_cleanup_with_data_dir(
+    codex_home: &Path,
+    data_dir: Option<&Path>,
+    policy: CleanupPolicy,
+) -> CleanupPreview {
+    let summary = scan_backups_with_data_dir(codex_home, data_dir);
     let matched = select_for_cleanup(&summary.entries, policy, now_ms());
     let match_bytes = matched.iter().map(|e| e.bytes).sum();
     CleanupPreview {
@@ -292,10 +403,20 @@ fn is_whitelisted_relative(canon_home: &Path, canon_path: &Path) -> bool {
 /// 按策略执行安全清理（fail closed）：
 /// 1. 拒绝在自动修复执行中或存在未完成迁移标记时清理；
 /// 2. 服务端重新扫描，拒绝任何外部传入路径；
-/// 3. 删除前逐项复核非符号链接、规范路径位于 `codex_home` 内且匹配精确白名单；
+/// 3. 删除前逐项复核非符号链接、规范路径位于 `codex_home`（或 `<data_dir>/deleted-backups`）内且匹配精确白名单；
 /// 4. 单项删除失败继续处理其余项并汇总失败清单。
 pub fn cleanup_backups(
     codex_home: &Path,
+    policy: CleanupPolicy,
+    auto_repair_executing: bool,
+) -> Result<CleanupResult, String> {
+    cleanup_backups_with_data_dir(codex_home, None, policy, auto_repair_executing)
+}
+
+/// 同 [`cleanup_backups`]，并可选安全清理 `<data_dir>/deleted-backups/` 下的任务删前备份目录。
+pub fn cleanup_backups_with_data_dir(
+    codex_home: &Path,
+    data_dir: Option<&Path>,
     policy: CleanupPolicy,
     auto_repair_executing: bool,
 ) -> Result<CleanupResult, String> {
@@ -311,7 +432,14 @@ pub fn cleanup_backups(
     let canon_home = codex_home
         .canonicalize()
         .map_err(|e| format!("无法解析数据目录路径：{e}"))?;
-    let summary = scan_backups(codex_home);
+    let canon_deleted_root = data_dir
+        .map(crate::codex_paths::deleted_backups_dir)
+        .filter(|p| {
+            std::fs::symlink_metadata(p)
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        })
+        .and_then(|p| p.canonicalize().ok());
+    let summary = scan_backups_with_data_dir(codex_home, data_dir);
     let selected = select_for_cleanup(&summary.entries, policy, now_ms());
 
     let mut result = CleanupResult::default();
@@ -321,6 +449,75 @@ pub fn cleanup_backups(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "unknown".to_string());
+        if entry.kind == BackupKind::DeletedTask {
+            let Some(ref deleted_root) = canon_deleted_root else {
+                result
+                    .failed
+                    .push(format!("{file_label}：删前备份根目录不可用，已拒绝删除"));
+                continue;
+            };
+            let sym_meta = match std::fs::symlink_metadata(&entry.path) {
+                Ok(m) => m,
+                Err(e) => {
+                    result.failed.push(format!("{file_label}：读取失败（{e}）"));
+                    continue;
+                }
+            };
+            if sym_meta.file_type().is_symlink() || !sym_meta.is_dir() {
+                result
+                    .failed
+                    .push(format!("{file_label}：已跳过非普通备份目录"));
+                continue;
+            }
+            let canon_dir = match entry.path.canonicalize() {
+                Ok(p) => p,
+                Err(e) => {
+                    result
+                        .failed
+                        .push(format!("{file_label}：路径校验失败（{e}）"));
+                    continue;
+                }
+            };
+            let dir_ok = canon_dir.parent() == Some(deleted_root.as_path())
+                && canon_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(classify_deleted_backup_dir)
+                    .is_some();
+            if !dir_ok {
+                result
+                    .failed
+                    .push(format!("{file_label}：越界或不在白名单内，已拒绝删除"));
+                continue;
+            }
+            let Some((dir_bytes, files)) = inspect_deleted_backup_dir(&canon_dir) else {
+                result.failed.push(format!(
+                    "{file_label}：目录内含非白名单文件或子目录，已拒绝删除"
+                ));
+                continue;
+            };
+            let mut failed_inner = false;
+            for f in files {
+                if let Err(e) = std::fs::remove_file(&f) {
+                    result.failed.push(format!("{file_label}：删除文件失败（{e}）"));
+                    failed_inner = true;
+                    break;
+                }
+            }
+            if failed_inner {
+                continue;
+            }
+            match std::fs::remove_dir(&canon_dir) {
+                Ok(()) => {
+                    result.deleted_count += 1;
+                    result.freed_bytes += dir_bytes;
+                }
+                Err(e) => {
+                    result.failed.push(format!("{file_label}：删除目录失败（{e}）"));
+                }
+            }
+            continue;
+        }
         let sym_meta = match std::fs::symlink_metadata(&entry.path) {
             Ok(m) => m,
             Err(e) => {

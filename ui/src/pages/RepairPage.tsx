@@ -154,7 +154,7 @@ function BackupCleanupCard({ disabled }: { disabled: boolean }) {
         </button>
       </div>
       <p className="hint">
-        仅管理 Codex Switch 生成的迁移、图片瘦身与投影备份（不触碰 config.toml 备份或外部插件目录）。
+        仅管理 Codex Switch 生成的迁移、图片瘦身、血缘回填、全局状态、投影与任务删前备份（不触碰 config.toml 备份或外部插件目录）。
       </p>
       <div className="repair-row">
         <span className="grow">
