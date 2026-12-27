@@ -274,6 +274,107 @@ impl BatchRepairSummary {
     }
 }
 
+fn should_followup_image_slim(
+    is_explicit_target: bool,
+    already_slimming_images: bool,
+    was_compressed_before: bool,
+    is_plain_jsonl_after: bool,
+    image_outputs_after: usize,
+) -> bool {
+    !is_explicit_target
+        && !already_slimming_images
+        && was_compressed_before
+        && is_plain_jsonl_after
+        && image_outputs_after > 5
+}
+
+fn resolve_rollout_path(codex_home: &Path, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else if p.starts_with("sessions") || p.starts_with("archived_sessions") {
+        codex_home.join(p)
+    } else {
+        codex_home.join("sessions").join(p)
+    }
+}
+
+fn thread_active_rollout_path(codex_home: &Path, thread_id: &str) -> Option<PathBuf> {
+    let db = codex_home.join("state_5.sqlite");
+    if !db.is_file() {
+        return None;
+    }
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?;
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT rollout_path FROM threads WHERE id = ?1",
+            [thread_id],
+            |r| r.get(0),
+        )
+        .ok()?;
+    let trimmed = raw?.trim().to_string();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(resolve_rollout_path(codex_home, &trimmed))
+}
+
+fn run_image_slim_pipeline(
+    codex_home: &Path,
+    thread_id: &str,
+    details: &mut Vec<String>,
+    errors: &mut Vec<String>,
+    reason_suffix: &str,
+) {
+    let roots = [
+        codex_home.join("sessions"),
+        codex_home.join("archived_sessions"),
+    ];
+    match crate::repair::slim_thread_images(thread_id, &roots, 5) {
+        Ok(report) if report.slimmed == 0 => {
+            details.push(format!("图片瘦身：扫描已无需瘦身{reason_suffix}"));
+        }
+        Ok(report) => {
+            let saved_mb =
+                report.bytes_before.saturating_sub(report.bytes_after) as f64 / 1024.0 / 1024.0;
+            details.push(format!(
+                "图片瘦身：替换 {} 张（保留最近 5 张），回放体积缩小 {saved_mb:.1} MB{reason_suffix}",
+                report.slimmed
+            ));
+            details.extend(
+                report
+                    .backups
+                    .iter()
+                    .map(|b| format!("备份 {}", b.display())),
+            );
+        }
+        Err(e) => errors.push(format!("图片瘦身失败: {e}")),
+    }
+    // 瘦身改变分片字节长度，血缘偏移必须重算——即使用户没勾选血缘类。
+    let (fixes, lineage_errors) = crate::repair::repair_lineage_breaks(thread_id, &roots);
+    if !fixes.is_empty() {
+        details.push(format!("血缘断链：回填 {} 处（图片瘦身联动）", fixes.len()));
+        details.extend(fixes);
+    }
+    let (fatal, warnings): (Vec<_>, Vec<_>) = lineage_errors
+        .into_iter()
+        .partition(crate::repair::LineageIssue::is_fatal);
+    for w in &warnings {
+        details.push(format!("血缘警告（跳过）：{w}"));
+    }
+    errors.extend(fatal.into_iter().map(|i| i.message));
+    // 瘦身同样让分页历史投影游标越过 EOF（最近的对话在 UI 消失），
+    // 重置投影让 Codex 从 rollout 重新投影。
+    match crate::repair::reset_thread_projection(codex_home, thread_id, &roots) {
+        Ok((summary, n)) => {
+            details.push(format!("投影重置：{summary}（清除 {n} 行）"));
+        }
+        Err(e) => errors.push(format!("投影重置失败: {e}")),
+    }
+}
+
 fn sanitize_batch_detail(line: &str) -> String {
     let cleaned = if let Some(rest) = line.strip_prefix("备份 ") {
         if rest.contains('/') || rest.contains('\\') {
@@ -1074,54 +1175,7 @@ impl AutoRepair {
                 }
             }
             if kinds.images && !kinds.migration && errors.is_empty() {
-                let roots = [
-                    codex_home.join("sessions"),
-                    codex_home.join("archived_sessions"),
-                ];
-                match crate::repair::slim_thread_images(&thread_id, &roots, 5) {
-                    Ok(report) if report.slimmed == 0 => {
-                        details.push("图片瘦身：扫描已无需瘦身".to_string());
-                    }
-                    Ok(report) => {
-                        let saved_mb = report.bytes_before.saturating_sub(report.bytes_after)
-                            as f64
-                            / 1024.0
-                            / 1024.0;
-                        details.push(format!(
-                            "图片瘦身：替换 {} 张（保留最近 5 张），回放体积缩小 {saved_mb:.1} MB",
-                            report.slimmed
-                        ));
-                        details.extend(
-                            report
-                                .backups
-                                .iter()
-                                .map(|b| format!("备份 {}", b.display())),
-                        );
-                    }
-                    Err(e) => errors.push(format!("图片瘦身失败: {e}")),
-                }
-                // 瘦身改变分片字节长度，血缘偏移必须重算——即使用户没勾选血缘类。
-                let (fixes, lineage_errors) =
-                    crate::repair::repair_lineage_breaks(&thread_id, &roots);
-                if !fixes.is_empty() {
-                    details.push(format!("血缘断链：回填 {} 处（图片瘦身联动）", fixes.len()));
-                    details.extend(fixes);
-                }
-                let (fatal, warnings): (Vec<_>, Vec<_>) = lineage_errors
-                    .into_iter()
-                    .partition(crate::repair::LineageIssue::is_fatal);
-                for w in &warnings {
-                    details.push(format!("血缘警告（跳过）：{w}"));
-                }
-                errors.extend(fatal.into_iter().map(|i| i.message));
-                // 瘦身同样让分页历史投影游标越过 EOF（最近的对话在 UI 消失），
-                // 重置投影让 Codex 从 rollout 重新投影。
-                match crate::repair::reset_thread_projection(codex_home, &thread_id, &roots) {
-                    Ok((summary, n)) => {
-                        details.push(format!("投影重置：{summary}（清除 {n} 行）"));
-                    }
-                    Err(e) => errors.push(format!("投影重置失败: {e}")),
-                }
+                run_image_slim_pipeline(codex_home, &thread_id, &mut details, &mut errors, "");
             }
             let mut skipped = false;
             if kinds.model && !kinds.migration && errors.is_empty() {
@@ -1176,6 +1230,14 @@ impl AutoRepair {
                         loaded
                     };
                     if let Some(target_info) = target_info_opt {
+                        let active_before = if !is_explicit && !kinds.images {
+                            thread_active_rollout_path(codex_home, &thread_id)
+                        } else {
+                            None
+                        };
+                        let was_compressed_before = active_before
+                            .as_deref()
+                            .is_some_and(crate::repair::is_compressed_shard);
                         if client.is_none() && spawn_error.is_none() {
                             match codex_exe
                                 .ok_or_else(|| "找不到 Codex app-server".to_owned())
@@ -1275,7 +1337,56 @@ impl AutoRepair {
                             || crate::migration::has_pending_migration(codex_home),
                         );
                         match step {
-                            ModelRepairStep::Done(msgs) => details.extend(msgs),
+                            ModelRepairStep::Done(msgs) => {
+                                details.extend(msgs);
+                                // 修复流程下若 app-server 将 .jsonl.zst 解压落盘为明文 .jsonl，
+                                // 顺手检查并清理新暴露的超大历史图片，避免用户二次手动修复。
+                                if was_compressed_before && errors.is_empty() && !running(&spawned)
+                                {
+                                    let active_after = thread_active_rollout_path(
+                                        codex_home, &thread_id,
+                                    )
+                                    .or_else(|| {
+                                        active_before.as_deref().map(|p| {
+                                            let name = p
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or("");
+                                            if let Some(stem) = name.strip_suffix(".zst") {
+                                                p.with_file_name(stem)
+                                            } else {
+                                                p.to_path_buf()
+                                            }
+                                        })
+                                    });
+                                    let is_plain_after = active_after.as_deref().is_some_and(|p| {
+                                        p.is_file() && crate::repair::is_writable_rollout_shard(p)
+                                    });
+                                    let image_outputs_after = if is_plain_after {
+                                        active_after
+                                            .as_deref()
+                                            .map(|p| crate::repair::scan_file(p).image_outputs)
+                                            .unwrap_or(0)
+                                    } else {
+                                        0
+                                    };
+                                    if should_followup_image_slim(
+                                        is_explicit,
+                                        kinds.images,
+                                        was_compressed_before,
+                                        is_plain_after,
+                                        image_outputs_after,
+                                    ) {
+                                        run_image_slim_pipeline(
+                                            codex_home,
+                                            &thread_id,
+                                            &mut details,
+                                            &mut errors,
+                                            "（解压后联动）",
+                                        );
+                                    }
+                                }
+                            }
                             ModelRepairStep::Skipped(msg) => {
                                 skipped = true;
                                 details.push(msg);
@@ -1946,5 +2057,15 @@ mod tests {
             .details
             .iter()
             .any(|d| d.contains("不兼容")));
+    }
+
+    #[test]
+    fn followup_image_slim_only_triggers_when_repair_decompresses_zst_with_excess_images() {
+        assert!(should_followup_image_slim(false, false, true, true, 6));
+        assert!(!should_followup_image_slim(false, false, true, true, 5));
+        assert!(!should_followup_image_slim(false, false, false, true, 12));
+        assert!(!should_followup_image_slim(false, false, true, false, 12));
+        assert!(!should_followup_image_slim(true, false, true, true, 12));
+        assert!(!should_followup_image_slim(false, true, true, true, 12));
     }
 }
