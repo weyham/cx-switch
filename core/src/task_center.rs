@@ -118,6 +118,13 @@ struct DbThreadRow {
 }
 
 #[derive(Clone)]
+struct HistoryBaseRef {
+    parent_ref: String,
+    end_byte_offset: u64,
+    end_ordinal_exclusive: Option<u64>,
+}
+
+#[derive(Clone)]
 struct ScannedShard {
     path: PathBuf,
     name: String,
@@ -131,7 +138,7 @@ struct ScannedShard {
     /// 本分片中最新一条 `compacted` 检查点是否含复杂字段；`None` 表示该分片无 `compacted`。
     latest_checkpoint_complex: Option<bool>,
     oversized_images: usize,
-    history_base_ref: Option<(String, u64)>,
+    history_base_ref: Option<HistoryBaseRef>,
 }
 
 fn non_empty(s: Option<String>) -> Option<String> {
@@ -292,7 +299,14 @@ fn scan_shard_metadata(path: &Path, in_archived_dir: bool) -> Option<ScannedShar
                         .and_then(Value::as_u64),
                 ) {
                     if !base_ref.is_empty() {
-                        history_base_ref = Some((base_ref.to_string(), end_off));
+                        let end_ord = payload
+                            .pointer("/history_base/end_ordinal_exclusive")
+                            .and_then(Value::as_u64);
+                        history_base_ref = Some(HistoryBaseRef {
+                            parent_ref: base_ref.to_string(),
+                            end_byte_offset: end_off,
+                            end_ordinal_exclusive: end_ord,
+                        });
                     }
                 }
             }
@@ -318,8 +332,12 @@ fn scan_shard_metadata(path: &Path, in_archived_dir: bool) -> Option<ScannedShar
         0
     } else {
         if history_base_ref.is_none() {
-            if let Some((base_ref, _ord, off)) = read_history_base(path) {
-                history_base_ref = Some((base_ref, off));
+            if let Some((base_ref, ord, off)) = read_history_base(path) {
+                history_base_ref = Some(HistoryBaseRef {
+                    parent_ref: base_ref,
+                    end_byte_offset: off,
+                    end_ordinal_exclusive: Some(ord),
+                });
             }
         }
         crate::repair::scan_file(path).image_outputs
@@ -452,9 +470,9 @@ fn build_inventory(codex_home: &Path, info: Option<&ModelInfo>) -> Vec<BuiltTask
                 shard_sizes.entry(ref_id.clone()).or_insert(len);
             }
         }
-        if let Some((ref parent_ref, _)) = s.history_base_ref {
+        if let Some(ref base) = s.history_base_ref {
             let entry = referenced_parent_refs
-                .entry(parent_ref.clone())
+                .entry(base.parent_ref.clone())
                 .or_default();
             if let Some(ref owner) = s.owner_id {
                 entry.insert(owner.clone());
@@ -526,26 +544,106 @@ fn build_inventory(codex_home: &Path, info: Option<&ModelInfo>) -> Vec<BuiltTask
     out
 }
 
+/// 按子分片 `history_base` 截止边界（`end_byte_offset` / `end_ordinal_exclusive`）
+/// 只读扫描祖先分片截止点**之前**的最新一条 `compacted` 检查点。
+/// 无法读取或截止边界非法时返回 `Err(())`，由调用方保守按复杂检查点保护。
+fn scan_ancestor_checkpoint_complex(
+    path: &Path,
+    end_byte_offset: u64,
+    end_ordinal_exclusive: Option<u64>,
+) -> Result<Option<bool>, ()> {
+    if end_byte_offset == 0 {
+        return Err(());
+    }
+    let file = std::fs::File::open(path).map_err(|_| ())?;
+    let stream: Box<dyn Read> = if is_compressed_shard(path) {
+        let mut decoder = zstd::stream::read::Decoder::new(file).map_err(|_| ())?;
+        let _ = decoder.window_log_max(26);
+        Box::new(decoder.take(MAX_SCAN_DECODED_BYTES))
+    } else {
+        Box::new(file)
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, stream);
+    let mut line = Vec::new();
+    let mut consumed: u64 = 0;
+    let mut latest = None;
+    let mut first_line = true;
+
+    loop {
+        if consumed >= end_byte_offset {
+            break;
+        }
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line).map_err(|_| ())?;
+        if n == 0 {
+            break;
+        }
+        let next_consumed = consumed.saturating_add(n as u64);
+        if next_consumed > end_byte_offset {
+            // 超出父分片截止字节偏移，不计入子分片可见前缀。
+            break;
+        }
+        consumed = next_consumed;
+        if first_line {
+            first_line = false;
+            continue;
+        }
+        if line.windows(b"compacted".len()).any(|w| w == b"compacted") {
+            if let Ok(record) = serde_json::from_slice::<Value>(&line) {
+                if record.get("type").and_then(Value::as_str) == Some("compacted") {
+                    if let Some(end_ord) = end_ordinal_exclusive {
+                        if record
+                            .get("ordinal")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|ord| ord >= end_ord)
+                        {
+                            break;
+                        }
+                    }
+                    let payload = &record["payload"];
+                    let is_complex = COMPLEX_CHECKPOINT_FIELDS
+                        .iter()
+                        .any(|key| !payload[*key].is_null());
+                    latest = Some(is_complex);
+                }
+            }
+        }
+    }
+    Ok(latest)
+}
+
 /// 按 `migration_history::plan_append` 的最新有效检查点语义判定：
 /// 优先取活动分片自身的最新 `compacted`；仅当活动分片无 `compacted` 时才沿
-/// `history_base` 向祖先回溯至最近一条检查点，并防环保护。
+/// `history_base` 截止点截断后向祖先回溯至最近一条检查点，并防环保护。
 fn resolve_latest_checkpoint_complex(
     active_shard: Option<&ScannedShard>,
     shard_by_ref: &HashMap<String, &ScannedShard>,
 ) -> bool {
+    let Some(start) = active_shard else {
+        return false;
+    };
     let mut visited = HashSet::new();
-    let mut current = active_shard;
-    while let Some(shard) = current {
-        if !visited.insert(shard.path.clone()) {
+    visited.insert(start.path.clone());
+    if let Some(complex) = start.latest_checkpoint_complex {
+        return complex;
+    }
+    let mut current_base = start.history_base_ref.as_ref();
+    while let Some(base) = current_base {
+        let Some(parent) = shard_by_ref.get(&base.parent_ref).copied() else {
+            break;
+        };
+        if !visited.insert(parent.path.clone()) {
             break;
         }
-        if let Some(complex) = shard.latest_checkpoint_complex {
-            return complex;
+        match scan_ancestor_checkpoint_complex(
+            &parent.path,
+            base.end_byte_offset,
+            base.end_ordinal_exclusive,
+        ) {
+            Ok(Some(complex)) => return complex,
+            Ok(None) => current_base = parent.history_base_ref.as_ref(),
+            Err(()) => return true,
         }
-        current = shard
-            .history_base_ref
-            .as_ref()
-            .and_then(|(parent_ref, _)| shard_by_ref.get(parent_ref).copied());
     }
     false
 }
@@ -605,11 +703,14 @@ fn build_one_task(
     let mut lineage_breaks = Vec::new();
     let mut has_parent_base = false;
     for s in &owned_shards {
-        if let Some((ref parent_ref, off)) = s.history_base_ref {
+        if let Some(ref base) = s.history_base_ref {
             has_parent_base = true;
-            if let Some(&parent_size) = shard_sizes.get(parent_ref) {
-                if off > parent_size {
-                    lineage_breaks.push(format!("{} -> {parent_ref} (offset-past-parent)", s.name));
+            if let Some(&parent_size) = shard_sizes.get(&base.parent_ref) {
+                if base.end_byte_offset > parent_size {
+                    lineage_breaks.push(format!(
+                        "{} -> {} (offset-past-parent)",
+                        s.name, base.parent_ref
+                    ));
                 }
             }
         }
@@ -1438,13 +1539,17 @@ mod tests {
             p
         };
 
-        let meta = |id: &str, base: Option<(&str, u64)>| {
+        let meta = |id: &str, base: Option<(&str, u64, Option<u64>)>| {
             let mut payload = json!({ "id": id, "cwd": "/workspace/demo" });
-            if let Some((parent_ref, off)) = base {
-                payload["history_base"] = json!({
+            if let Some((parent_ref, off, ord)) = base {
+                let mut hb = json!({
                     "thread_id": parent_ref,
                     "end_byte_offset": off
                 });
+                if let Some(end_ord) = ord {
+                    hb["end_ordinal_exclusive"] = json!(end_ord);
+                }
+                payload["history_base"] = hb;
             }
             json!({ "type": "session_meta", "payload": payload })
         };
@@ -1467,18 +1572,19 @@ mod tests {
         ));
 
         // 2. 祖先复杂 → 活动分片有干净检查点 = false
-        let parent_c = scan_shard_metadata(
-            &write_shard(
-                "rollout-2026-01-01T00-00-02-parentc.jsonl",
-                &[meta("parentc", None), complex_cp.clone()],
-            ),
-            false,
-        )
-        .unwrap();
+        let parent_c_path = write_shard(
+            "rollout-2026-01-01T00-00-02-parentc.jsonl",
+            &[meta("parentc", None), complex_cp.clone()],
+        );
+        let parent_c_len = fs::metadata(&parent_c_path).unwrap().len();
+        let parent_c = scan_shard_metadata(&parent_c_path, false).unwrap();
         let child_clean = scan_shard_metadata(
             &write_shard(
                 "rollout-2026-01-01T00-00-03-parentc_clean.jsonl",
-                &[meta("parentc", Some(("parentc", 10))), clean_cp],
+                &[
+                    meta("parentc", Some(("parentc", parent_c_len, None))),
+                    clean_cp.clone(),
+                ],
             ),
             false,
         )
@@ -1490,11 +1596,11 @@ mod tests {
             &by_ref
         ));
 
-        // 3. 祖先复杂 → 活动分片无检查点 = true
+        // 3. 祖先在分叉点前复杂 → 活动分片无检查点 = true
         let child_empty = scan_shard_metadata(
             &write_shard(
                 "rollout-2026-01-01T00-00-04-parentc_empty.jsonl",
-                &[meta("parentc", Some(("parentc", 10)))],
+                &[meta("parentc", Some(("parentc", parent_c_len, None)))],
             ),
             false,
         )
@@ -1515,7 +1621,7 @@ mod tests {
         let cyc_a = scan_shard_metadata(
             &write_shard(
                 "rollout-2026-01-01T00-00-05-cyca.jsonl",
-                &[meta("cyca", Some(("cycb", 10)))],
+                &[meta("cyca", Some(("cycb", 1024, None)))],
             ),
             false,
         )
@@ -1523,7 +1629,7 @@ mod tests {
         let cyc_b = scan_shard_metadata(
             &write_shard(
                 "rollout-2026-01-01T00-00-06-cycb.jsonl",
-                &[meta("cycb", Some(("cyca", 10)))],
+                &[meta("cycb", Some(("cyca", 1024, None)))],
             ),
             false,
         )
@@ -1532,5 +1638,100 @@ mod tests {
         cyc_map.insert("cyca".to_string(), &cyc_a);
         cyc_map.insert("cycb".to_string(), &cyc_b);
         assert!(!resolve_latest_checkpoint_complex(Some(&cyc_a), &cyc_map));
+
+        // 6. 父分片分叉点之前干净、之后才出现复杂检查点 → 子任务为 false；
+        //    分叉点包含复杂检查点 → true；非法偏移（0）保守返回 true。
+        let line0 = format!("{}\n", serde_json::to_string(&meta("forkp", None)).unwrap());
+        let line1 = format!(
+            "{}\n",
+            serde_json::to_string(&json!({
+                "type": "compacted",
+                "ordinal": 2280,
+                "payload": { "message": "" }
+            }))
+            .unwrap()
+        );
+        let line2 = format!(
+            "{}\n",
+            serde_json::to_string(&json!({
+                "type": "compacted",
+                "ordinal": 2296,
+                "payload": { "message": "", "retained_context": {"k": 1} }
+            }))
+            .unwrap()
+        );
+        let fork_parent_path = sessions.join("rollout-2026-01-01T00-00-07-forkp.jsonl");
+        fs::write(&fork_parent_path, format!("{line0}{line1}{line2}")).unwrap();
+        let before_complex_off = (line0.len() + line1.len()) as u64;
+        let after_complex_off = (line0.len() + line1.len() + line2.len()) as u64;
+        let fork_parent = scan_shard_metadata(&fork_parent_path, false).unwrap();
+        assert_eq!(fork_parent.latest_checkpoint_complex, Some(true));
+        let mut fork_map = HashMap::new();
+        fork_map.insert("forkp".to_string(), &fork_parent);
+
+        // 按字节偏移截止在复杂记录之前
+        let child_before_bytes = scan_shard_metadata(
+            &write_shard(
+                "rollout-2026-01-01T00-00-08-forkp_before.jsonl",
+                &[meta(
+                    "forkp",
+                    Some(("forkp", before_complex_off, Some(2290))),
+                )],
+            ),
+            false,
+        )
+        .unwrap();
+        assert!(!resolve_latest_checkpoint_complex(
+            Some(&child_before_bytes),
+            &fork_map
+        ));
+
+        // 即使字节偏移覆盖了整文件，ordinal >= 2290 仍截断
+        let child_before_ord = scan_shard_metadata(
+            &write_shard(
+                "rollout-2026-01-01T00-00-09-forkp_ord.jsonl",
+                &[meta(
+                    "forkp",
+                    Some(("forkp", after_complex_off, Some(2290))),
+                )],
+            ),
+            false,
+        )
+        .unwrap();
+        assert!(!resolve_latest_checkpoint_complex(
+            Some(&child_before_ord),
+            &fork_map
+        ));
+
+        // 分叉点在复杂检查点之后 → 应为 true
+        let child_after = scan_shard_metadata(
+            &write_shard(
+                "rollout-2026-01-01T00-00-10-forkp_after.jsonl",
+                &[meta(
+                    "forkp",
+                    Some(("forkp", after_complex_off, Some(2300))),
+                )],
+            ),
+            false,
+        )
+        .unwrap();
+        assert!(resolve_latest_checkpoint_complex(
+            Some(&child_after),
+            &fork_map
+        ));
+
+        // 非法截止偏移 0 → 保守返回 true
+        let child_bad = scan_shard_metadata(
+            &write_shard(
+                "rollout-2026-01-01T00-00-11-forkp_bad.jsonl",
+                &[meta("forkp", Some(("forkp", 0, None)))],
+            ),
+            false,
+        )
+        .unwrap();
+        assert!(resolve_latest_checkpoint_complex(
+            Some(&child_bad),
+            &fork_map
+        ));
     }
 }
