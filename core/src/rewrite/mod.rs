@@ -12,7 +12,7 @@ pub use items::{
     agent_message_to_message, detect_tool_round_issues, is_agent_message, is_empty_reasoning,
     is_empty_text_message, is_legacy_web_search, is_orphan_injected_output, orphan_to_user_message,
     output_parts, output_text, provenance_header, rewrite_input_items_with_options,
-    source_thread_id, stable_id, strip_unverifiable_encrypted_content,
+    source_thread_id, stable_id, strip_empty_text_parts, strip_unverifiable_encrypted_content,
     strip_unverifiable_encrypted_content_with_opaque, synthetic_aborted_output,
     web_search_normalized_items, web_search_note_message, ToolRoundFix,
 };
@@ -26,6 +26,8 @@ pub struct RewriteReport {
     pub orphan_outputs: u32,
     pub tool_rounds_repaired: u32,
     pub empty_messages_dropped: u32,
+    /// 混合内容消息或工具输出中剔除的空文本分片数（保留其余分片与工具配对）。
+    pub empty_parts_stripped: u32,
     pub empty_reasoning_dropped: u32,
     pub web_search_noted: u32,
     pub web_search_dropped: u32,
@@ -46,6 +48,7 @@ impl RewriteReport {
         self.orphan_outputs > 0
             || self.tool_rounds_repaired > 0
             || self.empty_messages_dropped > 0
+            || self.empty_parts_stripped > 0
             || self.empty_reasoning_dropped > 0
             || self.web_search_noted > 0
             || self.web_search_dropped > 0
@@ -958,8 +961,16 @@ model_catalog_json = "models.json"
         let (new_body, report) =
             rewrite_request_body(&body(vec![mixed.clone()]), "note", 20, true, usize::MAX, 0);
         assert_eq!(report.empty_messages_dropped, 0);
-        assert!(!report.changed());
-        assert_eq!(new_body["input"], json!([mixed]));
+        assert_eq!(report.empty_parts_stripped, 1);
+        assert!(report.changed());
+        assert_eq!(
+            new_body["input"],
+            json!([{
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "hi"}],
+            }])
+        );
     }
 
     #[test]
@@ -981,8 +992,135 @@ model_catalog_json = "models.json"
             0,
         );
         assert_eq!(report.empty_messages_dropped, 0);
-        assert!(!report.changed());
-        assert_eq!(new_body["input"], json!([with_image]));
+        assert_eq!(report.empty_parts_stripped, 1);
+        assert!(report.changed());
+        assert_eq!(
+            new_body["input"],
+            json!([{
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_image", "image_url": "data:x"}],
+            }])
+        );
+    }
+
+    #[test]
+    fn custom_tool_call_output_strips_empty_text_part_and_is_idempotent() {
+        let tool_call = json!({
+            "type": "custom_tool_call",
+            "call_id": "call_custom_1",
+            "name": "exec",
+            "input": "run",
+        });
+        let tool_output = json!({
+            "type": "custom_tool_call_output",
+            "call_id": "call_custom_1",
+            "output": [
+                {"type": "input_text", "text": "Script completed\n"},
+                {"type": "input_text", "text": ""},
+                {"type": "input_text", "text": "stderr output"},
+            ],
+        });
+        let (new_body, report) = rewrite_request_body(
+            &body(vec![tool_call.clone(), tool_output]),
+            "note",
+            20,
+            true,
+            usize::MAX,
+            0,
+        );
+        assert_eq!(report.empty_messages_dropped, 0);
+        assert_eq!(report.empty_parts_stripped, 1);
+        assert_eq!(new_body["input"][0], tool_call);
+        assert_eq!(
+            new_body["input"][1]["output"],
+            json!([
+                {"type": "input_text", "text": "Script completed\n"},
+                {"type": "input_text", "text": "stderr output"},
+            ])
+        );
+        let (second_body, second_report) =
+            rewrite_request_body(&new_body, "note", 20, true, usize::MAX, 0);
+        assert_eq!(second_report.empty_parts_stripped, 0);
+        assert!(!second_report.changed());
+        assert_eq!(second_body, new_body);
+    }
+
+    #[test]
+    fn function_call_output_strips_empty_text_parts_and_keeps_all_empty_for_pairing() {
+        let mixed_output = json!({
+            "type": "function_call_output",
+            "call_id": "call_mixed",
+            "output": [
+                {"type": "input_text", "text": ""},
+                {"type": "input_text", "text": "ok"},
+                {"type": "text", "text": ""},
+            ],
+        });
+        let all_empty_output = json!({
+            "type": "function_call_output",
+            "call_id": "call_empty",
+            "output": [
+                {"type": "input_text", "text": ""},
+            ],
+        });
+        let all_empty_custom = json!({
+            "type": "custom_tool_call_output",
+            "call_id": "call_empty_custom",
+            "output": [
+                {"type": "input_text", "text": ""},
+            ],
+        });
+        let (new_body, report) = rewrite_request_body(
+            &body(vec![
+                mixed_output,
+                all_empty_output.clone(),
+                all_empty_custom.clone(),
+            ]),
+            "note",
+            20,
+            true,
+            usize::MAX,
+            0,
+        );
+        assert_eq!(report.empty_messages_dropped, 0);
+        assert_eq!(report.empty_parts_stripped, 2);
+        assert_eq!(
+            new_body["input"][0]["output"],
+            json!([{"type": "input_text", "text": "ok"}])
+        );
+        assert_eq!(new_body["input"][1], all_empty_output);
+        assert_eq!(new_body["input"][2], all_empty_custom);
+    }
+
+    #[test]
+    fn agent_message_and_orphan_strip_mixed_empty_text_parts() {
+        let am = json!({
+            "type": "agent_message",
+            "id": "amsg_1",
+            "content": [
+                {"type": "input_text", "text": ""},
+                {"type": "input_text", "text": "done"},
+            ],
+        });
+        let mut orph = orphan();
+        orph["output"] = json!([
+            {"type": "input_text", "text": ""},
+            {"type": "input_text", "text": "payload"},
+        ]);
+        let (new_body, report) =
+            rewrite_request_body(&body(vec![am, orph]), "note", 20, false, usize::MAX, 0);
+        assert_eq!(report.agent_messages_normalized, 1);
+        assert_eq!(report.orphan_outputs, 1);
+        assert_eq!(report.empty_parts_stripped, 2);
+        assert_eq!(
+            new_body["input"][0]["content"],
+            json!([{"type": "output_text", "text": "done"}])
+        );
+        assert_eq!(
+            new_body["input"][1]["content"],
+            json!([{"type": "input_text", "text": "payload"}])
+        );
     }
 
     #[test]

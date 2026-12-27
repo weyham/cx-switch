@@ -138,8 +138,11 @@ Codex 原样重放历史时，严格上游（Kimi `/responses`）会拒绝整个
 - 「所有 content part 均为文本类型且 text 为空串」的 message 条目（至少含一个 part）；
 - content / summary 中没有任何可读文本的 reasoning 条目；
 
-含非文本 part（图片等）或任一非空文本的条目不动。空条目本身不携带任何
-对目标上游可读的信息，整条丢弃零语义损失；不合成占位文本，避免编造历史。
+对于 `message.content`、`function_call_output.output`、`custom_tool_call_output.output`
+为数组的条目，若同时包含空文本分片（`input_text` / `output_text` / `text` 且 `text == ""`）
+与至少 1 个非空文本或非文本分片，则仅剔除空文本分片，保留其余全部内容与工具配对关系。
+若工具输出的所有分片均为空文本，则保留原条目以免破坏 `call_id` 配对。
+空条目与空文本分片不携带任何对目标上游可读的信息，剔除零语义损失；不合成占位文本，避免编造历史。
 
 另一类跨 provider 残留是 `encrypted_content: "<UUID>-<序号>"` 式的 provider
 本地引用。它不是不透明密文，换 provider 后不可验证；如果同条 reasoning 已有
@@ -317,7 +320,7 @@ rollout 立即变为可读不可写；空闲、turn 结束、API 归档都不释
   │    ├─ agent_message → 改写成等价 assistant 消息
   │    ├─ 旧形状 web_search_call → normalize / drop
   │    ├─ 工具回合夹层 / 缺 output → 重排或补 aborted
-  │    ├─ 空文本消息（全部文本 part 为空串）→ 丢弃
+  │    ├─ 空文本消息（全部文本 part 为空串）→ 丢弃；混合内容 / 工具输出中的空文本分片 → 剔除
   │    └─ 其余条目 → 原样保留（含正常配对的 function_call / function_call_output）
   ├─ 还原 body.model = <real_model> 并记录脱敏改写摘要
   └─ 剥离入站凭据、注入托管 Key，转发到 entry.upstream + 相对路径（去重 /v1）；响应（含 SSE 流）逐块回传

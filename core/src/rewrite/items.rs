@@ -137,13 +137,22 @@ pub fn agent_message_to_message(item: &Value) -> Value {
     })
 }
 
+/// 判定是否为文本类型且 `text` 严格为空串的分片。
+fn is_empty_text_part(part: &Value) -> bool {
+    matches!(
+        part.get("type").and_then(Value::as_str),
+        Some(t) if TEXT_PART_TYPES.contains(&t)
+    ) && part.get("text").and_then(Value::as_str) == Some("")
+}
+
 /// 判定「空文本消息」：message 的所有 content part 均为文本类型且 text 为空串。
 ///
 /// 这类条目由部分模型返回的空 final_answer 落盘形成（如真实会话中
 /// 多条 `{"content":[{"type":"output_text","text":""}]}`）。
 /// 严格上游（Kimi `/responses`）会拒绝整个请求：
 /// `400 Invalid request: text content is empty`。空消息不携带任何信息，
-/// 整条丢弃零语义损失；含非文本 part 或任一非空文本的条目不动。
+/// 整条丢弃零语义损失；含非文本 part 或任一非空文本的条目不动（空分片由
+/// [`strip_empty_text_parts`] 单独剔除）。
 /// 判定「空文本消息」（离线修复复用本判定）。
 pub fn is_empty_text_message(item: &Value) -> bool {
     if item.get("type").and_then(Value::as_str) != Some("message") {
@@ -155,12 +164,33 @@ pub fn is_empty_text_message(item: &Value) -> bool {
     if content.is_empty() {
         return false;
     }
-    content.iter().all(|part| {
-        matches!(
-            part.get("type").and_then(Value::as_str),
-            Some("input_text" | "output_text" | "text")
-        ) && part.get("text").and_then(Value::as_str) == Some("")
-    })
+    content.iter().all(is_empty_text_part)
+}
+
+/// 剔除 `message.content`、`function_call_output.output` 与
+/// `custom_tool_call_output.output` 数组中的空文本分片。
+///
+/// 仅当剔除后至少仍保留 1 个非空文本或非文本分片时执行，避免产生空数组或破坏
+/// 工具回合配对；返回 `(改写后条目, 剔除分片数)`。
+pub fn strip_empty_text_parts(item: &Value) -> Option<(Value, u32)> {
+    let field = match item.get("type").and_then(Value::as_str)? {
+        "message" => "content",
+        "function_call_output" | "custom_tool_call_output" => "output",
+        _ => return None,
+    };
+    let parts = item.get(field).and_then(Value::as_array)?;
+    let empty_count = parts.iter().filter(|p| is_empty_text_part(p)).count();
+    if empty_count == 0 || empty_count == parts.len() {
+        return None;
+    }
+    let mut out = item.clone();
+    let filtered: Vec<Value> = parts
+        .iter()
+        .filter(|p| !is_empty_text_part(p))
+        .cloned()
+        .collect();
+    out[field] = Value::Array(filtered);
+    Some((out, empty_count as u32))
 }
 
 /// 判定「空 reasoning」：content / summary 里没有任何可读文本（part 为空数组、
@@ -582,6 +612,14 @@ pub fn rewrite_input_items_with_options(
     }
 
     let mut rewritten: Vec<Value> = Vec::new();
+    let push_sanitized = |rewritten: &mut Vec<Value>, report: &mut RewriteReport, item: Value| {
+        if let Some((cleaned, count)) = strip_empty_text_parts(&item) {
+            report.empty_parts_stripped += count;
+            rewritten.push(cleaned);
+        } else {
+            rewritten.push(item);
+        }
+    };
     for item in items {
         if is_empty_text_message(item) {
             report.empty_messages_dropped += 1;
@@ -600,12 +638,16 @@ pub fn rewrite_input_items_with_options(
         }
         if is_agent_message(item) {
             report.agent_messages_normalized += 1;
-            rewritten.push(agent_message_to_message(item));
+            push_sanitized(&mut rewritten, &mut report, agent_message_to_message(item));
             continue;
         }
         if is_orphan_injected_output(item) {
             report.orphan_outputs += 1;
-            rewritten.push(orphan_to_user_message(item, include_header));
+            push_sanitized(
+                &mut rewritten,
+                &mut report,
+                orphan_to_user_message(item, include_header),
+            );
             continue;
         }
         if is_legacy_web_search(item) {
@@ -626,7 +668,7 @@ pub fn rewrite_input_items_with_options(
                 }
             }
         }
-        rewritten.push(item.clone());
+        push_sanitized(&mut rewritten, &mut report, item.clone());
     }
     let rewritten = repair_tool_rounds(&rewritten, &mut report);
     (rewritten, report)

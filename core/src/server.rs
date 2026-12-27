@@ -98,6 +98,7 @@ struct StatsInner {
     orphan_outputs: u64,
     tool_rounds_repaired: u64,
     empty_messages_dropped: u64,
+    empty_parts_stripped: u64,
     agent_messages_normalized: u64,
     empty_reasoning_dropped: u64,
     unverifiable_encrypted_content_stripped: u64,
@@ -166,6 +167,7 @@ impl Stats {
         g.orphan_outputs += report.orphan_outputs as u64;
         g.tool_rounds_repaired += report.tool_rounds_repaired as u64;
         g.empty_messages_dropped += report.empty_messages_dropped as u64;
+        g.empty_parts_stripped += report.empty_parts_stripped as u64;
         g.agent_messages_normalized += report.agent_messages_normalized as u64;
         g.empty_reasoning_dropped += report.empty_reasoning_dropped as u64;
         g.unverifiable_encrypted_content_stripped +=
@@ -229,6 +231,7 @@ impl Stats {
             "orphan_outputs": g.orphan_outputs,
             "tool_rounds_repaired": g.tool_rounds_repaired,
             "empty_messages_dropped": g.empty_messages_dropped,
+            "empty_parts_stripped": g.empty_parts_stripped,
             "agent_messages_normalized": g.agent_messages_normalized,
             "empty_reasoning_dropped": g.empty_reasoning_dropped,
             "unverifiable_encrypted_content_stripped": g.unverifiable_encrypted_content_stripped,
@@ -904,7 +907,7 @@ fn handle_request(stream: &mut TcpStream, req: &Request, ctx: &Ctx) -> io::Resul
 
     let elapsed = started.elapsed().as_secs_f64() * 1000.0;
     log::info!(
-        "{} {} route={} originator={} status={} {:.0}ms bytes={}->{} orphan={} tool={} empty_msg={} empty_rs={} enc_strip={} note={} drop={} normalize={} agent_msg={} img_slim={} img_text={}",
+        "{} {} route={} originator={} status={} {:.0}ms bytes={}->{} orphan={} tool={} empty_msg={} empty_part={} empty_rs={} enc_strip={} note={} drop={} normalize={} agent_msg={} img_slim={} img_text={}",
         req.method,
         path,
         route.name,
@@ -916,6 +919,7 @@ fn handle_request(stream: &mut TcpStream, req: &Request, ctx: &Ctx) -> io::Resul
         report.orphan_outputs,
         report.tool_rounds_repaired,
         report.empty_messages_dropped,
+        report.empty_parts_stripped,
         report.empty_reasoning_dropped,
         report.unverifiable_encrypted_content_stripped,
         report.web_search_noted,
