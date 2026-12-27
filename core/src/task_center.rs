@@ -24,10 +24,6 @@ use crate::repair::{
 };
 use crate::rewrite::ModelInfo;
 
-/// 复杂检查点字段（与 `migration_history::plan_append` 保持一致）。
-const COMPLEX_CHECKPOINT_FIELDS: [&str; 3] =
-    ["retained_context", "guardian_history", "resume_metadata"];
-
 const MAX_SCAN_DECODED_BYTES: u64 = 512 * 1024 * 1024;
 
 /// 任务中心列表过滤参数。
@@ -318,9 +314,8 @@ fn scan_shard_metadata(path: &Path, in_archived_dir: bool) -> Option<ScannedShar
             if let Ok(record) = serde_json::from_slice::<Value>(&line) {
                 if record.get("type").and_then(Value::as_str) == Some("compacted") {
                     let payload = &record["payload"];
-                    let is_complex = COMPLEX_CHECKPOINT_FIELDS
-                        .iter()
-                        .any(|key| !payload[*key].is_null());
+                    let is_complex =
+                        crate::migration_history::is_unsupported_checkpoint_payload(payload);
                     latest_checkpoint_complex = Some(is_complex);
                 }
             }
@@ -601,9 +596,8 @@ fn scan_ancestor_checkpoint_complex(
                         }
                     }
                     let payload = &record["payload"];
-                    let is_complex = COMPLEX_CHECKPOINT_FIELDS
-                        .iter()
-                        .any(|key| !payload[*key].is_null());
+                    let is_complex =
+                        crate::migration_history::is_unsupported_checkpoint_payload(payload);
                     latest = Some(is_complex);
                 }
             }
@@ -1732,6 +1726,30 @@ mod tests {
         assert!(resolve_latest_checkpoint_complex(
             Some(&child_bad),
             &fork_map
+        ));
+
+        // 7. 复用 migration_history::is_unsupported_checkpoint_payload：已知结构为 false，未知键为 true。
+        let known_cp = json!({
+            "type": "compacted",
+            "payload": {
+                "message": "",
+                "retained_context": { "user_messages": [], "next_order": 1 },
+                "guardian_history": [{ "type": "message", "role": "user", "content": [] }],
+                "resume_metadata": { "multi_agent_version": 2, "dynamic_tools": [] }
+            }
+        });
+        let s_known = scan_shard_metadata(
+            &write_shard(
+                "rollout-2026-01-01T00-00-12-known.jsonl",
+                &[meta("known", None), known_cp],
+            ),
+            false,
+        )
+        .unwrap();
+        assert_eq!(s_known.latest_checkpoint_complex, Some(false));
+        assert!(!resolve_latest_checkpoint_complex(
+            Some(&s_known),
+            &HashMap::new()
         ));
     }
 }
