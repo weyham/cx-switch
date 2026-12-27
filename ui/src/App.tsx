@@ -90,6 +90,7 @@ export default function App() {
   const [autoQueueError, setAutoQueueError] = useState<string | null>(null);
   const [batchSummary, setBatchSummary] = useState<BatchRepairSummary | null>(null);
   const [batchRefreshSeq, setBatchRefreshSeq] = useState(0);
+  const [panelHiddenSeq, setPanelHiddenSeq] = useState(0);
   const [lastBatchThreadIds, setLastBatchThreadIds] = useState<string[]>([]);
   const pendingEnqueueSkipsRef = useRef<ProviderChangeSkip[]>([]);
   const [repairLog, setRepairLog] = useState<RepairRecord[] | null>(null);
@@ -539,21 +540,8 @@ export default function App() {
       setRepairProgress(payload);
       const { threadId, ok, skipped } = payload;
       if (!ok && !skipped) return;
+      // 仅移除勾选，不在进度回调中乐观删除整条任务，真实状态交由批次完成后的权威刷新更新。
       setUnifiedSelected((ids) => ids.filter((id) => id !== threadId));
-      if (skipped) return;
-      setUnifiedTasks((tasks) => {
-        if (!tasks) return null;
-        const index = tasks.findIndex((t) => t.threadId === threadId);
-        if (index < 0) return tasks;
-        const task = tasks[index];
-        const remaining = tasks.slice();
-        if (task.providerMismatch == null || task.canMigrate === true) {
-          remaining.splice(index, 1);
-        } else {
-          remaining[index] = { ...task, staleRoots: [], lineageBreaks: [], oversizedImages: 0 };
-        }
-        return remaining;
-      });
     });
     const unlistenHidden = listen("panel-hidden", () => {
       setUnifiedTasks(null);
@@ -564,6 +552,7 @@ export default function App() {
       setRepairResult(null);
       setBatchSummary(null);
       pendingEnqueueSkipsRef.current = [];
+      setPanelHiddenSeq((seq) => seq + 1);
       changeRepairInput("");
     });
     const unlistenUpdate = listen("update-availability", () => {
@@ -790,6 +779,7 @@ export default function App() {
             onRunCompatCheck={runCompatCheck}
             onCopyCompatSummary={copyCompatSummary}
             batchRefreshSeq={batchRefreshSeq}
+            panelHiddenSeq={panelHiddenSeq}
             lastBatchThreadIds={lastBatchThreadIds}
             onProviderChangeReport={handleProviderChangeReport}
           />

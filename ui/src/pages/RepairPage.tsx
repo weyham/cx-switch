@@ -469,6 +469,7 @@ export default function RepairPage({
   onRunCompatCheck,
   onCopyCompatSummary,
   batchRefreshSeq = 0,
+  panelHiddenSeq = 0,
   lastBatchThreadIds,
   onProviderChangeReport,
 }: {
@@ -511,6 +512,7 @@ export default function RepairPage({
   onRunCompatCheck: () => void;
   onCopyCompatSummary: () => void;
   batchRefreshSeq?: number;
+  panelHiddenSeq?: number;
   lastBatchThreadIds?: string[];
   onProviderChangeReport?: (report: ProviderChangeReport) => void;
 }) {
@@ -542,6 +544,7 @@ export default function RepairPage({
   const selectAllRef = useRef<HTMLInputElement>(null);
   const prevExecutingRef = useRef(false);
   const lastRefreshSeqRef = useRef(0);
+  const lastHiddenSeqRef = useRef(0);
 
   // ---------- 任务详情抽屉 ----------
   const [detailOpenId, setDetailOpenId] = useState<string | null>(null);
@@ -615,6 +618,19 @@ export default function RepairPage({
       }
     }
   }, [autoQueue?.executing, batchRefreshSeq, detailOpenId, lastBatchThreadIds, loadInventory, openDetail]);
+
+  useEffect(() => {
+    if (panelHiddenSeq > lastHiddenSeqRef.current) {
+      lastHiddenSeqRef.current = panelHiddenSeq;
+      setDetailOpenId(null);
+      setDetailData(null);
+      setDetailError(null);
+      setChangeProviderIds(null);
+      setDeleteTargetIds(null);
+      setBatchMessage(null);
+      setInvSelected([]);
+    }
+  }, [panelHiddenSeq]);
 
   const runManageAction = async (
     action: "archive" | "unarchive" | "delete" | "rename",
