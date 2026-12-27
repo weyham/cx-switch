@@ -294,11 +294,13 @@ function AutoRepairSection({
                 </div>
                 <div className="repair-file-meta">
                   <span className="pill queue-provider-pill">
-                    {item.migrationFrom || queue?.targetProvider || "未记录"}
+                    {item.migrationFrom || item.targetProvider || queue?.targetProvider || "未记录"}
                   </span>{" "}
                   {item.migrationFrom
-                    ? `修改提供商：${item.migrationFrom} → ${item.targetProvider || queue?.targetProvider || "目标提供商"}`
-                    : "待执行"}
+                    ? `更改提供商：${item.migrationFrom} → ${item.targetProvider || queue?.targetProvider || "目标提供商"}`
+                    : item.targetProvider && item.targetModel && item.kinds?.model
+                      ? `更改模型：${item.targetProvider} / ${item.targetModel}`
+                      : "待执行"}
                   <button className="link-btn" disabled={executing} onClick={() => onCancel(item.threadId)}>
                     取消
                   </button>
@@ -1089,7 +1091,7 @@ export default function RepairPage({
                 title={manageSelectedIds.length === 0 ? "请先勾选任务" : "将所选任务切换至 Codex 已登记的提供商"}
                 onClick={() => setChangeProviderIds(manageSelectedIds)}
               >
-                修改提供商 ({manageSelectedIds.length})
+                更改提供商 ({manageSelectedIds.length})
               </button>
               <button
                 className={visibleSelectedRepairCount > 0 ? "primary" : "secondary-subtle"}
@@ -1346,7 +1348,7 @@ export default function RepairPage({
                 : "";
             setBatchMessage({
               kind: report.enqueued > 0 ? "ok" : "err",
-              text: `已加入修改提供商队列（→ ${tp}）：入队 ${report.enqueued} 项${skipNote}`,
+              text: `已加入更改提供商队列（→ ${tp}）：入队 ${report.enqueued} 项${skipNote}`,
             });
             setShowQueuePanel(true);
             setInvSelected((prev) => prev.filter((id) => !changeProviderTargets.some((t) => t.threadId === id)));
