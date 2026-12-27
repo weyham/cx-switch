@@ -1,13 +1,12 @@
-//! 救援被"坏条目"打挂的历史：扫描 / 修复 rollout 文件里的两类条目。1:1 移植 deploy/repair_rollout.py。
+//! 离线 rollout 诊断与修复：扫描/改写历史坏条目、离线图片瘦身、血缘字节偏移回填与分页历史投影重置。
 //!
-//! 代理只在**请求边界**改写；本模块处理"历史文件里已经躺着坏条目"的情况
-//! （例如代理还没上线时被打挂的线程）。判定与改写规则直接复用 rewrite.rs，
-//! 保证与代理行为一致：
+//! 代理只在**请求边界**改写；本模块处理离线场景，判定与改写规则直接复用 `rewrite.rs`，
+//! 保证与代理出口一致：
 //!
 //!   1. 孤儿注入条目（`function_call_output`，缺 `call_id`，有 `name`/`namespace`）
 //!      → 改写成带来源标注的 user 消息；
 //!   2. 旧形状 `web_search_call`（`action.query`，无 `queries`）
-//!      → 改写成一条"历史记录"说明（默认），或 drop 直接删。
+//!      → 改写成一条"历史记录"说明（默认），或 drop 直接删；
 //!   3. 空文本消息 / 空 reasoning（跨 provider 加密残留）→ 整条丢弃；
 //!   4. 工具回合夹层 / 缺 output → output 移到 call 后 / 补 `aborted`
 //!      （检测规则复用 rewrite::detect_tool_round_issues，与请求出口一致）。
@@ -20,21 +19,6 @@ use crate::rewrite::{
     detect_tool_round_issues, is_empty_reasoning, is_empty_text_message, is_legacy_web_search,
     is_orphan_injected_output,
 };
-
-/// 会话文件根目录（`~/.codex`）。
-fn codex_home() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .map(|h| h.join(".codex"))
-}
-
-fn sessions_roots() -> Vec<PathBuf> {
-    let Some(home) = codex_home() else {
-        return Vec::new();
-    };
-    vec![home.join("sessions"), home.join("archived_sessions")]
-}
 
 /// 从用户输入里提取 thread id：接受 `codex://threads/<id>`、裸 id、或 rollout 文件路径。
 pub fn parse_thread_id(input: &str) -> String {
@@ -187,43 +171,6 @@ impl std::fmt::Display for LineageIssue {
     }
 }
 
-/// 在 sessions / archived_sessions 里找文件名包含 thread id 的 rollout（排除 .bak），
-/// 按修改时间取最新一个。
-pub fn find_rollout(target: &str) -> Result<PathBuf, String> {
-    let as_path = Path::new(target);
-    if as_path.is_file() {
-        return Ok(as_path.to_path_buf());
-    }
-    let mut matches: Vec<PathBuf> = Vec::new();
-    for root in sessions_roots() {
-        if !root.is_dir() {
-            continue;
-        }
-        let mut stack = vec![root];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_dir() {
-                    stack.push(p);
-                } else if is_rollout_shard(&p)
-                    && p.file_name()
-                        .is_some_and(|n| n.to_string_lossy().contains(target))
-                {
-                    matches.push(p);
-                }
-            }
-        }
-    }
-    if matches.is_empty() {
-        return Err(format!("找不到 {target} 对应的 rollout 文件"));
-    }
-    matches.sort_by_key(|p| p.metadata().and_then(|m| m.modified()).ok());
-    Ok(matches.pop().unwrap())
-}
-
 /// 按 history_base 记录的分片 id 精确定位文件。
 ///
 /// history_base.thread_id 有两种形态：主 tid（目标是根分片，文件名以
@@ -268,12 +215,7 @@ fn find_by_thread_id_in(thread_id: &str, roots: &[PathBuf]) -> Option<PathBuf> {
     matches.into_iter().next()
 }
 
-/// 沿 `history_base.thread_id` 往上找回所有分片（旧→新）。
-pub fn chain(path: &Path) -> Vec<PathBuf> {
-    chain_with_roots(path, &sessions_roots())
-}
-
-/// 同 [`chain`]，但会话根目录可注入（测试与内部用）。
+/// 沿 `history_base.thread_id` 往上找回所有分片（旧→新；会话根目录可注入）。
 pub fn chain_with_roots(path: &Path, roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = Vec::new();
     let mut current: Option<PathBuf> = Some(path.to_path_buf());
@@ -320,7 +262,7 @@ pub struct ScanResult {
 }
 
 impl ScanResult {
-    /// 全部坏条目合计（五类确定性规则）。
+    /// 全部坏条目合计（六类确定性规则）。
     pub fn total(&self) -> usize {
         self.orphan
             + self.web_search

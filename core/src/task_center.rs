@@ -1535,6 +1535,8 @@ mod tests {
         assert_eq!(s1.latest_checkpoint_complex, Some(false));
         assert!(!resolve_latest_checkpoint_complex(
             Some(&s1),
+            "t1",
+            &HashMap::new(),
             &HashMap::new()
         ));
 
@@ -1560,7 +1562,9 @@ mod tests {
         by_ref.insert("parentc".to_string(), &parent_c);
         assert!(!resolve_latest_checkpoint_complex(
             Some(&child_clean),
-            &by_ref
+            "parentc",
+            &by_ref,
+            &HashMap::new()
         ));
 
         // 3. 祖先在分叉点前复杂 → 活动分片无检查点 = true
@@ -1575,12 +1579,16 @@ mod tests {
         assert_eq!(child_empty.latest_checkpoint_complex, None);
         assert!(resolve_latest_checkpoint_complex(
             Some(&child_empty),
-            &by_ref
+            "parentc",
+            &by_ref,
+            &HashMap::new()
         ));
 
         // 4. 活动分片最新仍复杂 = true
         assert!(resolve_latest_checkpoint_complex(
             Some(&parent_c),
+            "parentc",
+            &HashMap::new(),
             &HashMap::new()
         ));
 
@@ -1604,7 +1612,12 @@ mod tests {
         let mut cyc_map = HashMap::new();
         cyc_map.insert("cyca".to_string(), &cyc_a);
         cyc_map.insert("cycb".to_string(), &cyc_b);
-        assert!(!resolve_latest_checkpoint_complex(Some(&cyc_a), &cyc_map));
+        assert!(!resolve_latest_checkpoint_complex(
+            Some(&cyc_a),
+            "cyca",
+            &cyc_map,
+            &HashMap::new()
+        ));
 
         // 6. 父分片分叉点之前干净、之后才出现复杂检查点 → 子任务为 false；
         //    分叉点包含复杂检查点 → true；非法偏移（0）保守返回 true。
@@ -1650,7 +1663,9 @@ mod tests {
         .unwrap();
         assert!(!resolve_latest_checkpoint_complex(
             Some(&child_before_bytes),
-            &fork_map
+            "forkp",
+            &fork_map,
+            &HashMap::new()
         ));
 
         // 即使字节偏移覆盖了整文件，ordinal >= 2290 仍截断
@@ -1667,7 +1682,9 @@ mod tests {
         .unwrap();
         assert!(!resolve_latest_checkpoint_complex(
             Some(&child_before_ord),
-            &fork_map
+            "forkp",
+            &fork_map,
+            &HashMap::new()
         ));
 
         // 分叉点在复杂检查点之后 → 应为 true
@@ -1684,7 +1701,9 @@ mod tests {
         .unwrap();
         assert!(resolve_latest_checkpoint_complex(
             Some(&child_after),
-            &fork_map
+            "forkp",
+            &fork_map,
+            &HashMap::new()
         ));
 
         // 非法截止偏移 0 → 保守返回 true
@@ -1698,7 +1717,9 @@ mod tests {
         .unwrap();
         assert!(resolve_latest_checkpoint_complex(
             Some(&child_bad),
-            &fork_map
+            "forkp",
+            &fork_map,
+            &HashMap::new()
         ));
 
         // 7. 复用 migration_history::is_unsupported_checkpoint_payload：已知结构为 false，未知键为 true。
@@ -1722,6 +1743,8 @@ mod tests {
         assert_eq!(s_known.latest_checkpoint_complex, Some(false));
         assert!(!resolve_latest_checkpoint_complex(
             Some(&s_known),
+            "known",
+            &HashMap::new(),
             &HashMap::new()
         ));
     }
@@ -1761,5 +1784,99 @@ mod tests {
         );
         assert!(!needs_repair.iter().any(|t| t.thread_id == id_normal));
         assert!(!needs_repair.iter().any(|t| t.thread_id == id_complex));
+    }
+
+    #[test]
+    fn shard_matches_zst_owner_isolation_and_schema_version_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let sessions = crate::codex_paths::sessions_dir(home);
+        std::fs::create_dir_all(&sessions).unwrap();
+
+        let id_a = "019b0000-0000-7000-8000-000000000001";
+        let id_b = "019b0000-0000-7000-8000-000000000002";
+
+        // 1) `.jsonl` 索引路径回退匹配 `.jsonl.zst`
+        let zst_a = sessions.join(format!("rollout-2026-01-01T00-00-00-{id_a}_c1.jsonl.zst"));
+        let parent_a_text = format!(
+            "{}\n",
+            json!({"type": "session_meta", "payload": {"id": id_a}})
+        );
+        std::fs::write(
+            &zst_a,
+            zstd::stream::encode_all(parent_a_text.as_bytes(), 3).unwrap(),
+        )
+        .unwrap();
+        assert!(shard_matches_rollout_path(
+            &sessions,
+            &format!("sessions/rollout-2026-01-01T00-00-00-{id_a}_c1.jsonl"),
+            &zst_a
+        ));
+
+        // 2) 不同线程使用相同后缀 `_c1` 时按 owner 隔离，互不碰撞；且 `.zst` 子分片不计可修复血缘断链
+        let child_a = sessions.join(format!("rollout-2026-01-01T00-01-00-{id_a}_child.jsonl"));
+        std::fs::write(
+            &child_a,
+            format!(
+                "{}\n",
+                json!({"type": "session_meta", "payload": {"id": id_a, "history_base": {"thread_id": "c1", "end_byte_offset": 99999, "end_ordinal_exclusive": 1}}})
+            ),
+        )
+        .unwrap();
+        let parent_b = sessions.join(format!("rollout-2026-01-01T00-00-00-{id_b}_c1.jsonl"));
+        let big_line = format!(
+            "{}\n",
+            json!({"type": "session_meta", "payload": {"id": id_b, "pad": "x".repeat(2048)}})
+        );
+        std::fs::write(&parent_b, &big_line).unwrap();
+        let child_b = sessions.join(format!(
+            "rollout-2026-01-01T00-01-00-{id_b}_child.jsonl.zst"
+        ));
+        let child_b_text = format!(
+            "{}\n",
+            json!({"type": "session_meta", "payload": {"id": id_b, "history_base": {"thread_id": "c1", "end_byte_offset": 99999, "end_ordinal_exclusive": 1}}})
+        );
+        std::fs::write(
+            &child_b,
+            zstd::stream::encode_all(child_b_text.as_bytes(), 3).unwrap(),
+        )
+        .unwrap();
+
+        // 3) state_6.sqlite 下 has_migration_schema 为 false，can_migrate 必须为 false
+        let db = rusqlite::Connection::open(home.join("state_6.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY, title TEXT, name TEXT, project_id TEXT, cwd TEXT,
+                model_provider TEXT, model TEXT, reasoning_effort TEXT, thread_source TEXT,
+                archived INTEGER, created_at INTEGER, updated_at INTEGER, rollout_path TEXT
+            );",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO threads VALUES (?1, 'A', 'A', NULL, NULL, 'custom', 'old', 'low', 'user', 0, 1, 2, ?2)",
+            rusqlite::params![id_a, format!("sessions/rollout-2026-01-01T00-00-00-{id_a}_c1.jsonl")],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO threads VALUES (?1, 'B', 'B', NULL, NULL, 'custom', 'old', 'low', 'user', 0, 1, 2, ?2)",
+            rusqlite::params![id_b, format!("sessions/rollout-2026-01-01T00-00-00-{id_b}_c1.jsonl")],
+        )
+        .unwrap();
+
+        let info = ModelInfo {
+            default_provider: "openai".to_string(),
+            default_model: "gpt-5".to_string(),
+            available_models: HashSet::from(["gpt-5".to_string()]),
+        };
+        let tasks = list_tasks(home, Some(&info), &TaskFilter::default());
+        let ta = tasks.iter().find(|t| t.thread_id == id_a).unwrap();
+        let tb = tasks.iter().find(|t| t.thread_id == id_b).unwrap();
+        assert_eq!(ta.shard_format, ".jsonl.zst");
+        assert_eq!(ta.lineage_breaks_count, 1);
+        assert_eq!(tb.lineage_breaks_count, 0, "压缩子分片不计可修复血缘断链");
+        assert!(
+            !ta.can_migrate && !tb.can_migrate,
+            "state_6.sqlite 必须禁止迁移"
+        );
     }
 }

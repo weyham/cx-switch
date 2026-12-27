@@ -4,10 +4,9 @@ use std::collections::HashSet;
 use std::io::Write;
 
 use halcyon_core::auto_repair::{
-    classify_codex_process_with_cmd, filter_for_auto_repair, project_thread_ids, AutoRepair,
-    CodexProcessKind, QueueStatus, RepairKinds, RepairRecord,
+    classify_codex_process_with_cmd, AutoRepair, CodexProcessKind, QueueStatus, RepairKinds,
+    RepairRecord,
 };
-use halcyon_core::model_repair::TaskModelReport;
 use halcyon_core::rewrite::ModelInfo;
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -157,7 +156,12 @@ fn provider_switch_discards_old_model_jobs_but_preserves_other_repairs() {
     let dir = TempDir::new().unwrap();
     let sessions = mismatching_sessions(&dir, "provider-switch");
     let mut ar = AutoRepair::load(dir.path());
-    let tasks = halcyon_core::unified_scan::scan_all(dir.path(), &sessions, &info("same"));
+    let tasks = halcyon_core::unified_scan::scan_all_with_options(
+        dir.path(),
+        &sessions,
+        &info("same"),
+        false,
+    );
     assert_eq!(ar.enqueue_unified(&info("same"), &tasks), 1);
     ar.queue.items[0].kinds.roots = true;
     ar.save();
@@ -165,7 +169,8 @@ fn provider_switch_discards_old_model_jobs_but_preserves_other_repairs() {
     let mut ar = AutoRepair::load(dir.path());
     let mut target = info("same");
     target.default_provider = "openai".into();
-    let tasks = halcyon_core::unified_scan::scan_all(dir.path(), &sessions, &target);
+    let tasks =
+        halcyon_core::unified_scan::scan_all_with_options(dir.path(), &sessions, &target, false);
     assert_eq!(ar.enqueue_unified(&target, &tasks), 0);
     assert_eq!(ar.queue.target_provider, "openai");
     assert_eq!(ar.queue.pending_count(), 1);
@@ -179,13 +184,23 @@ fn manual_enqueue_retargets_on_new_default() {
     let sessions = mismatching_sessions(&dir, "01queue-test-id");
     let mut ar = AutoRepair::load(dir.path());
 
-    let tasks = halcyon_core::unified_scan::scan_all(dir.path(), &sessions, &info("glm-5.3"));
+    let tasks = halcyon_core::unified_scan::scan_all_with_options(
+        dir.path(),
+        &sessions,
+        &info("glm-5.3"),
+        false,
+    );
     assert_eq!(ar.enqueue_unified(&info("glm-5.3"), &tasks), 1);
     assert_eq!(ar.queue.target_model, "glm-5.3");
     assert_eq!(ar.queue.pending_count(), 1);
 
     // 目标模型再次变化：显式重新入队时替换旧的目标模型待执行项
-    let tasks = halcyon_core::unified_scan::scan_all(dir.path(), &sessions, &info("k3"));
+    let tasks = halcyon_core::unified_scan::scan_all_with_options(
+        dir.path(),
+        &sessions,
+        &info("k3"),
+        false,
+    );
     assert_eq!(ar.enqueue_unified(&info("k3"), &tasks), 1);
     assert_eq!(ar.queue.target_model, "k3");
     assert_eq!(ar.queue.pending_count(), 1);
@@ -215,7 +230,8 @@ fn migration_requires_explicit_confirmation_target() {
     let mut target = info("same");
     target.default_provider = "openai".into();
     // 纯提供商差异不再进入统一修复扫描，避免把其他提供商的任务误标为待修复。
-    let scanned = halcyon_core::unified_scan::scan_all(dir.path(), &sessions, &target);
+    let scanned =
+        halcyon_core::unified_scan::scan_all_with_options(dir.path(), &sessions, &target, false);
     assert!(
         scanned.is_empty(),
         "纯提供商差异不应出现在修复扫描中: {scanned:?}"
@@ -269,7 +285,12 @@ fn writer_wait_does_not_block_other_tasks() {
     let dir = TempDir::new().unwrap();
     let mut ar = AutoRepair::load(dir.path());
     let sessions = mismatching_sessions(&dir, "two");
-    let tasks = halcyon_core::unified_scan::scan_all(dir.path(), &sessions, &info("new"));
+    let tasks = halcyon_core::unified_scan::scan_all_with_options(
+        dir.path(),
+        &sessions,
+        &info("new"),
+        false,
+    );
     ar.enqueue_unified(&info("new"), &tasks);
     let mut busy = ar.queue.items[0].clone();
     busy.thread_id = "one".to_string();
@@ -282,69 +303,17 @@ fn writer_wait_does_not_block_other_tasks() {
 }
 
 #[test]
-#[ignore = "显式运行合成大历史的性能对照"]
-fn benchmark_project_scan() {
-    use halcyon_core::auto_repair::scan_projects;
-    use halcyon_core::model_repair::scan_model_mismatches;
-    use std::time::Instant;
-    let dir = TempDir::new().unwrap();
-    let sessions = dir.path().join("sessions");
-    std::fs::create_dir(&sessions).unwrap();
-    let mut assignments = serde_json::Map::new();
-    let mut bytes = 0;
-    let output = json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"synthetic","output":"x".repeat(4096)}});
-    let padding = format!("{output}\n").repeat(1024);
-    for index in 0..24 {
-        let id = uuid::Uuid::new_v4().to_string();
-        if index < 8 {
-            assignments.insert(id.clone(), json!({"projectId":"p"}));
-        }
-        let meta = json!({"type":"session_meta","payload":{"id":id,"model_provider":"custom"}});
-        let turn = json!({"type":"turn_context","payload":{"model":"old"}});
-        let path = sessions.join(format!("rollout-2025-01-01T00-00-00-{id}.jsonl"));
-        std::fs::write(&path, format!("{meta}\n{padding}{turn}\n")).unwrap();
-        bytes += path.metadata().unwrap().len();
-    }
-    write_global_state_sqlite(
-        dir.path(),
-        &[
-            ("global", "local-projects", json!([{"id": "p"}])),
-            (
-                "global",
-                "thread-project-assignments",
-                Value::Object(assignments.clone()),
-            ),
-        ],
-    );
-    let target = info("new");
-    let mut timings = [vec![], vec![]];
-    for i in [0, 1, 1, 0, 0, 1] {
-        let t = Instant::now();
-        let rows = if i == 0 {
-            filter_for_auto_repair(&sessions, scan_model_mismatches(&sessions, &target))
-        } else {
-            scan_projects(&sessions, &target)
-        };
-        timings[i].push(t.elapsed().as_millis());
-        let selected: HashSet<_> = rows.iter().map(|t| t.thread_id.as_str()).collect();
-        assert_eq!(selected, assignments.keys().map(String::as_str).collect());
-        assert!(rows
-            .iter()
-            .all(|t| t.current_model == "old" && t.provider_mismatch.is_none()));
-    }
-    eprintln!(
-        "scan bytes={bytes}, full_ms={:?}, project_ms={:?}",
-        timings[0], timings[1]
-    );
-}
-
-#[test]
 fn cancel_and_persistence_roundtrip() {
     let dir = TempDir::new().unwrap();
     let sessions = mismatching_sessions(&dir, "01queue-persist-id");
     {
         let mut ar = AutoRepair::load(dir.path());
-        let tasks = halcyon_core::unified_scan::scan_all(dir.path(), &sessions, &info("glm-5.3"));
+        let tasks = halcyon_core::unified_scan::scan_all_with_options(
+            dir.path(),
+            &sessions,
+            &info("glm-5.3"),
+            false,
+        );
         ar.enqueue_unified(&info("glm-5.3"), &tasks);
         assert!(ar.cancel("01queue-persist-id"));
         assert!(!ar.cancel("01queue-persist-id"), "已移除的不能重复取消");
@@ -354,69 +323,6 @@ fn cancel_and_persistence_roundtrip() {
     let ar = AutoRepair::load(dir.path());
     assert_eq!(ar.queue.items.len(), 0);
     assert_eq!(ar.queue.pending_count(), 0);
-}
-
-/// 2026-10-06 用户裁定：模型切换只自动修复「有项目归属」的线程，
-/// 散装会话与自动审查线程不进自动修复范围。
-#[test]
-fn auto_repair_filter_keeps_project_threads_only() {
-    let dir = TempDir::new().unwrap();
-    let codex_home = dir.path();
-    let sessions = codex_home.join("sessions");
-    std::fs::create_dir_all(&sessions).unwrap();
-    write_global_state_sqlite(
-        codex_home,
-        &[
-            (
-                "global",
-                "local-projects",
-                json!([ {"id": "p1", "name": "proj"} ]),
-            ),
-            (
-                "global",
-                "thread-project-assignments",
-                json!({
-                    "t-in":    { "projectId": "p1" },
-                    "t-gone":  { "projectId": "p9" }
-                }),
-            ),
-        ],
-    );
-
-    let owned = project_thread_ids(codex_home);
-    assert_eq!(owned, HashSet::from(["t-in".to_string()]));
-
-    let mk = |id: &str, src: Option<&str>| TaskModelReport {
-        thread_id: id.to_string(),
-        title: None,
-        project: None,
-        thread_source: src.map(str::to_string),
-        provider_mismatch: None,
-        can_migrate: false,
-        archived: false,
-        current_model: "old".into(),
-        target_model: "new".into(),
-        mismatch_count: 1,
-        unparseable_authority: 0,
-        files: Vec::new(),
-    };
-    let mut archived_task = mk("t-in", None);
-    archived_task.archived = true;
-    let kept = filter_for_auto_repair(
-        &sessions,
-        vec![
-            mk("t-in", None),                    // 项目线程 -> 保留
-            mk("t-loose", None),                 // 无项目 -> 过滤
-            mk("t-in", Some("guardian_review")), // 自动审查 -> 过滤
-            archived_task,                       // 已归档 -> 过滤
-        ],
-    );
-    assert_eq!(kept.len(), 1);
-    assert_eq!(kept[0].thread_id, "t-in");
-
-    // 没有 global-state 时（读不到项目）不应误修：全部过滤掉
-    std::fs::remove_file(codex_home.join(".codex-global-state.sqlite")).unwrap();
-    assert!(filter_for_auto_repair(&sessions, vec![mk("t-in", None)]).is_empty());
 }
 
 #[test]
@@ -533,7 +439,13 @@ fn repair_history_appends_and_loads_in_order() {
             thread_id: format!("t-{i}"),
             title: Some(format!("任务{i}")),
             project: Some("proj".to_string()),
-            kinds: RepairKinds::all(),
+            kinds: RepairKinds {
+                model: true,
+                migration: false,
+                roots: true,
+                lineage: true,
+                images: true,
+            },
             outcome: outcome.to_string(),
             details: vec![format!("明细{i}")],
             executed_at: "2026-10-06 01:00:00".to_string(),

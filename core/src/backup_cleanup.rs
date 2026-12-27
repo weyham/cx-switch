@@ -163,7 +163,9 @@ fn inspect_deleted_backup_dir(dir: &Path) -> Option<(u64, Vec<PathBuf>)> {
         let entry = entry.ok()?;
         let path = entry.path();
         let meta = std::fs::symlink_metadata(&path).ok()?;
-        if meta.file_type().is_symlink() || !meta.is_file() || !is_allowed_deleted_backup_file(&path)
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || !is_allowed_deleted_backup_file(&path)
         {
             return None;
         }
@@ -435,8 +437,7 @@ pub fn cleanup_backups_with_data_dir(
     let canon_deleted_root = data_dir
         .map(crate::codex_paths::deleted_backups_dir)
         .filter(|p| {
-            std::fs::symlink_metadata(p)
-                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+            std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
         })
         .and_then(|p| p.canonicalize().ok());
     let summary = scan_backups_with_data_dir(codex_home, data_dir);
@@ -499,7 +500,9 @@ pub fn cleanup_backups_with_data_dir(
             let mut failed_inner = false;
             for f in files {
                 if let Err(e) = std::fs::remove_file(&f) {
-                    result.failed.push(format!("{file_label}：删除文件失败（{e}）"));
+                    result
+                        .failed
+                        .push(format!("{file_label}：删除文件失败（{e}）"));
                     failed_inner = true;
                     break;
                 }
@@ -513,7 +516,9 @@ pub fn cleanup_backups_with_data_dir(
                     result.freed_bytes += dir_bytes;
                 }
                 Err(e) => {
-                    result.failed.push(format!("{file_label}：删除目录失败（{e}）"));
+                    result
+                        .failed
+                        .push(format!("{file_label}：删除目录失败（{e}）"));
                 }
             }
             continue;
@@ -670,5 +675,69 @@ mod tests {
         assert_eq!(res2.freed_bytes, 200);
         assert!(!newer.exists());
         assert!(external.is_file());
+    }
+
+    #[test]
+    fn scans_and_cleans_lineage_global_state_and_deleted_task_backups_safely() {
+        let home_dir = tempfile::tempdir().unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let home = home_dir.path();
+        let data = data_dir.path();
+
+        // 新增三类白名单备份
+        write_with_age(
+            &home.join(".codex-global-state.sqlite.bak-halcyon-20261201-1"),
+            120,
+            10,
+        );
+        write_with_age(
+            &home.join("sessions/2026/01/rollout-a.jsonl.bak-lineage-20261201-1"),
+            180,
+            10,
+        );
+        let del_root = crate::codex_paths::deleted_backups_dir(data);
+        let valid_del = del_root.join("20261201-120000-019d0000-0000-7000-8000-000000000001");
+        write_with_age(&valid_del.join("manifest.json"), 40, 10);
+        write_with_age(&valid_del.join("rollout-a.jsonl"), 60, 10);
+
+        // 非法目录名 / 含嵌套子目录 / 含非白名单文件（严禁命中）
+        let bad_name = del_root.join("not-a-valid-backup");
+        write_with_age(&bad_name.join("manifest.json"), 500, 10);
+        let nested_dir = del_root.join("20261201-120000-019d0000-0000-7000-8000-000000000002");
+        write_with_age(&nested_dir.join("manifest.json"), 10, 10);
+        fs::create_dir_all(nested_dir.join("sub")).unwrap();
+        let extra_file = del_root.join("20261201-120000-019d0000-0000-7000-8000-000000000003");
+        write_with_age(&extra_file.join("notes.txt"), 10, 10);
+
+        let summary = scan_backups_with_data_dir(home, Some(data));
+        assert_eq!(summary.total_count, 3);
+        assert_eq!(summary.total_bytes, 400);
+        assert!(summary
+            .entries
+            .iter()
+            .any(|e| e.kind == BackupKind::GlobalState));
+        assert!(summary
+            .entries
+            .iter()
+            .any(|e| e.kind == BackupKind::Lineage));
+        assert!(summary
+            .entries
+            .iter()
+            .any(|e| e.kind == BackupKind::DeletedTask));
+
+        let res = cleanup_backups_with_data_dir(
+            home,
+            Some(data),
+            CleanupPolicy::KeepLatestPerFile { keep: 0 },
+            false,
+        )
+        .unwrap();
+        assert_eq!(res.deleted_count, 3);
+        assert_eq!(res.freed_bytes, 400);
+        assert!(res.failed.is_empty());
+        assert!(!valid_del.exists());
+        assert!(bad_name.is_dir());
+        assert!(nested_dir.is_dir());
+        assert!(extra_file.is_dir());
     }
 }

@@ -5,7 +5,7 @@ use std::io::Write;
 
 use halcyon_core::rewrite::ModelInfo;
 use halcyon_core::roots_repair::{repair_stale_roots, scan_stale_roots, RootAction};
-use halcyon_core::unified_scan::scan_all;
+use halcyon_core::unified_scan::scan_all_with_options;
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -242,7 +242,7 @@ fn unified_scan_includes_only_offline_issue_kinds() {
         }),
     );
 
-    let tasks = scan_all(&home, &home.join("sessions"), &info("glm-5.3"));
+    let tasks = scan_all_with_options(&home, &home.join("sessions"), &info("glm-5.3"), false);
     let a = tasks
         .iter()
         .find(|t| t.thread_id == "t-a")
@@ -296,7 +296,7 @@ fn unified_scan_separates_provider_only_model_only_and_combined_issues() {
         &home,
         json!({"thread-writable-roots":{"both":[home.join("missing-root")]}}),
     );
-    let tasks = scan_all(&home, &sessions, &target);
+    let tasks = scan_all_with_options(&home, &sessions, &target, false);
     // 提供商差异不再视为待修复问题，也不应拿当前提供商目录误判跨提供商任务的模型不匹配。
     assert_eq!(tasks.len(), 2, "{tasks:?}");
     let get = |tid: &str| tasks.iter().find(|task| task.thread_id == tid).unwrap();
@@ -337,7 +337,7 @@ fn provider_conflicts_do_not_expose_guardian_threads() {
     drop(conn);
     let sessions = home.join("sessions");
     assert!(halcyon_core::model_repair::scan_model_mismatches(&sessions, &target).is_empty());
-    assert!(scan_all(&home, &sessions, &target).is_empty());
+    assert!(scan_all_with_options(&home, &sessions, &target, false).is_empty());
 }
 
 /// ③ 血缘断链：子分片 history_base.end_byte_offset 越过父分片 EOF 或父分片缺失。
@@ -383,7 +383,7 @@ fn lineage_break_detected_and_repair_clears_it() {
     );
 
     let sessions = home.join("sessions");
-    let tasks = scan_all(&home, &sessions, &info("m1"));
+    let tasks = scan_all_with_options(&home, &sessions, &info("m1"), false);
     assert_eq!(tasks.len(), 1, "断链必须作为一个问题上报");
     assert_eq!(tasks[0].lineage_breaks.len(), 1);
     assert_eq!(tasks[0].lineage_breaks[0].reason, "offset-past-parent");
@@ -395,7 +395,7 @@ fn lineage_break_detected_and_repair_clears_it() {
     );
     assert_eq!(errors.len(), 0, "{errors:?}");
     assert_eq!(fixed.len(), 1);
-    let tasks = scan_all(&home, &sessions, &info("m1"));
+    let tasks = scan_all_with_options(&home, &sessions, &info("m1"), false);
     assert!(tasks.is_empty(), "回填后断链必须消失: {tasks:?}");
 }
 
@@ -420,7 +420,7 @@ fn lineage_parent_missing_is_not_actionable() {
     );
 
     let sessions = home.join("sessions");
-    let tasks = scan_all(&home, &sessions, &info("m1"));
+    let tasks = scan_all_with_options(&home, &sessions, &info("m1"), false);
     assert!(
         tasks.is_empty(),
         "父分片缺失没有可靠修复依据，不应挂为待修复"
@@ -471,7 +471,7 @@ fn zst_shard_is_recognized_for_diagnostics_without_false_breaks_or_slim_count() 
     std::fs::write(&zst_path, &compressed).unwrap();
 
     // 统一扫描应能读取 .zst 元数据，但不把不可原地改写的 .zst 图片计入可瘦身数
-    let tasks = scan_all(&home, &sessions, &info("m1"));
+    let tasks = scan_all_with_options(&home, &sessions, &info("m1"), false);
     assert!(tasks.is_empty(), "压缩分片不应计入离线图片瘦身: {tasks:?}");
 
     // 直接扫描 .zst 应能正确诊断出图片输出数量
@@ -515,7 +515,7 @@ fn intact_lineage_not_flagged() {
     );
 
     let sessions = home.join("sessions");
-    let tasks = scan_all(&home, &sessions, &info("m1"));
+    let tasks = scan_all_with_options(&home, &sessions, &info("m1"), false);
     assert!(tasks.is_empty(), "完好链路不得上报: {tasks:?}");
 }
 
@@ -608,7 +608,7 @@ fn zst_archived_and_guardian_review_scope() {
     );
 
     // 默认不含归档：仅扫描出 2 个活跃 .jsonl.zst 任务
-    let active_only = scan_all(&home, &sessions, &target);
+    let active_only = scan_all_with_options(&home, &sessions, &target, false);
     assert_eq!(active_only.len(), 2);
     assert!(active_only.iter().any(|t| t.thread_id == owned_id));
     assert!(active_only.iter().any(|t| t.thread_id == unowned_id));

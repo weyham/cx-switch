@@ -404,7 +404,7 @@ pub fn load_display_index(sessions_root: &Path) -> DisplayIndex {
     }
 }
 
-/// global-state 的项目归属展示名：thread_id → 项目名（SQLite 优先，回退 JSON）。
+/// global-state 的项目归属展示名：thread_id → 项目名（仅 `.codex-global-state.sqlite`）。
 pub fn global_project_names(codex_home: &Path) -> HashMap<String, String> {
     crate::global_state::load_project_names(codex_home)
 }
@@ -752,7 +752,8 @@ fn active_shard<'a>(files: &'a [ScannedFile], preferred: Option<&Path>) -> Optio
     files.iter().max_by_key(|f| (f.modified, &f.path))
 }
 
-/// 扫描会话目录，返回模型或提供商不匹配的线程。历史分片只参与明细展示。
+/// 扫描会话目录，返回模型或提供商不匹配的线程（供集成测试与只读诊断复用）。
+/// 历史分片只参与明细展示。
 pub fn scan_model_mismatches(sessions_root: &Path, info: &ModelInfo) -> Vec<TaskModelReport> {
     scan_for_threads(sessions_root, info, None)
 }

@@ -279,7 +279,7 @@ mod tests {
         assert!(backup.is_file());
         assert!(scan_stale_roots(dir.path()).is_empty());
 
-        // 非 global scope 命中目标线程时必须 fail closed，不盲写 sqlite。
+        // 非 global scope 的 thread-writable-roots 不应被扫描出来，也不得盲写 sqlite。
         let conn2 = Connection::open(&db_path).unwrap();
         conn2
             .execute(
@@ -287,8 +287,19 @@ mod tests {
                 [json!({"t3": [missing_root]}).to_string()],
             )
             .unwrap();
+        conn2
+            .execute(
+                "INSERT INTO settings VALUES ('global', 'thread-writable-roots', ?1)",
+                [json!({"t4": "not-an-array"}).to_string()],
+            )
+            .unwrap();
         drop(conn2);
-        let err = repair_stale_roots(dir.path(), &["t3".into()]).unwrap_err();
+        assert!(scan_stale_roots(dir.path()).is_empty());
+        let (ignored_changed, _) = repair_stale_roots(dir.path(), &["t3".into()]).unwrap();
+        assert_eq!(ignored_changed, 0);
+
+        // global scope 下形态歧义仍必须 fail closed，不盲写 sqlite。
+        let err = repair_stale_roots(dir.path(), &["t4".into()]).unwrap_err();
         assert!(err.contains("只读诊断"), "unexpected err: {err}");
     }
 }

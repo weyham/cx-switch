@@ -233,7 +233,7 @@ pub(crate) fn is_supported_writable_roots_key(scope: &str, key: &str) -> bool {
     scope == "global" && (key == WRITABLE_ROOTS_KEY || key.starts_with(WRITABLE_ROOTS_OWNER_PREFIX))
 }
 
-/// 读取 `thread-writable-roots`（仅 SQLite，兼容 `global` 与多 owner 键）。
+/// 读取 `thread-writable-roots`（仅 SQLite `scope='global'`，兼容多 owner 键）。
 pub fn load_writable_roots(
     codex_home: &Path,
 ) -> (HashMap<String, Vec<String>>, WritableRootsBackend) {
@@ -364,6 +364,11 @@ mod tests {
                     json!({"t3": ["path-d"]}),
                 ),
                 (
+                    "non-global-scope",
+                    "thread-writable-roots",
+                    json!({"t-ignored": ["path-ignored"]}),
+                ),
+                (
                     "electron-owner-atoms:signed-out",
                     "thread-descriptions-v1",
                     json!({"t1": "匿名标题", "t2": "仅匿名"}),
@@ -385,6 +390,7 @@ mod tests {
         );
         let (wr, backend) = load_writable_roots(dir.path());
         assert!(matches!(backend, WritableRootsBackend::Sqlite(ref k) if k.len() == 3));
+        assert!(!wr.contains_key("t-ignored"));
         assert_eq!(
             wr.get("t1").unwrap(),
             &vec!["path-a".to_string(), "path-b".to_string()]

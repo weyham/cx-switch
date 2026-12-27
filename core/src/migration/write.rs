@@ -746,8 +746,7 @@ fn scan_fast_repair_plan(path: &Path, id: &str, baseline: &Row) -> Result<FastPl
             if record["type"] != "session_meta" || meta_id != Some(id) {
                 return Err("无法确认活动分片归属".into());
             }
-            guardian_review =
-                crate::model_repair::is_guardian_review_payload(&record["payload"]);
+            guardian_review = crate::model_repair::is_guardian_review_payload(&record["payload"]);
             matched_meta = true;
         }
         if let Some(ord) = record.get("ordinal").and_then(Value::as_u64) {
@@ -1613,7 +1612,7 @@ mod tests {
         .unwrap();
         let target = ModelInfo::load(home).unwrap();
         // 提供商差异不再视为待修复项；独立「更改提供商」通过 enqueue_provider_change 入队。
-        let tasks = crate::unified_scan::scan_all(home, &sessions, &target);
+        let tasks = crate::unified_scan::scan_all_with_options(home, &sessions, &target, false);
         assert!(tasks.is_empty(), "纯提供商差异不应混入修复扫描: {tasks:?}");
         let report = queue
             .enqueue_provider_change(
@@ -2282,6 +2281,28 @@ mod tests {
         let nl_res = fast_repair_model(nl.home.path(), &nl.id, &nl.info, &|| true, None).unwrap();
         assert!(matches!(nl_res, FastRepairOutcome::Fallback(_)));
         assert_eq!(fs::read(&nl_zst).unwrap(), nl_comp);
+
+        // 5b) DB thread_source 为空但 rollout 首行含 guardian_review 标记 -> 直接 Skipped
+        let gd = fixture("halcyon", "halcyon");
+        gd.db()
+            .execute(
+                "UPDATE threads SET thread_source = NULL WHERE id = ?1",
+                [&gd.id],
+            )
+            .unwrap();
+        let gd_text = String::from_utf8(gd.original.to_vec()).unwrap().replace(
+            &format!("\"id\":\"{}\"", gd.id),
+            &format!(
+                "\"id\":\"{}\",\"source\":{{\"subagent\":{{\"other\":\"guardian\"}}}}",
+                gd.id
+            ),
+        );
+        fs::write(&gd.path, gd_text.as_bytes()).unwrap();
+        let gd_res = fast_repair_model(gd.home.path(), &gd.id, &gd.info, &|| true, None).unwrap();
+        assert!(
+            matches!(gd_res, FastRepairOutcome::Skipped(_)),
+            "expected Skipped for guardian rollout payload, got {gd_res:?}"
+        );
 
         // 6) 批量迁移共享快照：同一个批次 2 条任务共用 1 份 state_5.sqlite 备份，每任务各留 1 份分片备份
         let batch = fixture("openai", "halcyon");

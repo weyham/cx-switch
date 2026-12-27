@@ -211,7 +211,7 @@ app-server 按 PID 排除。每项执行前重新检测。
   血缘字节偏移落在记录中间时，仅在 ordinal 连续且边界唯一可证的情况下按 ordinal 校准；
   序号缺失、真正回退或边界不连续仍中止，不改写旧分片；工具调用与结果可共享 ordinal。
   历史通过回放检查后，预检复用迁移计划校验并显示具体阻塞原因。窗口 ID 保留原有字符串或对象格式。
-  预检、权威读取与追加检查点编码统一采用 64 MiB 单条记录上限（文件总上限保持 512 MiB）。
+  预检、权威读取与追加检查点编码统一采用 64 MiB 单条记录上限（文件总上限保持 512 MiB，Zstandard 解压窗口上限 `2^26`）。
 - 写入限定为已识别的 `state_5.sqlite` 索引和活动分片结构。在原文件旁生成带时间戳的
   一致数据库快照及分片备份，保留原任务 ID 和项目归属。目录失效时要求唯一有效的项目根。
 - 迁移保留有效历史中的消息及完整工具对。需要隔离原提供商推理或不完整工具记录时，
@@ -262,21 +262,15 @@ nginx 体积限制（Kimi 实测 `413 Payload Too Large`，阈值约 100 MB）�
 
 日志与 `/health` 计数：`img_slim` / `images_slimmed`。
 
-**离线侧（修复页「图片瘦身」）**：统一扫描把「保留最近 5 张后仍可替换」的
-图片条目计为可修复类（chip：图片瘦身 ×N），修复时直接改写 rollout——按
-时间从旧到新把 `input_image` 替换为占位文本（保留最近 5 张），分片备份 +
-血缘回填联动（瘦身改变分片字节长度，子分片 end_byte_offset 必须重算）。
-离线修复需要 Codex 未运行（与其它静态修复同窗口约束）。修复后实时瘦身的
-`img_slim` 计数应归零。
+**离线侧（修复页「图片瘦身」）**：统一扫描与瘦身共用同一字节门槛（单行 > 64 KB）
+与默认保留最近 5 张策略（`image_slim_keep_recent`），将仍可替换的图片条目计为可修复类
+（chip：图片瘦身 ×N）。修复时直接改写 rollout——按时间从旧到新把 `input_image` 替换为占位文本，
+分片备份并联动血缘回填（直接复用瘦身阶段产出的回填与错误，不重复执行血缘修复）。
+离线修复需要 Codex 未运行（与其它静态修复同窗口约束）。修复后实时瘦身的 `img_slim` 计数应归零。
 
-**投影重置（瘦身/血缘回填的必联动作）**：rollout 改写改变分片字节长度后，
-Codex 分页历史库（`thread_history_1.sqlite`）的投影游标
-（`next_rollout_byte_offset`）会越过文件 EOF，投影停摆——表现为「最近的
-对话在 UI 消失」（实测：01a0aa83 / 01a0aeb4 两线程）。修复执行器在图片
-瘦身与血缘回填之后自动清除该线程全部身份（主 tid + 各分片 ref id）的投影
-（items / turns / realtime / 游标，历史库先备份），Codex 下次访问自动从
-rollout 链重新投影。`codex migrate-rollouts` 对此无能为力（扫描判定全部
-"already paginated"），必须显式重置。
+**投影重置（仅在发生实际改动时触发）**：仅当图片瘦身实际替换了图片或血缘回填实际更新了偏移后，
+执行器才清除该线程全部身份（主 tid + 各分片 ref id）在 `thread_history_1.sqlite` 中的派生投影
+（items / turns / realtime / 游标，历史库先做一致性快照备份）；若扫描后无需改写则不创建投影备份、不重置投影。
 ### 2.6 模型修复自动化的触发设计
 
 触发源只看 `~/.codex/config.toml` 的 **mtime + size 指纹**，不监控
@@ -655,7 +649,7 @@ apply 三个入口都是 async，不阻塞 UI 线程。
   （扫描入口与 `scan_model_mismatches` 共用）。
 - 项目名优先级：global-state SQLite 用户归属（仅读 `.codex-global-state.sqlite`，侧边栏分组依据）→ 状态库 `projects` 连表 →
   cwd 目录名兜底。
-- **历史备份安全清理**：仅扫描并管理 Codex Switch 自身生成的白名单备份（`state_5.sqlite.bak-migration-*`、`thread_history_1.sqlite.bak-projection-*` 以及 `sessions`/`archived_sessions` 下的 `*.bak-migration-*`、`*.bak-slim-*`），不触碰外部备份与符号链接。支持按原文件保留最近 N 份（`0` 为全部清理）与清理早于 N 天的备份，删除前服务端重新扫描校验且在自动修复执行中或存在未完成迁移标记时 fail closed；修复页提供策略预览与不可恢复二次确认。
+- **历史备份安全清理**：仅扫描并管理 Codex Switch 自身生成的 6 类白名单备份（`state_5.sqlite.bak-migration-*`、`thread_history_1.sqlite.bak-projection-*`、`.codex-global-state.sqlite.bak-halcyon-*`、`sessions`/`archived_sessions` 下的 `*.bak-migration-*`、`*.bak-slim-*`、`*.bak-lineage-*`，以及 `<data_dir>/deleted-backups/<YYYYMMDD>-<HHMMSS>-<thread_id>/` 任务删前备份目录），不触碰外部备份、嵌套子目录与符号链接。支持按原文件保留最近 N 份（`0` 为全部清理）与清理早于 N 天的备份，删除前服务端重新扫描校验且在自动修复执行中或存在未完成迁移标记时 fail closed；修复页提供策略预览与不可恢复二次确认。
 - **任务修复为按需工具**：由用户在修复页手动扫描并勾选入队；加载持久化队列时丢弃非手动（`automatic: true`）条目并立即落盘。手动入队与执行前校验提供商与模型前缀一致性（`halcyon` 仅允许 `hcy-*`，非 `halcyon` 禁止 `hcy-*`），不匹配时跳过并清理待执行的模型/迁移项（保留独立修复项）。
 
 ## 16. Codex 兼容自检
@@ -665,6 +659,6 @@ apply 三个入口都是 async，不阻塞 UI 线程。
   2. `global_state`：检查全局状态库/JSON 预期键及未知新全局状态库；
   3. `rollout_format`：有界扫描 `sessions` 扩展名与索引路径可解析率；
   4. `integration_config`：核查 `config.toml` 中 `[model_providers.halcyon]` 登记状态与 `/v1` 规范、模型目录可读性（若已设置）与 `auth.json`（已登记但当前选用官方/默认提供商视为正常；未登记或未接入不计入结构漂移）；
-  5. `record_schema_sample`：采样最近活跃分片（`.jsonl` / `.jsonl.zst`），检测未知顶层记录类型与复杂/新增检查点字段。
+  5. `record_schema_sample`：采样最近活跃分片（`.jsonl` / `.jsonl.zst`，跳过自动审查分片），检测未知顶层记录类型、未知结构复杂检查点（与迁移校验复用同一规则）及新增检查点字段。
 - 调度与提示：应用启动 15 秒后首检，之后每 30 分钟仅在距上次检查满 24 小时或检测到 Codex 版本号变化时重检；仅在存在结构漂移（`drift_count > 0`）时于托盘 tooltip 与修复页顶部显示克制提示。
 - 脱敏边界：`redacted_summary` 仅含版本、检查时间、整体状态、漂移数及各项状态与摘要，不包含本机绝对路径、用户名、线程 ID、对话正文或凭据。

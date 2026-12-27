@@ -119,11 +119,6 @@ fn extract_thread_meta(path: &Path) -> Option<(String, Option<String>, bool)> {
     Some((thread_id, project, is_guardian_review_payload(payload)))
 }
 
-/// 全量统一扫描（默认不含已归档目录）。
-pub fn scan_all(codex_home: &Path, sessions_root: &Path, info: &ModelInfo) -> Vec<UnifiedTask> {
-    scan_selected_with_options(codex_home, sessions_root, info, None, false)
-}
-
 /// 全量统一扫描（可选纳入 `archived_sessions` 只读诊断）。
 pub fn scan_all_with_options(
     codex_home: &Path,
@@ -306,16 +301,6 @@ pub fn scan_selected_with_options(
             .then_with(|| a.thread_id.cmp(&b.thread_id))
     });
     tasks
-}
-
-/// 指定任务（深链 / thread id）扫描（默认不含已归档目录）。
-pub fn scan_one(
-    codex_home: &Path,
-    sessions_root: &Path,
-    info: &ModelInfo,
-    input: &str,
-) -> Option<UnifiedTask> {
-    scan_one_with_options(codex_home, sessions_root, info, input, false)
 }
 
 /// 指定任务扫描（可选纳入 `archived_sessions` 只读诊断）。

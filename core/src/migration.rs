@@ -600,8 +600,9 @@ pub fn resolve_migration_target_options_with_keys(
     )
 }
 
-/// 按当前 Codex 活跃提供商解析默认迁移目标模型与候选列表。
-pub fn resolve_migration_target_options(
+/// 按当前 Codex 活跃提供商解析默认迁移目标模型与候选列表（仅单测复用）。
+#[cfg(test)]
+fn resolve_migration_target_options(
     codex_home: &Path,
     resolved: &crate::config::ResolvedConfig,
     secrets: &crate::secrets::SecretsStore,
@@ -878,5 +879,49 @@ base_url = "https://relay.example.invalid/v1"
             resolve_migration_target_options_for_provider(&dir, "relay_x", &resolved, &keys);
         assert_eq!(custom_opts.default_model, None);
         assert!(custom_opts.candidate_models.is_empty());
+    }
+
+    #[test]
+    fn binding_and_preview_reject_db_archived_thread_in_sessions() {
+        let dir = TempWorkDir::new("mig-archived");
+        let sessions = crate::codex_paths::sessions_dir(&dir);
+        std::fs::create_dir_all(&sessions).unwrap();
+        let tid = uuid::Uuid::new_v4().to_string();
+        let shard = sessions.join(format!("rollout-2026-01-01T00-00-00-{tid}.jsonl"));
+        std::fs::write(
+            &shard,
+            format!(
+                "{}\n",
+                serde_json::json!({"type": "session_meta", "payload": {"id": tid, "model_provider": "custom"}})
+            ),
+        )
+        .unwrap();
+        let db = rusqlite::Connection::open(crate::codex_paths::state_db_path(&dir)).unwrap();
+        db.execute_batch(
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                rollout_path TEXT,
+                model_provider TEXT,
+                model TEXT,
+                cwd TEXT,
+                thread_source TEXT,
+                archived INTEGER
+            );",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO threads VALUES (?1, ?2, 'custom', 'old', 'project', 'user', 1)",
+            rusqlite::params![tid, shard.to_string_lossy()],
+        )
+        .unwrap();
+        let info = ModelInfo {
+            default_provider: "openai".to_string(),
+            default_model: "gpt-5".to_string(),
+            available_models: std::collections::HashSet::from(["gpt-5".to_string()]),
+        };
+        let err = preview(&dir, &tid, &info)
+            .err()
+            .expect("已归档任务应被拦截");
+        assert!(err.contains("已归档"), "unexpected error: {err}");
     }
 }

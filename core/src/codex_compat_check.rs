@@ -1259,4 +1259,29 @@ mod tests {
         assert!(i3.is_drift);
         assert!(i3.summary.contains("brand_new_field"));
     }
+
+    #[test]
+    fn skips_guardian_review_shards_during_schema_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = crate::codex_paths::sessions_dir(dir.path());
+        fs::create_dir_all(&sessions).unwrap();
+        fs::write(
+            sessions.join("rollout-guardian.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({"type": "session_meta", "payload": {"id": "g1", "source": {"subagent": {"other": "guardian"}}}}),
+                json!({"type": "guardian_internal_only_type", "payload": {}}),
+            ),
+        )
+        .unwrap();
+        let report = run_check_with_packages(dir.path(), None, "1.2.0");
+        assert_eq!(report.drift_count, 0);
+        let sample = report
+            .items
+            .iter()
+            .find(|i| i.id == "record_schema_sample")
+            .unwrap();
+        assert_eq!(sample.status, CompatStatus::Ok);
+        assert!(!sample.is_drift);
+    }
 }

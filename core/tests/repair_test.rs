@@ -453,3 +453,63 @@ fn reset_thread_projection_creates_consistent_wal_backup_and_deletes_in_tx() {
     drop(conn);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn shard_ref_and_owner_ids_support_timestamped_and_plain_names() {
+    let tid = "11112222-3333-4444-5555-666677778888";
+    let ts_root =
+        Path::new("rollout-2026-09-21T12-34-56-11112222-3333-4444-5555-666677778888.jsonl");
+    let ts_child =
+        Path::new("rollout-2026-09-21T12-34-56-11112222-3333-4444-5555-666677778888_c1.jsonl.zst");
+    let plain_root = Path::new("rollout-11112222-3333-4444-5555-666677778888.jsonl");
+    let plain_child = Path::new("rollout-11112222-3333-4444-5555-666677778888_c2.jsonl.zst");
+
+    assert_eq!(shard_owner_id(ts_root).as_deref(), Some(tid));
+    assert_eq!(shard_ref_id(ts_root).as_deref(), Some(tid));
+    assert_eq!(shard_owner_id(ts_child).as_deref(), Some(tid));
+    assert_eq!(shard_ref_id(ts_child).as_deref(), Some("c1"));
+    assert_eq!(shard_owner_id(plain_root).as_deref(), Some(tid));
+    assert_eq!(shard_ref_id(plain_root).as_deref(), Some(tid));
+    assert_eq!(shard_owner_id(plain_child).as_deref(), Some(tid));
+    assert_eq!(shard_ref_id(plain_child).as_deref(), Some("c2"));
+}
+
+#[test]
+fn zstd_shard_and_64kb_image_threshold_align_between_scan_and_slim() {
+    let dir = temp_dir("img-threshold");
+    let tid = "77770000-0000-7000-8000-000000000001";
+    let plain = dir.join(format!("rollout-2026-09-21T00-00-00-{tid}.jsonl"));
+    let small_b64 = "A".repeat(1024);
+    let large_b64 = "B".repeat(70 * 1024);
+    let mut lines = vec![format!(
+        r#"{{"timestamp":"2026-09-21T00:00:00Z","type":"session_meta","payload":{{"id":"{tid}"}}}}"#
+    )];
+    // 6 张小图（<= 64 KB）：既不计入扫描，也不被瘦身改写。
+    for i in 0..6 {
+        lines.push(rollout_line(&format!(
+            r#"{{"type":"function_call_output","call_id":"s{i}","output":[{{"type":"input_image","image_url":"data:image/png;base64,{small_b64}"}}]}}"#
+        )));
+    }
+    // 1 张大图（> 64 KB）：扫描计 1，保留最近 5 张时无需瘦身。
+    lines.push(rollout_line(&format!(
+        r#"{{"type":"function_call_output","call_id":"l0","output":[{{"type":"input_image","image_url":"data:image/png;base64,{large_b64}"}}]}}"#
+    )));
+    let content = format!("{}\n", lines.join("\n"));
+    std::fs::write(&plain, &content).unwrap();
+
+    let scan = scan_file(&plain);
+    assert_eq!(scan.image_outputs, 1);
+    let slim = slim_thread_images(tid, std::slice::from_ref(&dir), 5).unwrap();
+    assert_eq!(slim.slimmed, 0);
+    assert_eq!(std::fs::read_to_string(&plain).unwrap(), content);
+
+    // 验证 zstd 解码器在 window_log_max(26) 下正常读取首行与全文长度。
+    let zst = dir.join(format!("rollout-2026-09-21T00-00-00-{tid}_z1.jsonl.zst"));
+    let compressed = zstd::stream::encode_all(content.as_bytes(), 3).unwrap();
+    std::fs::write(&zst, &compressed).unwrap();
+    assert_eq!(read_shard_first_line(&zst).unwrap(), lines[0]);
+    assert_eq!(shard_uncompressed_len(&zst).unwrap(), content.len() as u64);
+    assert_eq!(scan_file(&zst).image_outputs, 1);
+
+    std::fs::remove_dir_all(&dir).ok();
+}

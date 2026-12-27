@@ -12,48 +12,16 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::appserver::AppServerClient;
-use crate::model_repair::scan_for_threads;
 use crate::rewrite::ModelInfo;
 use crate::roots_repair::repair_stale_roots;
 use crate::unified_scan::UnifiedTask;
 
-/// 有项目归属的 thread id 集合（global-state SQLite 优先，回退 JSON）。
+/// 有项目归属的 thread id 集合（仅 `.codex-global-state.sqlite`）。
 pub fn project_thread_ids(codex_home: &Path) -> HashSet<String> {
     crate::global_state::load_project_thread_ids(codex_home)
 }
 
-/// 范围过滤：仅保留「有项目归属」且非自动审查、非归档的普通任务。
-pub fn filter_for_auto_repair(
-    sessions_root: &Path,
-    tasks: Vec<crate::model_repair::TaskModelReport>,
-) -> Vec<crate::model_repair::TaskModelReport> {
-    let Some(home) = sessions_root.parent() else {
-        return Vec::new();
-    };
-    let owned = project_thread_ids(home);
-    tasks
-        .into_iter()
-        .filter(|task| {
-            !task.archived
-                && task.thread_source.as_deref()
-                    != Some(crate::model_repair::GUARDIAN_REVIEW_SOURCE)
-                && owned.contains(&task.thread_id)
-        })
-        .collect()
-}
-
 const QUEUE_FILE: &str = "auto-repair-queue.json";
-
-pub fn scan_projects(
-    sessions_root: &Path,
-    info: &ModelInfo,
-) -> Vec<crate::model_repair::TaskModelReport> {
-    let Some(home) = sessions_root.parent() else {
-        return Vec::new();
-    };
-    let ids = project_thread_ids(home);
-    scan_for_threads(sessions_root, info, Some(&ids))
-}
 /// 修复历史：每次执行一条记录（JSONL 追加），供「记录」页检索。
 const HISTORY_FILE: &str = "repair-history.jsonl";
 
@@ -170,16 +138,6 @@ impl RepairKinds {
             roots: false,
             lineage: false,
             images: false,
-        }
-    }
-
-    pub fn all() -> Self {
-        Self {
-            model: true,
-            migration: false,
-            roots: true,
-            lineage: true,
-            images: true,
         }
     }
 
@@ -1861,7 +1819,7 @@ mod tests {
     fn enqueue_provider_change_allows_same_provider_model_switch_and_skips_identical() {
         let dir = tempfile::tempdir().unwrap();
         let codex_home = dir.path().join("codex");
-        let sessions = crate::codex_paths::sessions_dir(codex_home);
+        let sessions = crate::codex_paths::sessions_dir(&codex_home);
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(&sessions).unwrap();
         std::fs::create_dir_all(&ws).unwrap();
@@ -2155,7 +2113,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let codex_home = dir.path().join("codex");
-        let sessions = crate::codex_paths::sessions_dir(codex_home);
+        let sessions = crate::codex_paths::sessions_dir(&codex_home);
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(&sessions).unwrap();
         std::fs::create_dir_all(&ws).unwrap();
@@ -2292,5 +2250,90 @@ mod tests {
         let resolved = thread_active_rollout_path(dir.path(), tid).expect("应回退命中 .jsonl.zst");
         assert_eq!(resolved, zst_path.canonicalize().unwrap());
         assert!(crate::repair::is_compressed_shard(&resolved));
+    }
+
+    #[test]
+    fn image_slim_pipeline_skips_projection_reset_when_no_changes_and_dedups_lineage() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let sessions = crate::codex_paths::sessions_dir(home);
+        std::fs::create_dir_all(&sessions).unwrap();
+
+        let tid = "019c0000-0000-7000-8000-000000000303";
+        let db_path = home.join("thread_history_1.sqlite");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE thread_items (thread_id TEXT, body TEXT);
+             CREATE TABLE thread_turns (thread_id TEXT, turn TEXT);
+             CREATE TABLE thread_realtime_items (thread_id TEXT, body TEXT);
+             CREATE TABLE thread_history_projection_state (thread_id TEXT, next_rollout_byte_offset INTEGER);",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO thread_items VALUES (?1, 'keep')", [tid])
+            .unwrap();
+        drop(conn);
+
+        // 1) 无需瘦身（0 张超限图）→ 不创建投影备份、不清投影行
+        let shard = sessions.join(format!("rollout-2026-09-21T00-00-00-{tid}.jsonl"));
+        std::fs::write(
+            &shard,
+            format!(
+                "{}\n",
+                serde_json::json!({"type": "session_meta", "payload": {"id": tid}})
+            ),
+        )
+        .unwrap();
+        let mut details = Vec::new();
+        let mut errors = Vec::new();
+        run_image_slim_pipeline(home, tid, true, &mut details, &mut errors, "");
+        assert!(errors.is_empty());
+        let proj_backups_0 = std::fs::read_dir(home)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".bak-projection-"))
+            .count();
+        assert_eq!(proj_backups_0, 0, "slimmed == 0 且无血缘改动时不得重置投影");
+
+        // 2) 超过 5 张大图 + 子分片 + 同时开启 lineage 校验 → 仅做 1 次投影重置，且血缘回填不重复报错/回填
+        let big = "Z".repeat(70 * 1024);
+        let mut lines = vec![format!(
+            r#"{{"timestamp":"2026-09-21T00:00:00Z","type":"session_meta","payload":{{"id":"{tid}"}}}}"#
+        )];
+        for i in 0..7 {
+            lines.push(format!(
+                r#"{{"timestamp":"2026-09-21T00:00:00Z","ordinal":{},"type":"response_item","payload":{{"type":"function_call_output","call_id":"c{i}","output":[{{"type":"input_image","image_url":"data:image/png;base64,{big}"}}]}}}}"#,
+                i + 1
+            ));
+        }
+        let content = format!("{}\n", lines.join("\n"));
+        std::fs::write(&shard, &content).unwrap();
+        let child = sessions.join(format!("rollout-2026-09-21T00-00-00-{tid}_c1.jsonl"));
+        std::fs::write(
+            &child,
+            format!(
+                r#"{{"timestamp":"2026-09-21T00:00:00Z","type":"session_meta","payload":{{"id":"{tid}","history_base":{{"thread_id":"{tid}","end_ordinal_exclusive":8,"end_byte_offset":{}}}}}}}"#,
+                content.len()
+            ) + "\n",
+        )
+        .unwrap();
+
+        details.clear();
+        errors.clear();
+        run_image_slim_pipeline(home, tid, true, &mut details, &mut errors, "");
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        let proj_backups_1 = std::fs::read_dir(home)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".bak-projection-"))
+            .count();
+        assert_eq!(proj_backups_1, 1, "应仅重置一次投影库");
+        assert_eq!(
+            details
+                .iter()
+                .filter(|d| d.starts_with("血缘回填 "))
+                .count(),
+            1,
+            "血缘回填只应记录一次"
+        );
     }
 }
