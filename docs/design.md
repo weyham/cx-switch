@@ -185,13 +185,15 @@ app-server 按 PID 排除。每项执行前重新检测。
 
 ### 2.4.5 提供商迁移
 
-- 跨提供商迁移允许任意非空且不同的源/目标提供商（`source != target`），保留复杂检查点
-  （`retained_context` / `guardian_history` / `resume_metadata`）、归档、自动审查、
-  非叶子 `.jsonl.zst` 分片及 Codex 运行态全部安全守卫；复杂检查点判定以最新有效 `compacted`
-  记录为准（活动分片内后续干净检查点覆盖早期复杂字段；仅当活动分片无 `compacted` 时沿
-  `history_base` 向祖先回溯并防环保护）；默认目标模型按当前活跃提供商解析
-  （`halcyon` 按 `entry_order` 优先选择已配置 API Key 的首个模型，其他提供商沿用兼容的
-  `config.toml` 模型并只读合并 `models_cache.json` 候选）。
+- 跨提供商迁移允许任意非空且不同的源/目标提供商（`source != target`），支持安全重构已知结构的
+  `retained_context` / `guardian_history` / `resume_metadata`（`guardian_history` 使用独立工具配对
+  状态剥离推理、本地记录与不完整工具条目；`resume_metadata` 按后续 `task_started`、`dynamic_tools_updated`
+  与目标模型刷新；主回放干净但 `guardian_history` 含需清洗条目时仍生成新检查点）；遇到未知顶层键、
+  非法类型、未知 `guardian_history` 条目类型，以及归档、自动审查、非叶子 `.jsonl.zst` 分片或 Codex 运行态时，
+  仍保守拦截；复杂检查点判定与迁移规划复用同一校验函数，并以最新有效 `compacted` 记录为准（活动分片内后续
+  干净检查点覆盖早期复杂字段；仅当活动分片无 `compacted` 时沿 `history_base` 截止点截断后向祖先回溯并防环保护）；
+  默认目标模型按当前活跃提供商解析（`halcyon` 按 `entry_order` 优先选择已配置 API Key 的首个模型，其他提供商
+  沿用兼容的 `config.toml` 模型并只读合并 `models_cache.json` 候选）。
 - 独立「更改提供商」支持将选中任务切换至 Codex 已登记的任意提供商（含与全局默认不同的目标）或同提供商切换模型，
   入队完成后按原因汇总记录跳过数量（不含正文、凭据、本机路径或真实线程 ID）。
 - 任务中心对本地 `state_5.sqlite`、`.codex-global-state.sqlite` 与会话分片保持纯只读盘点，
