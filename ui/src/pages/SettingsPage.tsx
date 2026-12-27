@@ -262,15 +262,16 @@ export default function SettingsPage({
             />
           </label>
           <label>
-            图片瘦身阈值（MB，0=禁用）
+            运行时请求体图片瘦身阈值（MB，base64 口径，0=禁用）
             <input
               type="number"
               min={0}
-              value={effectiveGlobal.image_slim_threshold_mb ?? 50}
+              value={effectiveGlobal.image_slim_threshold_mb ?? 15}
               onChange={(e) =>
                 patchGlobal({ image_slim_threshold_mb: Math.max(0, Number(e.target.value) || 0) })
               }
             />
+            <span className="hint">推荐 15 MB，超限才临时替换工具大图（不改本地历史文件）</span>
           </label>
           <label>
             保留最近图片数

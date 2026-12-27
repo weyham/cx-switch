@@ -45,9 +45,9 @@ pub fn is_supported_migration_pair(source: &str, target: &str) -> bool {
     let t = target.trim();
     !s.is_empty() && !t.is_empty() && s != t
 }
-/// 图片瘦身默认阈值（MB）：实测 Kimi 约 100 MB、GLM 约 80 MB（十进制）触发
-/// nginx 413，取 50 MB 对两家都有充分余量。
-pub const DEFAULT_IMAGE_SLIM_THRESHOLD_MB: u64 = 50;
+/// 图片瘦身默认阈值（MB，base64 口径）：推荐 15 MB，超限才临时替换工具大图，
+/// 对主流上游体积限制有充足余量（0 = 禁用）。
+pub const DEFAULT_IMAGE_SLIM_THRESHOLD_MB: u64 = 15;
 /// 图片瘦身默认保留最近 N 张。
 pub const DEFAULT_IMAGE_SLIM_KEEP_RECENT: usize = 5;
 pub const WEB_SEARCH_MODES: [&str; 3] = ["drop", "note", "normalize"];

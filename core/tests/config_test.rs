@@ -252,5 +252,7 @@ fn unknown_legacy_fields_are_tolerated() {
         r#"{"routes":{},"default_route":null,"update":{"include_prerelease":true}}"#,
     )
     .unwrap();
-    assert!(ResolvedConfig::try_from(cfg).is_ok());
+    let resolved = ResolvedConfig::try_from(cfg).unwrap();
+    assert_eq!(resolved.image_slim_threshold_mb, 15);
+    assert_eq!(resolved.image_slim_keep_recent, 5);
 }

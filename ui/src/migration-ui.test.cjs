@@ -415,6 +415,7 @@ test('配置转换保留非默认 web_search_note_max、全局阈值与退役 ke
     assert.deepEqual(saved.retired_entry_keys, ['old-entry']);
     assert.equal(saved.image_slim_threshold_mb, 32);
     assert.equal(saved.image_slim_keep_recent, 3);
+    assert.equal(types.emptyConfig.image_slim_threshold_mb, 15);
     assert.equal('api_key' in saved.entries.kimi1, false);
     assert.equal('aliases' in saved.entries.kimi1, false);
     assert.equal('routes' in saved, false);

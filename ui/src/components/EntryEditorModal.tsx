@@ -409,11 +409,11 @@ export default function EntryEditorModal({
                 </select>
               </label>
               <label>
-                图片瘦身阈值（MB）
+                运行时请求体图片瘦身阈值（MB，0=禁用）
                 <input
                   type="number"
                   min={0}
-                  placeholder="继承全局"
+                  placeholder="继承全局（默认 15）"
                   value={draft.image_slim_threshold_mb}
                   onChange={(e) => patch({ image_slim_threshold_mb: e.target.value })}
                 />

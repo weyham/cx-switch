@@ -530,7 +530,7 @@ export const emptyConfig: ShimConfig = {
   entry_order: [],
   retired_entry_keys: [],
   orphan_header: true,
-  image_slim_threshold_mb: 50,
+  image_slim_threshold_mb: 15,
   image_slim_keep_recent: 5,
 };
 
