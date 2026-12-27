@@ -272,9 +272,21 @@ fn place_usage_popover(app: &AppHandle, win: &tauri::WebviewWindow) {
     };
     let area = monitor.work_area();
     let scale = monitor.scale_factor();
-    let w = (POPOVER_WIDTH * scale).round() as i32;
-    let h = (POPOVER_HEIGHT * scale).round() as i32;
+    let target_w = (POPOVER_WIDTH * scale).round() as i32;
+    let target_h = (POPOVER_HEIGHT * scale).round() as i32;
     let margin = (8.0 * scale).round() as i32;
+
+    // 隐藏状态下创建的无边框透明窗口在 Windows 高 DPI 下可能停留在未缩放的物理像素尺寸
+    // （例如 125% DPI 下仍为 340×440 而非 425×550），每次弹出前按目标显示器缩放率显式同步尺寸，
+    // 再基于实际 outer_size 计算贴边位置，避免尺寸偏小与定位偏移。
+    let _ = win.set_size(tauri::PhysicalSize::new(
+        target_w.max(1) as u32,
+        target_h.max(1) as u32,
+    ));
+    let (w, h) = win
+        .outer_size()
+        .map(|s| (s.width as i32, s.height as i32))
+        .unwrap_or((target_w, target_h));
 
     let min_x = area.position.x + margin;
     let max_x = area.position.x + area.size.width as i32 - w - margin;
