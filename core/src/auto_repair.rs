@@ -112,6 +112,23 @@ pub struct QueueItem {
     pub kinds: RepairKinds,
 }
 
+impl QueueItem {
+    /// 单一事实源：仅当 `target_provider` 与 `target_model` 均非空时视为显式目标项。
+    pub fn explicit_target(&self) -> Option<(&str, &str)> {
+        let tp = self
+            .target_provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let tm = self
+            .target_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        Some((tp, tm))
+    }
+}
+
 /// 独立「更改提供商」入队跳过项说明。
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -288,17 +305,6 @@ fn should_followup_image_slim(
         && image_outputs_after > 5
 }
 
-fn resolve_rollout_path(codex_home: &Path, raw: &str) -> PathBuf {
-    let p = Path::new(raw);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else if p.starts_with("sessions") || p.starts_with("archived_sessions") {
-        codex_home.join(p)
-    } else {
-        codex_home.join("sessions").join(p)
-    }
-}
-
 fn thread_active_rollout_path(codex_home: &Path, thread_id: &str) -> Option<PathBuf> {
     let db = codex_home.join("state_5.sqlite");
     if !db.is_file() {
@@ -318,7 +324,32 @@ fn thread_active_rollout_path(codex_home: &Path, thread_id: &str) -> Option<Path
     if trimmed.is_empty() {
         return None;
     }
-    Some(resolve_rollout_path(codex_home, &trimmed))
+    let raw_path = Path::new(&trimmed);
+    if let Ok(sessions_root) = codex_home.join("sessions").canonicalize() {
+        if let Ok(resolved) = crate::migration::resolve_active_shard_path(&sessions_root, raw_path)
+        {
+            return Some(resolved);
+        }
+    }
+    if raw_path.starts_with("archived_sessions") {
+        if let Ok(archived_root) = codex_home.join("archived_sessions").canonicalize() {
+            let rel = raw_path.strip_prefix("archived_sessions").ok()?;
+            return crate::migration::resolve_active_shard_path(&archived_root, rel).ok();
+        }
+    }
+    None
+}
+
+fn is_external_codex_running(
+    active_child_pid: &std::sync::atomic::AtomicU32,
+    running: &impl Fn(&[u32]) -> bool,
+) -> bool {
+    let pid = active_child_pid.load(std::sync::atomic::Ordering::Acquire);
+    if pid == 0 {
+        running(&[])
+    } else {
+        running(&[pid])
+    }
 }
 
 fn run_image_slim_pipeline(
@@ -493,14 +524,7 @@ fn resolve_effective_model_target(
     item: &QueueItem,
     queue: &AutoRepairQueue,
 ) -> (String, String, bool) {
-    if let (Some(tp), Some(tm)) = (
-        item.target_provider
-            .as_deref()
-            .filter(|s| !s.trim().is_empty()),
-        item.target_model
-            .as_deref()
-            .filter(|s| !s.trim().is_empty()),
-    ) {
+    if let Some((tp, tm)) = item.explicit_target() {
         (tp.to_string(), tm.to_string(), true)
     } else {
         (
@@ -609,7 +633,7 @@ impl AutoRepair {
     fn has_pending_model_or_migration(&self) -> bool {
         self.queue.items.iter().any(|item| {
             item.status == QueueStatus::Pending
-                && item.target_provider.is_none()
+                && item.explicit_target().is_none()
                 && (item.kinds.model || item.kinds.migration)
         })
     }
@@ -618,7 +642,7 @@ impl AutoRepair {
         self.queue.retry_after_ms = 0;
         let mut cleared = 0;
         self.queue.items.retain_mut(|item| {
-            if item.status == QueueStatus::Pending && item.target_provider.is_none() {
+            if item.status == QueueStatus::Pending && item.explicit_target().is_none() {
                 let touched =
                     item.kinds.model || item.kinds.migration || item.migration_from.is_some();
                 item.kinds.model = false;
@@ -690,8 +714,7 @@ impl AutoRepair {
                 item.thread_id == tid
                     && item.status == QueueStatus::Pending
                     && (item.kinds.migration || item.kinds.model)
-                    && item.target_provider.as_deref() == Some(tp)
-                    && item.target_model.as_deref() == Some(tm)
+                    && item.explicit_target() == Some((tp, tm))
             }) {
                 skipped.push(ProviderChangeSkip {
                     thread_id: tid.to_string(),
@@ -746,12 +769,10 @@ impl AutoRepair {
                     continue;
                 }
                 // 同提供商切换模型走官方 app-server thread/resume，不受复杂检查点限制。
-                self.queue.items.retain(|item| {
-                    !(item.thread_id == tid
-                        && item.status == QueueStatus::Pending
-                        && item.target_provider.is_some()
-                        && (item.kinds.migration || item.kinds.model))
-                });
+                // 移除同 thread_id 的全部旧 Pending 项（含残留全局项），保证不共存。
+                self.queue
+                    .items
+                    .retain(|item| !(item.thread_id == tid && item.status == QueueStatus::Pending));
                 self.queue.items.push(QueueItem {
                     thread_id: tid.to_string(),
                     title: task.title.clone(),
@@ -791,13 +812,10 @@ impl AutoRepair {
                 });
                 continue;
             }
-            // 同任务若已有显式 Pending 更改项，替换为最新的目标变更。
-            self.queue.items.retain(|item| {
-                !(item.thread_id == tid
-                    && item.status == QueueStatus::Pending
-                    && item.target_provider.is_some()
-                    && (item.kinds.migration || item.kinds.model))
-            });
+            // 同任务若已有 Pending 项（含残留全局项或显式项），替换为最新的目标变更。
+            self.queue
+                .items
+                .retain(|item| !(item.thread_id == tid && item.status == QueueStatus::Pending));
             self.queue.items.push(QueueItem {
                 thread_id: tid.to_string(),
                 title: task.title.clone(),
@@ -857,11 +875,19 @@ impl AutoRepair {
                 && migration_target == Some(info.default_provider.as_str());
             if task.provider_mismatch.is_some() {
                 self.queue.items.retain_mut(|item| {
-                    if item.thread_id == task.thread_id {
+                    if item.thread_id == task.thread_id && item.explicit_target().is_none() {
                         item.kinds.model = false;
                     }
                     !item.kinds.is_empty()
                 });
+            }
+            // 同 thread_id 已存在显式目标 Pending 项时，不覆盖、不合并也不共存。
+            if self.queue.items.iter().any(|i| {
+                i.thread_id == task.thread_id
+                    && i.status == QueueStatus::Pending
+                    && i.explicit_target().is_some()
+            }) {
+                continue;
             }
             // 内容形态问题只走请求出口实时改写，不做静态离线修复。
             let kinds = RepairKinds {
@@ -878,6 +904,7 @@ impl AutoRepair {
             }
             if let Some(existing) = self.queue.items.iter_mut().find(|i| {
                 i.thread_id == task.thread_id
+                    && i.explicit_target().is_none()
                     && matches!(i.status, QueueStatus::Pending | QueueStatus::Failed(_))
             }) {
                 if existing.kinds.migration || migrate {
@@ -1018,6 +1045,7 @@ impl AutoRepair {
         let sessions = codex_home.join("sessions");
         let display = crate::model_repair::load_display_index(&sessions);
         let mut client: Option<AppServerClient> = None;
+        let active_child_pid = std::sync::atomic::AtomicU32::new(0);
         let mut spawn_error = None;
         let mut batch_snapshot: Option<crate::migration::BatchSnapshot> = None;
         let mut snapshot_attempted = false;
@@ -1030,11 +1058,11 @@ impl AutoRepair {
             }
             let started_item = std::time::Instant::now();
             // 修复中途用户打开了 Codex：中止剩余项，保持 Pending 留待下次。
-            // 必须排除本函数自己拉起的 app-server 子进程：它也是 codex.exe，
-            // 不排除的话第一项之后每一轮都会被误判为"Codex 已启动"而中止，
-            // 结果变成每 3 秒只修一条、并重复弹通知。
-            let spawned: Vec<u32> = client.as_ref().map(|c| vec![c.pid()]).unwrap_or_default();
-            if crate::migration::has_pending_migration(codex_home) || running(&spawned) {
+            // 通过 AtomicU32 动态排除本函数拉起的 app-server 子进程 PID，
+            // 让迁移/快路径/快照等全部 guard 实时一致。
+            if crate::migration::has_pending_migration(codex_home)
+                || is_external_codex_running(&active_child_pid, &running)
+            {
                 self.prune_and_save();
                 return make_summary(&self.queue, counts, items, true);
             }
@@ -1045,7 +1073,7 @@ impl AutoRepair {
 
             if !snapshot_attempted && kinds.migration {
                 snapshot_attempted = true;
-                let snap_guard = || !running(&spawned);
+                let snap_guard = || !is_external_codex_running(&active_child_pid, &running);
                 match crate::migration::create_state_db_snapshot(codex_home, &snap_guard) {
                     Ok(snap) => batch_snapshot = Some(snap),
                     Err(e) => {
@@ -1055,9 +1083,8 @@ impl AutoRepair {
             }
             if kinds.migration {
                 let explicit_target = self.queue.items[i]
-                    .target_provider
-                    .clone()
-                    .zip(self.queue.items[i].target_model.clone());
+                    .explicit_target()
+                    .map(|(tp, tm)| (tp.to_string(), tm.to_string()));
                 let source = self.queue.items[i].migration_from.as_deref();
                 if let (Some(source), Some((tp, tm))) = (source, explicit_target) {
                     let explicit_info = ModelInfo {
@@ -1066,7 +1093,9 @@ impl AutoRepair {
                         available_models: [tm.clone()].into_iter().collect(),
                     };
                     let guard = || {
-                        if running(&[]) || !crate::config::is_provider_model_compatible(&tp, &tm) {
+                        if is_external_codex_running(&active_child_pid, &running)
+                            || !crate::config::is_provider_model_compatible(&tp, &tm)
+                        {
                             return false;
                         }
                         let (_, _, registered) =
@@ -1092,7 +1121,7 @@ impl AutoRepair {
                     }
                 } else {
                     let guard = || {
-                        !running(&[])
+                        !is_external_codex_running(&active_child_pid, &running)
                             && ModelInfo::load(codex_home).is_some_and(|info| {
                                 self.queue.matches_target(&info)
                                     && crate::config::is_provider_model_compatible(
@@ -1132,7 +1161,11 @@ impl AutoRepair {
                     }
                 }
             }
-            if kinds.roots && errors.is_empty() && kinds.migration && running(&[]) {
+            if kinds.roots
+                && errors.is_empty()
+                && kinds.migration
+                && is_external_codex_running(&active_child_pid, &running)
+            {
                 self.queue.items[i].kinds.migration = false;
                 self.queue.items[i].migration_from = None;
                 self.prune_and_save();
@@ -1243,11 +1276,15 @@ impl AutoRepair {
                                 .ok_or_else(|| "找不到 Codex app-server".to_owned())
                                 .and_then(|exe| AppServerClient::spawn(exe, work_cwd))
                             {
-                                Ok(c) => client = Some(c),
+                                Ok(c) => {
+                                    active_child_pid
+                                        .store(c.pid(), std::sync::atomic::Ordering::Release);
+                                    client = Some(c);
+                                }
                                 Err(e) => spawn_error = Some(e),
                             }
                         }
-                        if let Some(c) = client.as_ref() {
+                        if client.is_some() {
                             let target_still_valid = if is_explicit {
                                 crate::config::is_provider_model_compatible(
                                     &target_provider,
@@ -1263,13 +1300,15 @@ impl AutoRepair {
                                         )
                                 })
                             };
-                            if !target_still_valid || running(&[c.pid()]) {
+                            if !target_still_valid
+                                || is_external_codex_running(&active_child_pid, &running)
+                            {
                                 self.prune_and_save();
                                 return make_summary(&self.queue, counts, items, true);
                             }
                         }
                         let fast_guard = || {
-                            if running(&spawned) {
+                            if is_external_codex_running(&active_child_pid, &running) {
                                 return false;
                             }
                             if is_explicit {
@@ -1312,7 +1351,8 @@ impl AutoRepair {
                             || {
                                 if !snapshot_attempted {
                                     snapshot_attempted = true;
-                                    let snap_guard = || !running(&spawned);
+                                    let snap_guard =
+                                        || !is_external_codex_running(&active_child_pid, &running);
                                     match crate::migration::create_state_db_snapshot(
                                         codex_home,
                                         &snap_guard,
@@ -1341,7 +1381,9 @@ impl AutoRepair {
                                 details.extend(msgs);
                                 // 修复流程下若 app-server 将 .jsonl.zst 解压落盘为明文 .jsonl，
                                 // 顺手检查并清理新暴露的超大历史图片，避免用户二次手动修复。
-                                if was_compressed_before && errors.is_empty() && !running(&spawned)
+                                if was_compressed_before
+                                    && errors.is_empty()
+                                    && !is_external_codex_running(&active_child_pid, &running)
                                 {
                                     let active_after = thread_active_rollout_path(
                                         codex_home, &thread_id,
@@ -2067,5 +2109,169 @@ mod tests {
         assert!(!should_followup_image_slim(false, false, true, false, 12));
         assert!(!should_followup_image_slim(true, false, true, true, 12));
         assert!(!should_followup_image_slim(false, true, true, true, 12));
+    }
+
+    #[test]
+    fn explicit_target_and_non_coexistence_between_global_and_explicit_items() {
+        let mk = |tp: Option<&str>, tm: Option<&str>| QueueItem {
+            thread_id: "t1".to_string(),
+            title: None,
+            project: None,
+            status: QueueStatus::Pending,
+            migration_from: None,
+            target_provider: tp.map(str::to_string),
+            target_model: tm.map(str::to_string),
+            automatic: false,
+            retry_after_ms: 0,
+            kinds: RepairKinds::model_only(),
+        };
+        assert_eq!(mk(None, None).explicit_target(), None);
+        assert_eq!(mk(Some("halcyon"), None).explicit_target(), None);
+        assert_eq!(mk(Some("halcyon"), Some("   ")).explicit_target(), None);
+        assert_eq!(
+            mk(Some(" halcyon "), Some(" hcy-demo/m1 ")).explicit_target(),
+            Some(("halcyon", "hcy-demo/m1"))
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let codex_home = dir.path().join("codex");
+        let sessions = codex_home.join("sessions");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            codex_home.join("config.toml"),
+            "model_provider = \"halcyon\"\nmodel = \"hcy-demo/m1\"\n\n[model_providers.halcyon]\nname = \"Codex Switch\"\nbase_url = \"http://127.0.0.1:8788/v1\"\n",
+        )
+        .unwrap();
+        let tid = "019a0000-0000-7000-8000-000000000201";
+        let rollout = sessions.join(format!("rollout-2026-01-01T00-00-01-{tid}.jsonl"));
+        std::fs::write(
+            &rollout,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "session_meta",
+                    "payload": { "id": tid, "cwd": ws.to_string_lossy(), "model_provider": "halcyon" }
+                })
+            ),
+        )
+        .unwrap();
+        let db = rusqlite::Connection::open(codex_home.join("state_5.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY, rollout_path TEXT, model_provider TEXT, model TEXT,
+                cwd TEXT, reasoning_effort TEXT, project_id TEXT, thread_source TEXT,
+                archived INTEGER, created_at INTEGER, updated_at INTEGER, title TEXT, name TEXT
+            );",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO threads VALUES (?1, ?2, 'halcyon', 'hcy-demo/m1', ?3, 'medium', NULL, 'user', 0, 1, 1, 't1', 't1')",
+            rusqlite::params![tid, rollout.to_string_lossy(), ws.to_string_lossy()],
+        )
+        .unwrap();
+
+        let mut ar = AutoRepair::load(dir.path());
+        ar.queue.target_provider = "halcyon".to_string();
+        ar.queue.target_model = "hcy-demo/m1".to_string();
+        // 先放一个同 thread_id 的全局目标项
+        ar.queue.items.push(QueueItem {
+            thread_id: tid.to_string(),
+            title: None,
+            project: None,
+            status: QueueStatus::Pending,
+            migration_from: None,
+            target_provider: None,
+            target_model: None,
+            automatic: false,
+            retry_after_ms: 0,
+            kinds: RepairKinds::model_only(),
+        });
+        // enqueue_provider_change 应替换掉旧全局项，只保留 1 条显式项。
+        let report = ar
+            .enqueue_provider_change(&codex_home, &[tid.to_string()], "halcyon", "hcy-demo/m2")
+            .unwrap();
+        assert_eq!(report.enqueued, 1);
+        assert_eq!(ar.queue.items.len(), 1);
+        assert_eq!(
+            ar.queue.items[0].explicit_target(),
+            Some(("halcyon", "hcy-demo/m2"))
+        );
+
+        // enqueue_confirmed 不得剥离、合并或与显式项共存。
+        let info = ModelInfo {
+            default_provider: "openai".to_string(),
+            default_model: "gpt-5".to_string(),
+            available_models: HashSet::from(["gpt-5".to_string()]),
+        };
+        let touched = ar.enqueue_confirmed(
+            &info,
+            &[UnifiedTask {
+                thread_id: tid.to_string(),
+                title: None,
+                project: None,
+                model_mismatch: Some("hcy-demo/m1".to_string()),
+                provider_mismatch: Some("halcyon".to_string()),
+                can_migrate: true,
+                archived: false,
+                stale_roots: vec![crate::roots_repair::StaleRoot {
+                    path: "/missing".to_string(),
+                    action: crate::roots_repair::RootAction::Remove,
+                }],
+                lineage_breaks: vec![],
+                oversized_images: 2,
+            }],
+            Some("openai"),
+        );
+        assert_eq!(touched, 0);
+        assert_eq!(ar.queue.items.len(), 1);
+        assert_eq!(
+            ar.queue.items[0].explicit_target(),
+            Some(("halcyon", "hcy-demo/m2"))
+        );
+        assert!(ar.queue.items[0].kinds.model);
+        assert!(!ar.queue.items[0].kinds.roots);
+    }
+
+    #[test]
+    fn dynamic_child_pid_exclusion_updates_across_guards() {
+        let active_pid = std::sync::atomic::AtomicU32::new(0);
+        let seen = std::cell::RefCell::new(Vec::<Vec<u32>>::new());
+        let probe = |exclude: &[u32]| {
+            seen.borrow_mut().push(exclude.to_vec());
+            false
+        };
+        let guard = || is_external_codex_running(&active_pid, &probe);
+        assert!(!guard());
+        active_pid.store(4242, std::sync::atomic::Ordering::Release);
+        assert!(!guard());
+        assert_eq!(*seen.borrow(), vec![vec![], vec![4242]]);
+    }
+
+    #[test]
+    fn thread_active_rollout_path_falls_back_to_compressed_zst_shard() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let tid = "019a0000-0000-7000-8000-000000000202";
+        let zst_path = sessions.join(format!("rollout-2026-01-01T00-00-00-{tid}.jsonl.zst"));
+        std::fs::write(&zst_path, b"zst-placeholder").unwrap();
+
+        let db = rusqlite::Connection::open(dir.path().join("state_5.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT);")
+            .unwrap();
+        db.execute(
+            "INSERT INTO threads VALUES (?1, ?2)",
+            rusqlite::params![
+                tid,
+                format!("sessions/rollout-2026-01-01T00-00-00-{tid}.jsonl")
+            ],
+        )
+        .unwrap();
+
+        let resolved = thread_active_rollout_path(dir.path(), tid).expect("应回退命中 .jsonl.zst");
+        assert_eq!(resolved, zst_path.canonicalize().unwrap());
+        assert!(crate::repair::is_compressed_shard(&resolved));
     }
 }
