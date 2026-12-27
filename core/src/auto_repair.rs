@@ -2308,16 +2308,13 @@ mod tests {
             .unwrap();
         assert_eq!(report.enqueued, 1);
         assert_eq!(report.skipped.len(), 4);
-        assert!(ar
-            .queue
-            .items
-            .iter()
-            .any(|i| i.thread_id == id_ok && i.kinds.images && !i.kinds.model && !i.kinds.migration));
-        assert!(ar
-            .queue
-            .items
-            .iter()
-            .any(|i| i.thread_id == id_explicit && !i.kinds.images && i.explicit_target().is_some()));
+        assert!(ar.queue.items.iter().any(|i| i.thread_id == id_ok
+            && i.kinds.images
+            && !i.kinds.model
+            && !i.kinds.migration));
+        assert!(ar.queue.items.iter().any(|i| i.thread_id == id_explicit
+            && !i.kinds.images
+            && i.explicit_target().is_some()));
 
         // 重复入队同一任务应被跳过。
         let dup = ar.enqueue_image_slim(home, &[id_ok.to_string()]).unwrap();
