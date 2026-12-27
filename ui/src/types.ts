@@ -428,21 +428,11 @@ export interface MigrationPreview {
 
 export type PreviewState = MigrationPreview | "loading" | "error" | null;
 
-export interface MigrationConfirmation {
-  target: string;
-  threadIds: string[];
-  migrationIds: string[];
-}
-
 export function hasIndependentRepair(t: UnifiedTask) {
   return t.staleRoots.length > 0 || t.lineageBreaks.length > 0 || t.oversizedImages > 0;
 }
 
-export function canMigrateTask(task: UnifiedTask, target: string | null) {
-  return task.archived !== true && task.canMigrate === true && Boolean(task.providerMismatch?.trim() && target?.trim());
-}
-
-export function selectableTaskIds(tasks: UnifiedTask[], state: AutoQueueState | null, target: string | null) {
+export function selectableTaskIds(tasks: UnifiedTask[], state: AutoQueueState | null) {
   const blocked = new Set(
     (state?.queue?.items ?? [])
       .filter((i) => i.status === "pending" || i.status === "done")
@@ -451,7 +441,7 @@ export function selectableTaskIds(tasks: UnifiedTask[], state: AutoQueueState | 
   const ids = new Set<string>();
   for (const t of tasks) {
     if (blocked.has(t.threadId) || t.archived === true) continue;
-    if (canMigrateTask(t, target) || hasIndependentRepair(t) || (t.providerMismatch == null && t.modelMismatch != null)) {
+    if (hasIndependentRepair(t) || (t.providerMismatch == null && t.modelMismatch != null)) {
       ids.add(t.threadId);
     }
   }

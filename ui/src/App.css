@@ -258,7 +258,7 @@ button.danger { color: #e74c3c; }
 }
 .chip-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; }
 .chip-dot.bad { background: #d97706; }
-.chip.provider-conflict { color: #e6bf77; border-color: #705330; overflow-wrap: anywhere; }
+.chip.warn-chip { color: #e6bf77; border-color: #705330; overflow-wrap: anywhere; }
 .chip-dot.model { background: #4f7fd0; }
 .chip-dot.cwd { background: #9061c9; }
 .chip-dot.lineage { background: #c084fc; }

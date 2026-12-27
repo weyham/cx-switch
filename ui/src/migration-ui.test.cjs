@@ -17,6 +17,7 @@ let hookIndex = 0;
 let nodes = [];
 let html = '';
 let tasks = [];
+let inventoryTasks = [];
 let target = 'openai';
 let hold;
 let resolvePreview;
@@ -84,12 +85,13 @@ const mocks = {
                 case 'get_repair_history': return { records };
                 case 'scan_repair_backups': return { totalCount: 0, totalBytes: 0, matchCount: 0, matchBytes: 0, entries: [] };
                 case 'list_codex_tasks': return {
-                    tasks: [],
+                    tasks: inventoryTasks,
                     codex_running: queue.codex_running,
                     default_provider: target,
                     default_model: 'selected-model',
                     registered_providers: [{ id: 'openai', name: 'OpenAI', isActive: target === 'openai' }],
                 };
+                case 'export_tasks_report': return 'report.json';
                 case 'get_migration_target_options': return { targetProvider: args?.targetProvider ?? target, defaultModel: 'selected-model', candidateModels: ['selected-model'], missingKeyWarning: null, sourceNote: '' };
                 case 'enqueue_provider_change': return { enqueued: args.threadIds.length, skipped: [] };
                 default: throw new Error('Unexpected IPC ' + cmd);
@@ -197,15 +199,10 @@ async function setQueue(items, codexRunning = true) {
 }
 const callArgs = cmd => calls.filter(x => x.cmd === cmd).map(x => x.args);
 const enqueued = () => callArgs('enqueue_unified_repairs');
-function openConfirmation() {
-    button('提交所选').onClick();
-    render();
-    assert.ok(dialog());
-}
 const task = (id, extra = {}) => ({ threadId: id, staleRoots: [], lineageBreaks: [], oversizedImages: 0, ...extra });
 const conflict = { providerMismatch: 'custom' };
 const allowed = { ...conflict, canMigrate: true };
-test('提供商迁移确认、队列、预检和历史', async (context) => {
+test('独立修复解耦、单一选择模型、导出筛选、队列、预检和历史', async (context) => {
     render();
     await tick();
     const navLabels = nodes
@@ -220,95 +217,127 @@ test('提供商迁移确认、队列、预检和历史', async (context) => {
         task('legacy', conflict),
         task('blocked', { ...conflict, canMigrate: false, modelMismatch: 'old' }),
         task('roots', { ...conflict, staleRoots: [{}] }),
+        task('images', { ...conflict, oversizedImages: 2 }),
         task('flag', { canMigrate: true }),
     ];
     await scan();
-    for (const id of ['migrate', 'mixed']) {
-        assert.equal(box(id).disabled, false);
+    // 纯提供商差异与无独立修复的任务不可被「修复所选」选中；
+    // 跨提供商但带独立修复项的任务（mixed/roots/images）与同提供商模型不匹配任务（same）默认勾选。
+    for (const id of ['migrate', 'legacy', 'blocked', 'flag']) {
+        assert.equal(box(id).disabled, true);
         assert.equal(box(id).checked, false);
     }
-    for (const id of ['blocked', 'legacy', 'flag'])
-        assert.equal(box(id).disabled, true);
-    assert.equal(box('same').checked, true);
-    assert.equal(box('roots').checked, true);
-    await button('排队修复所选').onClick();
-    await tick();
-    assert.deepEqual(enqueued(), [{ threadIds: ['same', 'roots'], migrationTarget: null, migrationIds: [] }]);
-    context.diagnostic('default selection protects migration and legacy conflicts; ordinary IPC passes null');
-    toggle('全选');
-    assert.equal(box('migrate').checked, true);
-    assert.equal(box('mixed').checked, true);
-    assert.equal(box('blocked').checked, false);
-    openConfirmation();
-    assert.match(html, /其中 2 个当前可迁移/);
-    assert.match(html, /任务历史会发送给 <strong>openai/);
-    assert.match(html, /完全退出才执行/);
-    assert.match(html, /会备份/);
-    assert.match(html, /可在队列取消/);
-    assert.equal(enqueued().length, 1);
-    dialog().props.onCancel();
-    render();
-    assert.equal(dialog(), undefined);
-    openConfirmation();
-    button('关闭').onClick();
-    render();
-    assert.equal(enqueued().length, 1);
-    openConfirmation();
-    await setQueue([{ threadId: 'migrate', status: 'pending', migrationFrom: 'custom' }]);
-    assert.equal(button('确认并排队').disabled, true);
-    await button('确认并排队').onClick();
-    assert.equal(enqueued().length, 1);
-    button('关闭').onClick();
-    render();
-    await setQueue([]);
-    openConfirmation();
-    events['panel-hidden']();
-    render();
-    assert.equal(dialog(), undefined);
-    assert.equal(enqueued().length, 1);
-    context.diagnostic('select all, disclosures, cancellation and stale confirmation guards');
-    await setQueue([], false);
-    await scan();
-    toggle('全选');
-    openConfirmation();
+    for (const id of ['same', 'mixed', 'roots', 'images']) {
+        assert.equal(box(id).disabled, false);
+        assert.equal(box(id).checked, true);
+    }
+    assert.match(html, /可修复 4/);
+    assert.match(html, /已选 4 \/ 4/);
+    assert.doesNotMatch(html, /有待修复\/冲突项/);
+    assert.match(html, /4 个待修复项/);
     let release;
     hold = new Promise(r => { release = r; });
-    const click = button('确认并排队').onClick, one = click();
+    const click = button('排队修复所选 (4)').onClick, one = click();
     await click();
-    assert.equal(enqueued().length, 2);
-    assert.deepEqual(enqueued().at(-1), { threadIds: ['same', 'migrate', 'mixed', 'roots'], migrationTarget: 'openai', migrationIds: ['migrate', 'mixed'] });
+    assert.equal(enqueued().length, 1);
+    assert.deepEqual(enqueued(), [{ threadIds: ['same', 'mixed', 'roots', 'images'] }]);
     release();
     await one;
     hold = null;
     await tick();
     assert.equal(dialog(), undefined);
     assert.equal(callArgs('execute_auto_repair_now').length, 0);
-    context.diagnostic('confirmation binds exact IDs and target and enqueues once');
-    target = 'custom';
-    tasks = [task('reverse', { providerMismatch: 'openai', canMigrate: true })];
-    await scan();
-    toggle('reverse');
-    openConfirmation();
-    assert.match(html, /任务历史会发送给 <strong>custom/);
-    await button('确认并排队').onClick();
+    context.diagnostic('repair IPC sends threadIds only and keeps independent repairs on cross-provider tasks');
+
+    // 单选/全选/筛选变化与提交计数严格一致，且导出报告携带 statusFilter。
+    inventoryTasks = [
+        {
+            threadId: 'inv-healthy',
+            title: '健康任务',
+            project: 'demo',
+            modelProvider: 'openai',
+            model: 'selected-model',
+            shardFormat: '.jsonl',
+            totalBytes: 1024,
+            updatedAt: 1700000000,
+            archived: false,
+            hasComplexCheckpoint: false,
+            isParentOfOthers: false,
+            providerMismatch: null,
+            modelMismatch: null,
+            staleRootsCount: 0,
+            lineageBreaksCount: 0,
+            oversizedImages: 0,
+            canMigrate: false,
+        },
+        {
+            threadId: 'inv-complex',
+            title: '复杂任务',
+            project: 'demo',
+            modelProvider: 'custom',
+            model: 'other',
+            shardFormat: '.jsonl',
+            totalBytes: 2048,
+            updatedAt: 1700000000,
+            archived: false,
+            hasComplexCheckpoint: true,
+            isParentOfOthers: false,
+            providerMismatch: 'custom',
+            modelMismatch: null,
+            staleRootsCount: 0,
+            lineageBreaksCount: 0,
+            oversizedImages: 0,
+            canMigrate: false,
+        },
+    ];
+    tasks = [task('same', { modelMismatch: 'old' })];
+    await button('刷新列表').onClick();
     await tick();
-    assert.deepEqual(enqueued().at(-1), { threadIds: ['reverse'], migrationTarget: 'custom', migrationIds: ['reverse'] });
-    target = '';
     await scan();
-    assert.equal(box('reverse').disabled, true);
+    assert.equal(box('same').checked, true);
+    assert.match(html, /已选 1 \/ 3/);
+    assert.match(html, /可修复 1/);
+    toggle('全选');
+    assert.match(html, /已选 3 \/ 3/);
+    const statusSelect = () => nodes.find(e => e.type === 'select' && e.props['aria-label'] === '状态筛选').props;
+    statusSelect().onChange({ target: { value: 'healthy' } });
+    render();
+    await tick();
+    assert.match(html, /已选 1 \/ 1/);
+    assert.equal(button('更改提供商 (1)').disabled, false);
     assert.equal(button('修复所选').disabled, true);
-    context.diagnostic('通过反向迁移和缺少目标字段的保护检查');
-    target = 'custom';
+    await button('导出 JSON').onClick();
+    await tick();
+    assert.equal(callArgs('export_tasks_report').at(-1).filter.status, 'healthy');
+    statusSelect().onChange({ target: { value: 'complex' } });
+    render();
+    await tick();
+    assert.match(html, /全选 \(1\)/);
+    await button('导出 JSON').onClick();
+    await tick();
+    assert.equal(callArgs('export_tasks_report').at(-1).filter.status, 'complex');
+    statusSelect().onChange({ target: { value: 'all' } });
+    render();
+    await tick();
+    await button('导出 JSON').onClick();
+    await tick();
+    assert.equal(callArgs('export_tasks_report').at(-1).filter.status, null);
+    inventoryTasks = [];
+    await button('刷新列表').onClick();
+    await tick();
+    context.diagnostic('single selection model prunes hidden items across filters and export sends statusFilter');
+
+    // 空入队结果保护检查
+    tasks = [task('empty-test', { modelMismatch: 'old' })];
     await scan();
-    toggle('reverse');
-    openConfirmation();
     nextEnqueueCount = 0;
-    await button('确认并排队').onClick();
+    await button('排队修复所选 (1)').onClick();
     await tick();
     assert.match(html, /没有任务入队/);
-    assert.equal(box('reverse').checked, true);
+    assert.equal(box('empty-test').checked, true);
     assert.equal(callArgs('execute_auto_repair_now').length, 0);
-    context.diagnostic('通过空入队结果检查');
+    context.diagnostic('empty enqueue keeps selection and surfaces error');
+
     await setQueue([{ threadId: 'queued', status: 'pending', migrationFrom: 'custom' }]);
     assert.match(html, /含 1 个提供商迁移/);
     assert.match(html, /更改提供商：custom → openai/);
@@ -335,7 +364,7 @@ test('提供商迁移确认、队列、预检和历史', async (context) => {
     assert.match(html, /仅在本地只读检查/);
     assert.match(html, /无法完整检查会话上下文/);
     assert.equal(html.match(/<dialog[\s\S]*?<\/dialog>/)[0].match(/<button/g).length, 1);
-    assert.equal(enqueued().length, 4);
+    assert.equal(enqueued().length, 2);
     button('关闭').onClick();
     render();
     context.diagnostic('preview remains read-only');

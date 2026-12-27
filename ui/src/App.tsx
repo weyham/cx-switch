@@ -8,7 +8,6 @@ import UsagePage from "./pages/UsagePage";
 import RepairLogPage from "./pages/RepairLogPage";
 import RepairPage from "./pages/RepairPage";
 import {
-  canMigrateTask,
   emptyConfig,
   selectableTaskIds,
   toConfig,
@@ -17,12 +16,10 @@ import {
   type ApiKeyStatus,
   type AppInfo,
   type AutoQueueState,
-  type AutoRepairResult,
   type BatchRepairEntry,
   type BatchRepairSummary,
   type CompatReport,
   type EntryRow,
-  type MigrationConfirmation,
   type MigrationPreview,
   type Page,
   type PreviewState,
@@ -75,15 +72,11 @@ export default function App() {
   const [repairInput, setRepairInput] = useState("");
   const [preview, setPreview] = useState<PreviewState>(null);
   const previewRequest = useRef<{ stale: boolean } | null>(null);
-  const [migrationConfirmation, setMigrationConfirmation] = useState<MigrationConfirmation | null>(null);
   const submittingRepairs = useRef(false);
   const [unifiedTasks, setUnifiedTasks] = useState<UnifiedTask[] | null>(null);
-  const [unifiedSelected, setUnifiedSelected] = useState<string[]>([]);
-  const [includeArchived, setIncludeArchived] = useState(false);
   const [unifiedBusy, setUnifiedBusy] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [repairProgress, setRepairProgress] = useState<RepairProgress | null>(null);
-  const [repairResult, setRepairResult] = useState<AutoRepairResult | null>(null);
   const [unifiedError, setUnifiedError] = useState<string | null>(null);
   const [unifiedScannedAt, setUnifiedScannedAt] = useState<string | null>(null);
   const [autoQueue, setAutoQueue] = useState<AutoQueueState | null>(null);
@@ -314,11 +307,7 @@ export default function App() {
   );
 
   // ---------- 修复页逻辑（统一扫描） ----------
-  const selectableIds = selectableTaskIds(unifiedTasks ?? [], autoQueue, defaultProvider);
-  const selectedIds = new Set(unifiedSelected.filter((id) => selectableIds.has(id)));
-  const migrationIds = (unifiedTasks ?? [])
-    .filter((task) => selectedIds.has(task.threadId) && canMigrateTask(task, defaultProvider))
-    .map((task) => task.threadId);
+  const selectableIds = selectableTaskIds(unifiedTasks ?? [], autoQueue);
 
   const changeRepairInput = useCallback((value: string) => {
     if (previewRequest.current) previewRequest.current.stale = true;
@@ -342,12 +331,10 @@ export default function App() {
     setPreview(request.stale ? null : result);
   };
 
-  const scanUnified = async (single: boolean) => {
-    setMigrationConfirmation(null);
+  const scanUnified = async (single: boolean, includeArchived = false): Promise<UnifiedTask[] | null> => {
     setUnifiedBusy(true);
     setScanning(true);
     setUnifiedError(null);
-    setRepairResult(null);
     try {
       const res = await invoke<UnifiedScanReport>("scan_unified", {
         input: single ? repairInput.trim() : null,
@@ -359,99 +346,57 @@ export default function App() {
       setUnifiedScannedAt(
         new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }),
       );
-      const eligible = selectableTaskIds(res.tasks, autoQueue, res.default_provider);
-      setUnifiedSelected(
-        res.tasks
-          .filter((task) => eligible.has(task.threadId) && !canMigrateTask(task, res.default_provider))
-          .map((task) => task.threadId),
-      );
+      return res.tasks;
     } catch (e) {
       setUnifiedError(`${e}`);
+      return null;
     } finally {
       setUnifiedBusy(false);
       setScanning(false);
     }
   };
 
-  const toggleUnifiedTask = (threadId: string) => {
-    if (!selectableIds.has(threadId)) return;
-    setUnifiedSelected((ids) =>
-      ids.includes(threadId) ? ids.filter((id) => id !== threadId) : [...ids, threadId],
-    );
-  };
-
-  const toggleAllUnified = () => {
-    setUnifiedSelected(selectedIds.size === selectableIds.size ? [] : [...selectableIds]);
-  };
-
   const runAutoRepair = async () => {
-    setRepairResult(null);
-    setRepairResult(await invoke<AutoRepairResult>("execute_auto_repair_now"));
+    await invoke("execute_auto_repair_now");
   };
 
   const repairUnavailable =
     unifiedBusy ||
     preview === "loading" ||
     Boolean(autoQueue?.executing || autoQueue?.recovery_required || repairProgress);
-  const confirmedSelectionMatches =
-    migrationConfirmation !== null &&
-    migrationConfirmation.target === defaultProvider &&
-    migrationConfirmation.threadIds.length === selectedIds.size &&
-    migrationConfirmation.threadIds.every((id) => selectedIds.has(id)) &&
-    migrationConfirmation.migrationIds.length === migrationIds.length &&
-    migrationConfirmation.migrationIds.every((id) => migrationIds.includes(id));
 
-  const enqueueRepairs = async (threadIds: string[], migrationTarget: string | null) => {
-    if (repairUnavailable || submittingRepairs.current) return;
+  const enqueueRepairs = async (threadIds: string[]): Promise<boolean> => {
+    if (repairUnavailable || submittingRepairs.current || threadIds.length === 0) return false;
     submittingRepairs.current = true;
     setUnifiedBusy(true);
     setUnifiedError(null);
-    setRepairResult(null);
     try {
       const { enqueued } = await invoke<{ enqueued: number }>("enqueue_unified_repairs", {
         threadIds,
-        migrationTarget,
-        migrationIds: migrationTarget ? migrationIds : [],
       });
       if (enqueued === 0) {
         setUnifiedError("没有任务入队，请重新扫描任务状态。");
-        return;
+        return false;
       }
       if (enqueued < threadIds.length) {
         setUnifiedError(`已处理 ${enqueued} / ${threadIds.length} 个任务的入队请求，请重新扫描查看剩余任务。`);
       }
-      if (migrationTarget === null && !autoQueue?.codex_running) {
+      if (!autoQueue?.codex_running) {
         try {
           await runAutoRepair();
         } catch {
           /* 队列由后台 tick 接管 */
         }
       }
-      setUnifiedSelected([]);
+      return true;
     } catch (e) {
       setUnifiedError(`${e}`);
+      return false;
     } finally {
       submittingRepairs.current = false;
       setUnifiedBusy(false);
       void refreshAutoQueue();
     }
-  };
-
-  const repairUnifiedSelected = () => {
-    if (repairUnavailable || selectedIds.size === 0 || migrationConfirmation) return;
-    const threadIds = [...selectedIds];
-    if (migrationIds.length > 0) {
-      if (!defaultProvider) return;
-      setMigrationConfirmation({ target: defaultProvider, threadIds, migrationIds });
-      return;
-    }
-    return enqueueRepairs(threadIds, null);
-  };
-
-  const confirmMigration = () => {
-    if (!migrationConfirmation || !confirmedSelectionMatches || repairUnavailable) return;
-    setMigrationConfirmation(null);
-    return enqueueRepairs(migrationConfirmation.threadIds, migrationConfirmation.target);
   };
 
   const refreshAutoQueue = useCallback(async () => {
@@ -536,20 +481,12 @@ export default function App() {
       void refreshAutoQueue();
     });
     const unlistenProgress = listen<RepairProgress>("auto-repair-progress", ({ payload }) => {
-      setRepairResult(null);
       setRepairProgress(payload);
-      const { threadId, ok, skipped } = payload;
-      if (!ok && !skipped) return;
-      // 仅移除勾选，不在进度回调中乐观删除整条任务，真实状态交由批次完成后的权威刷新更新。
-      setUnifiedSelected((ids) => ids.filter((id) => id !== threadId));
     });
     const unlistenHidden = listen("panel-hidden", () => {
       setUnifiedTasks(null);
-      setMigrationConfirmation(null);
-      setUnifiedSelected([]);
       setUnifiedError(null);
       setUnifiedScannedAt(null);
-      setRepairResult(null);
       setBatchSummary(null);
       pendingEnqueueSkipsRef.current = [];
       setPanelHiddenSeq((seq) => seq + 1);
@@ -559,7 +496,6 @@ export default function App() {
       void (async () => setAppInfo(await invoke<AppInfo>("get_app_info")))();
     });
     const unlistenNavAbout = listen("navigate-about", () => {
-      setMigrationConfirmation(null);
       setSettingsTab("about");
     });
     const unlistenCompat = listen<CompatReport>("compat-report-updated", ({ payload }) => {
@@ -751,28 +687,17 @@ export default function App() {
             onPreview={previewMigration}
             onClosePreview={() => setPreview(null)}
             tasks={unifiedTasks}
-            selected={selectedIds}
             selectableIds={selectableIds}
             busy={unifiedBusy}
             scanning={scanning}
             repairProgress={repairProgress}
-            repairResult={repairResult}
             error={unifiedError}
             scannedAt={unifiedScannedAt}
             defaultModel={defaultModel}
             defaultProvider={defaultProvider}
             onScan={scanUnified}
-            includeArchived={includeArchived}
-            setIncludeArchived={setIncludeArchived}
-            onToggle={toggleUnifiedTask}
-            onToggleAll={toggleAllUnified}
-            onRepair={repairUnifiedSelected}
+            onRepairSelected={enqueueRepairs}
             repairUnavailable={repairUnavailable}
-            migrationCount={migrationIds.length}
-            migrationConfirmation={migrationConfirmation}
-            migrationConfirmEnabled={confirmedSelectionMatches && !repairUnavailable}
-            onConfirmMigration={confirmMigration}
-            onCancelMigration={() => setMigrationConfirmation(null)}
             compatReport={compatReport}
             compatBusy={compatBusy}
             compatCopied={compatCopied}

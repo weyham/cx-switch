@@ -152,10 +152,10 @@ export default function TaskDetailDrawer({
                   <dd className="drawer-chips">
                     {s.archived && <span className="chip">已归档</span>}
                     {s.hasComplexCheckpoint && (
-                      <span className="chip provider-conflict">复杂检查点</span>
+                      <span className="chip warn-chip">复杂检查点</span>
                     )}
                     {s.isParentOfOthers && (
-                      <span className="chip provider-conflict">被其他任务引用</span>
+                      <span className="chip warn-chip">被其他任务引用</span>
                     )}
                     {s.modelMismatch && <span className="chip">模型不匹配</span>}
                     {!s.archived && !s.hasComplexCheckpoint && !s.isParentOfOthers && !s.modelMismatch && (
