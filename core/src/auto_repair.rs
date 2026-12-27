@@ -840,19 +840,10 @@ impl AutoRepair {
         Ok(ProviderChangeReport { enqueued, skipped })
     }
 
-    /// 修复页手动修复：按统一扫描结果入队（全类型）。
-    /// 已在 Pending 的线程做类型并集；Failed 的线程复活为 Pending（重试）；
-    /// 不重复入队。返回新增/合并的项数。
+    /// 修复页「修复所选」：仅处理独立修复项（同提供商模型不匹配、目录失效、血缘断链、图片瘦身）。
+    /// 跨提供商迁移与显式模型切换统一走 `enqueue_provider_change`。
+    /// 遇到 `provider_mismatch.is_some()` 时仅跳过模型修复，保留其余独立修复项。
     pub fn enqueue_unified(&mut self, info: &ModelInfo, tasks: &[UnifiedTask]) -> usize {
-        self.enqueue_confirmed(info, tasks, None)
-    }
-
-    pub fn enqueue_confirmed(
-        &mut self,
-        info: &ModelInfo,
-        tasks: &[UnifiedTask],
-        migration_target: Option<&str>,
-    ) -> usize {
         let target_compatible = crate::config::is_provider_model_compatible(
             &info.default_provider,
             &info.default_model,
@@ -869,10 +860,6 @@ impl AutoRepair {
             if task.archived {
                 continue;
             }
-            let migrate = target_compatible
-                && task.can_migrate
-                && task.provider_mismatch.is_some()
-                && migration_target == Some(info.default_provider.as_str());
             if task.provider_mismatch.is_some() {
                 self.queue.items.retain_mut(|item| {
                     if item.thread_id == task.thread_id && item.explicit_target().is_none() {
@@ -891,13 +878,13 @@ impl AutoRepair {
             }
             // 内容形态问题只走请求出口实时改写，不做静态离线修复。
             let kinds = RepairKinds {
-                migration: migrate,
+                migration: false,
                 model: target_compatible
                     && task.model_mismatch.is_some()
                     && task.provider_mismatch.is_none(),
                 roots: !task.stale_roots.is_empty(),
                 lineage: !task.lineage_breaks.is_empty(),
-                images: !migrate && task.oversized_images > 0,
+                images: task.oversized_images > 0,
             };
             if kinds.is_empty() {
                 continue;
@@ -907,7 +894,7 @@ impl AutoRepair {
                     && i.explicit_target().is_none()
                     && matches!(i.status, QueueStatus::Pending | QueueStatus::Failed(_))
             }) {
-                if existing.kinds.migration || migrate {
+                if existing.kinds.migration {
                     continue;
                 }
                 existing.kinds.model |= kinds.model;
@@ -921,7 +908,7 @@ impl AutoRepair {
                     title: task.title.clone(),
                     project: task.project.clone(),
                     status: QueueStatus::Pending,
-                    migration_from: task.provider_mismatch.clone().filter(|_| migrate),
+                    migration_from: None,
                     target_provider: None,
                     target_model: None,
                     automatic: false,
@@ -2199,13 +2186,13 @@ mod tests {
             Some(("halcyon", "hcy-demo/m2"))
         );
 
-        // enqueue_confirmed 不得剥离、合并或与显式项共存。
+        // enqueue_unified 不得剥离、合并或与显式项共存。
         let info = ModelInfo {
             default_provider: "openai".to_string(),
             default_model: "gpt-5".to_string(),
             available_models: HashSet::from(["gpt-5".to_string()]),
         };
-        let touched = ar.enqueue_confirmed(
+        let touched = ar.enqueue_unified(
             &info,
             &[UnifiedTask {
                 thread_id: tid.to_string(),
@@ -2222,7 +2209,6 @@ mod tests {
                 lineage_breaks: vec![],
                 oversized_images: 2,
             }],
-            Some("openai"),
         );
         assert_eq!(touched, 0);
         assert_eq!(ar.queue.items.len(), 1);

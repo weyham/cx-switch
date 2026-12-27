@@ -909,6 +909,14 @@ fn matches_filter(task: &TaskSummary, filter: &TaskFilter) -> bool {
         .filter(|s| !s.is_empty() && *s != "all")
     {
         let ok = match status {
+            "healthy" => {
+                task.model_mismatch.is_none()
+                    && task.stale_roots_count == 0
+                    && task.lineage_breaks_count == 0
+                    && task.oversized_images == 0
+                    && !task.has_complex_checkpoint
+            }
+            "complex" => task.has_complex_checkpoint,
             "migratable" => task.can_migrate,
             "blocked" => task.provider_mismatch.is_some() && !task.can_migrate,
             "needs_repair" => {
@@ -1751,5 +1759,42 @@ mod tests {
             Some(&s_known),
             &HashMap::new()
         ));
+    }
+
+    #[test]
+    fn task_filter_status_matches_healthy_needs_repair_and_complex() {
+        let (dir, id_normal, id_complex, .., info) = make_synthetic_env();
+        let healthy = list_tasks(
+            &dir,
+            Some(&info),
+            &TaskFilter {
+                status: Some("healthy".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(healthy.iter().any(|t| t.thread_id == id_normal));
+        assert!(!healthy.iter().any(|t| t.thread_id == id_complex));
+
+        let complex = list_tasks(
+            &dir,
+            Some(&info),
+            &TaskFilter {
+                status: Some("complex".to_string()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(complex.len(), 1);
+        assert_eq!(complex[0].thread_id, id_complex);
+
+        let needs_repair = list_tasks(
+            &dir,
+            Some(&info),
+            &TaskFilter {
+                status: Some("needs_repair".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(!needs_repair.iter().any(|t| t.thread_id == id_normal));
+        assert!(!needs_repair.iter().any(|t| t.thread_id == id_complex));
     }
 }

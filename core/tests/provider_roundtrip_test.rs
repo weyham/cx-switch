@@ -168,11 +168,15 @@ async fn migrate_synthetic_chat_and_resume_original_id() {
         fs::write(&config, next).unwrap();
         let source = info.default_provider;
         info = ModelInfo::load(root).unwrap();
-        let tasks = halcyon_core::unified_scan::scan_all(root, &root.join("sessions"), &info);
-        assert_eq!(
-            ar.enqueue_confirmed(&info, &tasks, Some(&info.default_provider)),
-            1
-        );
+        let report = ar
+            .enqueue_provider_change(
+                root,
+                std::slice::from_ref(&id),
+                &info.default_provider,
+                &info.default_model,
+            )
+            .unwrap();
+        assert_eq!(report.enqueued, 1);
         assert_eq!(ar.queue.items[0].migration_from.as_ref(), Some(&source));
         let before = migration::preview(root, &id, &info).unwrap();
         if source == "halcyon" {

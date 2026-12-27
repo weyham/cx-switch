@@ -865,37 +865,25 @@ fn scan_unified_blocking(input: Option<String>, include_archived: bool) -> Resul
     }))
 }
 
-/// 修复页「修复所选」：重扫所选线程并入队（全类型）。
+/// 修复页「修复所选」：仅处理独立修复项（同提供商模型、目录失效、血缘断链、图片瘦身）。
+/// 跨提供商迁移与显式模型切换统一走 `enqueue_provider_change`。
 /// Codex 未运行时的立即执行由前端再调 execute_auto_repair_now。
 #[tauri::command]
 pub async fn enqueue_unified_repairs(
     app: AppHandle,
     thread_ids: Vec<String>,
-    migration_target: Option<String>,
-    migration_ids: Option<Vec<String>>,
 ) -> Result<Value, String> {
     let handle = app.clone();
-    let touched = tauri::async_runtime::spawn_blocking(move || {
-        enqueue_unified_blocking(
-            &handle,
-            thread_ids,
-            migration_target.as_deref(),
-            migration_ids.unwrap_or_default(),
-        )
-    })
-    .await
-    .map_err(|e| format!("入队失败：{e}"))??;
+    let touched =
+        tauri::async_runtime::spawn_blocking(move || enqueue_unified_blocking(&handle, thread_ids))
+            .await
+            .map_err(|e| format!("入队失败：{e}"))??;
     let state = app.state::<ShimState>();
     crate::auto_repair_loop::emit_queue(&app, &state);
     Ok(json!({ "enqueued": touched }))
 }
 
-fn enqueue_unified_blocking(
-    app: &AppHandle,
-    thread_ids: Vec<String>,
-    migration_target: Option<&str>,
-    migration_ids: Vec<String>,
-) -> Result<usize, String> {
+fn enqueue_unified_blocking(app: &AppHandle, thread_ids: Vec<String>) -> Result<usize, String> {
     let info = load_model_info()?;
     let sessions = codex_sessions_root()?;
     let home = crate::auto_repair_loop::codex_home().ok_or("找不到用户主目录")?;
@@ -905,19 +893,10 @@ fn enqueue_unified_blocking(
     let ids = thread_ids.into_iter().collect();
     let selected = halcyon_core::unified_scan::scan_selected(&home, &sessions, &info, Some(&ids));
     let latest = load_model_info()?;
-    let confirmed: std::collections::HashSet<_> = migration_ids.iter().collect();
-    let actual: std::collections::HashSet<_> = selected
-        .iter()
-        .filter(|task| task.can_migrate)
-        .map(|task| &task.thread_id)
-        .collect();
     if info.default_provider != latest.default_provider
         || info.default_model != latest.default_model
-        || actual != confirmed
-        || migration_target.is_some_and(|target| target != info.default_provider)
-        || (migration_target.is_none() && selected.iter().any(|task| task.can_migrate))
     {
-        return Err("迁移目标或任务状态已变化，请重新扫描并确认".into());
+        return Err("默认提供商或模型已变化，请重新扫描后再修复".into());
     }
     let state = app.state::<ShimState>();
     let touched = {
@@ -929,7 +908,7 @@ fn enqueue_unified_blocking(
         let Some(ar) = guard.as_mut() else {
             return Err("自动修复未初始化".into());
         };
-        let touched = ar.enqueue_confirmed(&info, &selected, migration_target);
+        let touched = ar.enqueue_unified(&info, &selected);
         ar.save();
         touched
     };
