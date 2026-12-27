@@ -3,6 +3,7 @@
 //! 不再监听 `config.toml` 模型/提供商切换自动扫描入队。
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -10,6 +11,32 @@ use halcyon_core::appserver;
 use halcyon_core::auto_repair;
 
 use crate::ShimState;
+
+/// RAII 执行闸门：原子检查并置位 `auto_repair_executing = true`，
+/// 离开作用域（含提前 return / panic）时自动复位为 `false`。
+pub struct ExecutionGate {
+    flag: Arc<Mutex<bool>>,
+}
+
+impl ExecutionGate {
+    pub fn try_acquire(flag: &Arc<Mutex<bool>>) -> Option<Self> {
+        let mut guard = flag.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard {
+            return None;
+        }
+        *guard = true;
+        Some(Self {
+            flag: Arc::clone(flag),
+        })
+    }
+}
+
+impl Drop for ExecutionGate {
+    fn drop(&mut self) {
+        let mut guard = self.flag.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = false;
+    }
+}
 
 pub fn codex_home() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE")
@@ -101,19 +128,14 @@ pub fn try_execute(app: &AppHandle) -> Option<(auto_repair::RepairCounts, crate:
     if halcyon_core::migration::has_pending_migration(&home) {
         return None;
     }
-    let mut worker = {
+    let (mut worker, gate) = {
         let guard = state.auto_repair.lock().unwrap();
-        let mut executing = state.auto_repair_executing.lock().unwrap();
-        if *executing {
-            return None;
-        }
         let ar = guard.as_ref()?;
         if ar.queue.ready_count(now_ms()) == 0 {
             return None;
         }
-        let worker = ar.clone();
-        *executing = true;
-        worker
+        let gate = ExecutionGate::try_acquire(&state.auto_repair_executing)?;
+        (ar.clone(), gate)
     };
     {
         let total = worker.queue.ready_count(now_ms());
@@ -166,8 +188,8 @@ pub fn try_execute(app: &AppHandle) -> Option<(auto_repair::RepairCounts, crate:
         if let Some(ar) = guard.as_mut() {
             ar.queue = worker.queue;
         }
-        *state.auto_repair_executing.lock().unwrap() = false;
     }
+    drop(gate);
     *state.auto_repair_progress.lock().unwrap() = None;
     if !summary.items.is_empty() || summary.paused {
         let _ = app.emit("auto-repair-batch-finished", &summary);
@@ -211,4 +233,32 @@ pub fn emit_queue(app: &AppHandle, state: &ShimState) {
             .unwrap_or(serde_json::Value::Null)
     };
     let _ = app.emit("auto-repair-changed", payload);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn execution_gate_enforces_mutual_exclusion_and_releases_on_drop_and_panic() {
+        let flag = Arc::new(Mutex::new(false));
+        let g1 = ExecutionGate::try_acquire(&flag).expect("first acquire succeeds");
+        assert!(*flag.lock().unwrap());
+        assert!(
+            ExecutionGate::try_acquire(&flag).is_none(),
+            "second acquire must fail while held"
+        );
+        drop(g1);
+        assert!(!*flag.lock().unwrap(), "normal drop must reset flag");
+
+        let flag_clone = Arc::clone(&flag);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _g = ExecutionGate::try_acquire(&flag_clone).expect("acquire before panic");
+            assert!(*flag_clone.lock().unwrap());
+            panic!("simulated panic");
+        }));
+        assert!(res.is_err());
+        assert!(!*flag.lock().unwrap(), "panic unwind drop must reset flag");
+        assert!(ExecutionGate::try_acquire(&flag).is_some());
+    }
 }

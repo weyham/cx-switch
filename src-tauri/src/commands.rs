@@ -746,8 +746,9 @@ pub async fn get_auto_repair_queue(state: tauri::State<'_, ShimState>) -> Result
 /// 执行前从队列取消一个任务。
 #[tauri::command]
 pub async fn cancel_auto_repair_item(app: AppHandle, thread_id: String) -> Result<Value, String> {
+    let state = app.state::<ShimState>();
     let cancelled = {
-        let state = app.state::<ShimState>();
+        let _mutation = state.auto_repair_mutation.lock().unwrap();
         let mut guard = state.auto_repair.lock().unwrap();
         if *state.auto_repair_executing.lock().unwrap() {
             return Err("正在修复，请等待本轮结束".into());
@@ -761,7 +762,6 @@ pub async fn cancel_auto_repair_item(app: AppHandle, thread_id: String) -> Resul
         }
         cancelled
     };
-    let state = app.state::<ShimState>();
     crate::auto_repair_loop::emit_queue(&app, &state);
     Ok(json!({ "cancelled": cancelled }))
 }
@@ -785,10 +785,16 @@ pub async fn execute_auto_repair_now(app: AppHandle) -> Result<Value, String> {
             .await
             .map_err(|e| format!("执行失败：{e}"))?;
     match result {
-        Some((counts, _)) => {
+        Some((counts, notice)) => {
+            log::info!("手动触发队列执行结束：{}（{}）", notice.title, notice.note);
             let state = app.state::<ShimState>();
             crate::auto_repair_loop::emit_queue(&app, &state);
-            Ok(json!(counts))
+            Ok(json!({
+                "done": counts.done,
+                "failed": counts.failed,
+                "skipped": counts.skipped,
+                "notice": notice,
+            }))
         }
         None => Err("当前无可执行的修复（队列为空或正在执行中）".into()),
     }
@@ -915,6 +921,7 @@ fn enqueue_unified_blocking(
     }
     let state = app.state::<ShimState>();
     let touched = {
+        let _mutation = state.auto_repair_mutation.lock().unwrap();
         let mut guard = state.auto_repair.lock().unwrap();
         if *state.auto_repair_executing.lock().unwrap() {
             return Err("正在修复，请等待本轮结束".into());
@@ -1015,13 +1022,13 @@ pub async fn cleanup_repair_backups(
 ) -> Result<halcyon_core::backup_cleanup::CleanupResult, String> {
     let home = crate::auto_repair_loop::codex_home()
         .ok_or_else(|| "找不到用户主目录，无法清理历史备份".to_string())?;
-    let executing = *app
-        .state::<ShimState>()
-        .auto_repair_executing
-        .lock()
-        .unwrap();
+    let gate = crate::auto_repair_loop::ExecutionGate::try_acquire(
+        &app.state::<ShimState>().auto_repair_executing,
+    )
+    .ok_or_else(|| "自动修复或任务操作正在执行，请等待本轮结束后再清理备份".to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
-        halcyon_core::backup_cleanup::cleanup_backups(&home, policy, executing)
+        let _gate = gate;
+        halcyon_core::backup_cleanup::cleanup_backups(&home, policy, false)
     })
     .await
     .map_err(|e| format!("清理历史备份失败：{e}"))?
@@ -1126,29 +1133,38 @@ pub async fn enqueue_provider_change(
     target_provider: String,
     target_model: String,
 ) -> Result<Value, String> {
-    use tauri::Emitter;
     if thread_ids.is_empty() {
         return Err("请至少选择一个任务".to_string());
     }
     let home = crate::auto_repair_loop::codex_home()
         .ok_or_else(|| "找不到用户主目录，无法更改提供商".to_string())?;
-    let state = app.state::<ShimState>();
-    if *state.auto_repair_executing.lock().unwrap() {
-        return Err("正在执行修复队列，请等待本轮结束".to_string());
-    }
-    let mut ar = {
-        let guard = state.auto_repair.lock().unwrap();
-        guard
-            .clone()
-            .ok_or_else(|| "任务队列未初始化".to_string())?
-    };
-    let report = tauri::async_runtime::spawn_blocking(move || {
-        let r = ar.enqueue_provider_change(&home, &thread_ids, &target_provider, &target_model)?;
-        Ok::<_, String>((ar, r))
+    let handle = app.clone();
+    let summary = tauri::async_runtime::spawn_blocking(move || {
+        let state = handle.state::<ShimState>();
+        // 全程持有 auto_repair_mutation，严格按锁序读取最新队列 → 校验/合并 → 落盘 → 写回。
+        let _mutation = state.auto_repair_mutation.lock().unwrap();
+        let mut ar = {
+            let guard = state.auto_repair.lock().unwrap();
+            if *state.auto_repair_executing.lock().unwrap() {
+                return Err("正在执行修复队列，请等待本轮结束".to_string());
+            }
+            guard
+                .clone()
+                .ok_or_else(|| "任务队列未初始化".to_string())?
+        };
+        let summary =
+            ar.enqueue_provider_change(&home, &thread_ids, &target_provider, &target_model)?;
+        {
+            let mut guard = state.auto_repair.lock().unwrap();
+            if *state.auto_repair_executing.lock().unwrap() {
+                return Err("正在执行修复队列，请等待本轮结束".to_string());
+            }
+            *guard = Some(ar);
+        }
+        Ok::<_, String>(summary)
     })
     .await
     .map_err(|e| format!("更改提供商入队异常：{e}"))??;
-    let (updated_ar, summary) = report;
     let mut reason_counts: std::collections::BTreeMap<&str, usize> =
         std::collections::BTreeMap::new();
     for item in &summary.skipped {
@@ -1169,14 +1185,8 @@ pub async fn enqueue_provider_change(
         summary.skipped.len(),
         skipped_summary
     );
-    {
-        let mut guard = state.auto_repair.lock().unwrap();
-        if *state.auto_repair_executing.lock().unwrap() {
-            return Err("正在执行修复队列，请等待本轮结束".to_string());
-        }
-        *guard = Some(updated_ar);
-    }
-    let _ = app.emit("auto-repair-changed", ());
+    let state = app.state::<ShimState>();
+    crate::auto_repair_loop::emit_queue(&app, &state);
     serde_json::to_value(summary).map_err(|e| e.to_string())
 }
 
@@ -1209,17 +1219,18 @@ pub async fn manage_codex_tasks(
         }
         other => return Err(format!("不支持的任务操作：{other}")),
     };
-    {
-        let state = app.state::<ShimState>();
-        if *state.auto_repair_executing.lock().unwrap() {
-            return Err("自动修复正在执行，请等待本轮结束后再操作".to_string());
-        }
+    let home = crate::auto_repair_loop::codex_home()
+        .ok_or_else(|| "找不到用户主目录，无法执行任务管理操作".to_string())?;
+    if halcyon_core::migration::has_pending_migration(&home) {
+        return Err("发现未完成的迁移，请先核对相邻备份并恢复".to_string());
     }
     if halcyon_core::auto_repair::is_codex_running(&[]) {
         return Err("Codex 正在运行，请先完全退出 Codex 后再执行任务管理操作".to_string());
     }
-    let home = crate::auto_repair_loop::codex_home()
-        .ok_or_else(|| "找不到用户主目录，无法执行任务管理操作".to_string())?;
+    let gate = crate::auto_repair_loop::ExecutionGate::try_acquire(
+        &app.state::<ShimState>().auto_repair_executing,
+    )
+    .ok_or_else(|| "自动修复或任务操作正在执行，请等待本轮结束后再操作".to_string())?;
     let codex_exe = appserver::default_install_root()
         .and_then(|root| appserver::find_codex_exe(&root))
         .ok_or_else(|| "未找到本地捆绑的 codex.exe（app-server）".to_string())?;
@@ -1228,6 +1239,7 @@ pub async fn manage_codex_tasks(
         matches!(parsed_action, TaskBatchAction::Delete) && backup_before_delete.unwrap_or(false);
 
     let outcomes = tauri::async_runtime::spawn_blocking(move || {
+        let _gate = gate;
         appserver::execute_batch_actions(&codex_exe, &home, &parsed_action, &thread_ids, |tid| {
             if !do_backup {
                 return Ok(None);

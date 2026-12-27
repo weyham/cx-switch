@@ -35,7 +35,7 @@ pub struct RepairProgress {
 ///
 /// 为什么需要它：扫描完成不等于修复完成——Codex 正在运行时只能排队，
 /// 此时卡片必须如实说"已排队，退出 Codex 后自动修复"，不能说"修复完成"。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct RepairNotice {
     pub title: String,
     pub note: String,
@@ -101,10 +101,13 @@ pub struct ShimState {
     pub balance_refresh: Mutex<Option<Sender<()>>>,
     /// 文件日志目标健康状态，随 `/health` 暴露。
     pub log_health: Arc<LogHealth>,
+    /// 队列变更串行锁（严格锁序：auto_repair_mutation → auto_repair → auto_repair_executing；
+    /// `emit_queue` 永远在释放全部锁后调用）。
+    pub auto_repair_mutation: Mutex<()>,
     /// 任务修复队列（持久化，手动入队，Codex 退出后后台 tick 串行执行）。
     pub auto_repair: Mutex<Option<AutoRepair>>,
-    /// 队列修复执行互斥旗标。
-    pub auto_repair_executing: Mutex<bool>,
+    /// 队列修复与任务批处理/备份清理执行互斥旗标（通过 `ExecutionGate` RAII 持有）。
+    pub auto_repair_executing: Arc<Mutex<bool>>,
     /// 队列修复进度；None = 空闲。托盘蓝点/tooltip 与进度卡片用。
     pub auto_repair_progress: Mutex<Option<RepairProgress>>,
     /// 队列修复一次性提示（完成 / 部分完成 / 暂停）；进度卡片取走后即清空。
@@ -130,8 +133,9 @@ impl Default for ShimState {
             balance_rows: Mutex::new(HashMap::new()),
             balance_refresh: Mutex::new(None),
             log_health: Arc::new(LogHealth::new()),
+            auto_repair_mutation: Mutex::new(()),
             auto_repair: Mutex::new(None),
-            auto_repair_executing: Mutex::new(false),
+            auto_repair_executing: Arc::new(Mutex::new(false)),
             auto_repair_progress: Mutex::new(None),
             auto_repair_notice: Mutex::new(None),
             update_badge: Mutex::new(None),
