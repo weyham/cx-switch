@@ -278,6 +278,63 @@ fn resume_skip_reason(message: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ModelRepairStep {
+    Done(Vec<String>),
+    Skipped(String),
+    RetryLater,
+    Abort,
+    Failed(String),
+}
+
+fn dispatch_same_provider_model_repair(
+    target_model: &str,
+    mut try_app_server: impl FnMut() -> Result<Result<(), String>, String>,
+    mut try_fast_fallback: impl FnMut() -> Result<crate::migration::FastRepairOutcome, String>,
+    still_allowed: impl Fn() -> bool,
+    has_pending_migration: impl Fn() -> bool,
+) -> ModelRepairStep {
+    match try_app_server() {
+        Ok(Ok(())) => ModelRepairStep::Done(vec![format!(
+            "模型：已切换为 {target_model}（路径：app-server）"
+        )]),
+        Ok(Err(e)) if e.contains("already has an active writer") => ModelRepairStep::RetryLater,
+        Ok(Err(e)) => {
+            if let Some(skip_reason) = resume_skip_reason(&e) {
+                ModelRepairStep::Skipped(format!("模型：{skip_reason}"))
+            } else {
+                ModelRepairStep::Failed(format!("模型修复失败: {e}"))
+            }
+        }
+        Err(spawn_err) => {
+            log::warn!("app-server 不可用，同提供商模型修复回退本地快路径：{spawn_err}");
+            match try_fast_fallback() {
+                Ok(crate::migration::FastRepairOutcome::Done(mut msgs)) => {
+                    let mut out = vec![format!(
+                        "模型：app-server 不可用，已回退本地快路径（原因：{spawn_err}）"
+                    )];
+                    out.append(&mut msgs);
+                    ModelRepairStep::Done(out)
+                }
+                Ok(crate::migration::FastRepairOutcome::Skipped(reason)) => {
+                    ModelRepairStep::Skipped(format!(
+                        "模型：{reason}（app-server 不可用，已回退本地快路径：{spawn_err}）"
+                    ))
+                }
+                Ok(crate::migration::FastRepairOutcome::Fallback(fast_reason)) => {
+                    ModelRepairStep::Failed(format!(
+                        "模型修复失败：app-server 不可用（{spawn_err}），快路径回退（{fast_reason}）"
+                    ))
+                }
+                Err(_) if !still_allowed() && !has_pending_migration() => ModelRepairStep::Abort,
+                Err(e) => ModelRepairStep::Failed(format!(
+                    "模型快路径修复失败: {e}（app-server 不可用原因：{spawn_err}）"
+                )),
+            }
+        }
+    }
+}
+
 impl AutoRepair {
     pub fn load(data_dir: &Path) -> Self {
         let mut queue = std::fs::read_to_string(data_dir.join(QUEUE_FILE))
@@ -736,7 +793,7 @@ impl AutoRepair {
             let mut errors: Vec<String> = Vec::new();
             let mut details: Vec<String> = Vec::new();
 
-            if !snapshot_attempted && (kinds.migration || kinds.model) {
+            if !snapshot_attempted && kinds.migration {
                 snapshot_attempted = true;
                 let snap_guard = || !running(&spawned);
                 match crate::migration::create_state_db_snapshot(codex_home, &snap_guard) {
@@ -952,6 +1009,31 @@ impl AutoRepair {
                         return counts;
                     }
                     let target_info = target_info.unwrap();
+                    if client.is_none() && spawn_error.is_none() {
+                        match codex_exe
+                            .ok_or_else(|| "找不到 Codex app-server".to_owned())
+                            .and_then(|exe| AppServerClient::spawn(exe, work_cwd))
+                        {
+                            Ok(c) => client = Some(c),
+                            Err(e) => spawn_error = Some(e),
+                        }
+                    }
+                    if let Some(c) = client.as_ref() {
+                        // 配置写入、扫描及子进程初始化之间都可能再次切换目标。
+                        if !ModelInfo::load(codex_home).is_some_and(|info| {
+                            self.queue.matches_target(&info)
+                                && crate::config::is_provider_model_compatible(
+                                    &info.default_provider,
+                                    &info.default_model,
+                                )
+                        }) || running(&[c.pid()])
+                        {
+                            self.prune_and_save();
+                            return counts;
+                        }
+                    }
+                    let target = self.queue.target_model.clone();
+                    let target_provider = self.queue.target_provider.clone();
                     let fast_guard = || {
                         !running(&spawned)
                             && ModelInfo::load(codex_home).is_some_and(|info| {
@@ -962,92 +1044,70 @@ impl AutoRepair {
                                     )
                             })
                     };
-                    let fallback_reason = match crate::migration::fast_repair_model(
-                        codex_home,
-                        &thread_id,
-                        &target_info,
-                        &fast_guard,
-                        batch_snapshot.as_ref(),
-                    ) {
-                        Ok(crate::migration::FastRepairOutcome::Done(msgs)) => {
-                            details.extend(msgs);
-                            None
-                        }
-                        Ok(crate::migration::FastRepairOutcome::Skipped(reason)) => {
-                            skipped = true;
-                            details.push(format!("模型：{reason}"));
-                            None
-                        }
-                        Ok(crate::migration::FastRepairOutcome::Fallback(reason)) => Some(reason),
-                        Err(_)
-                            if !fast_guard()
-                                && !crate::migration::has_pending_migration(codex_home) =>
-                        {
-                            self.prune_and_save();
-                            return counts;
-                        }
-                        Err(e) => {
-                            errors.push(format!("模型快路径修复失败: {e}"));
-                            None
-                        }
-                    };
-                    if let Some(reason) = fallback_reason {
-                        if client.is_none() && spawn_error.is_none() {
-                            match codex_exe
-                                .ok_or_else(|| "找不到 Codex app-server".to_owned())
-                                .and_then(|exe| AppServerClient::spawn(exe, work_cwd))
-                            {
-                                Ok(c) => client = Some(c),
-                                Err(e) => spawn_error = Some(e),
+                    let step = dispatch_same_provider_model_repair(
+                        &target,
+                        || {
+                            if let Some(c) = client.as_mut() {
+                                let started = std::time::Instant::now();
+                                let res = c.resume_with_overrides(
+                                    &thread_id,
+                                    Some(&target),
+                                    Some(&target_provider),
+                                    None,
+                                );
+                                log::info!(
+                                    "thread/resume elapsed_ms={}",
+                                    started.elapsed().as_millis()
+                                );
+                                Ok(res)
+                            } else {
+                                Err(spawn_error
+                                    .clone()
+                                    .unwrap_or_else(|| "找不到 Codex app-server".to_owned()))
                             }
-                        }
-                        if let Some(e) = &spawn_error {
-                            errors.push(format!(
-                                "app-server 启动失败: {e}（快路径回退原因：{reason}）"
-                            ));
-                        } else if let Some(c) = client.as_mut() {
-                            // 配置写入、扫描及子进程初始化之间都可能再次切换目标。
-                            if !ModelInfo::load(codex_home).is_some_and(|info| {
-                                self.queue.matches_target(&info)
-                                    && crate::config::is_provider_model_compatible(
-                                        &info.default_provider,
-                                        &info.default_model,
-                                    )
-                            }) || running(&[c.pid()])
-                            {
-                                self.prune_and_save();
-                                return counts;
-                            }
-                            let target = &self.queue.target_model;
-                            let started = std::time::Instant::now();
-                            let result = c.resume_with_overrides(
-                                &thread_id,
-                                Some(target),
-                                Some(&self.queue.target_provider),
-                                None,
-                            );
-                            log::info!(
-                                "thread/resume elapsed_ms={}",
-                                started.elapsed().as_millis()
-                            );
-                            match result {
-                                Ok(()) => details.push(format!(
-                                    "模型：已切换为 {target}（路径：app-server，回退原因：{reason}）"
-                                )),
-                                Err(e) if e.contains("already has an active writer") => {
-                                    self.queue.items[i].retry_after_ms = now_ms() + 30_000;
-                                    continue;
-                                }
-                                Err(e) => {
-                                    if let Some(skip_reason) = resume_skip_reason(&e) {
-                                        skipped = true;
-                                        details.push(format!("模型：{skip_reason}"));
-                                    } else {
-                                        errors.push(format!("模型修复失败: {e}"));
+                        },
+                        || {
+                            if !snapshot_attempted {
+                                snapshot_attempted = true;
+                                let snap_guard = || !running(&spawned);
+                                match crate::migration::create_state_db_snapshot(
+                                    codex_home,
+                                    &snap_guard,
+                                ) {
+                                    Ok(snap) => batch_snapshot = Some(snap),
+                                    Err(e) => {
+                                        log::warn!(
+                                            "批次起始 state_5.sqlite 快照跳过（将按单任务处理或回退）: {e}"
+                                        );
                                     }
                                 }
                             }
+                            crate::migration::fast_repair_model(
+                                codex_home,
+                                &thread_id,
+                                &target_info,
+                                &fast_guard,
+                                batch_snapshot.as_ref(),
+                            )
+                        },
+                        fast_guard,
+                        || crate::migration::has_pending_migration(codex_home),
+                    );
+                    match step {
+                        ModelRepairStep::Done(msgs) => details.extend(msgs),
+                        ModelRepairStep::Skipped(msg) => {
+                            skipped = true;
+                            details.push(msg);
                         }
+                        ModelRepairStep::RetryLater => {
+                            self.queue.items[i].retry_after_ms = now_ms() + 30_000;
+                            continue;
+                        }
+                        ModelRepairStep::Abort => {
+                            self.prune_and_save();
+                            return counts;
+                        }
+                        ModelRepairStep::Failed(msg) => errors.push(msg),
                     }
                 }
             }
@@ -1328,5 +1388,108 @@ mod tests {
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].thread_id, "manual-roots-task");
         assert_eq!(history[0].outcome, "done");
+    }
+
+    #[test]
+    fn same_provider_model_repair_prefers_app_server_without_calling_fast_path() {
+        let mut fast_called = false;
+        let step = dispatch_same_provider_model_repair(
+            "gpt-new",
+            || Ok(Ok(())),
+            || {
+                fast_called = true;
+                Ok(crate::migration::FastRepairOutcome::Done(vec![
+                    "fast".into()
+                ]))
+            },
+            || true,
+            || false,
+        );
+        assert!(!fast_called);
+        assert_eq!(
+            step,
+            ModelRepairStep::Done(vec![
+                "模型：已切换为 gpt-new（路径：app-server）".to_string()
+            ])
+        );
+    }
+
+    #[test]
+    fn same_provider_model_repair_never_falls_back_on_app_server_rejection() {
+        let cases = [
+            (
+                "thread already has an active writer".to_string(),
+                ModelRepairStep::RetryLater,
+            ),
+            (
+                "cannot change this thread's model provider".to_string(),
+                ModelRepairStep::Skipped(
+                    "模型：提供商不一致，需要单独迁移。未切换模型".to_string(),
+                ),
+            ),
+            (
+                "rpc rejected".to_string(),
+                ModelRepairStep::Failed("模型修复失败: rpc rejected".to_string()),
+            ),
+        ];
+        for (err, expected) in cases {
+            let mut fast_called = false;
+            let step = dispatch_same_provider_model_repair(
+                "gpt-new",
+                || Ok(Err(err.clone())),
+                || {
+                    fast_called = true;
+                    Ok(crate::migration::FastRepairOutcome::Done(vec![
+                        "fast".into()
+                    ]))
+                },
+                || true,
+                || false,
+            );
+            assert!(!fast_called, "must not fall back on server error: {err}");
+            assert_eq!(step, expected);
+        }
+    }
+
+    #[test]
+    fn same_provider_model_repair_falls_back_to_fast_path_when_app_server_unavailable() {
+        let step_done = dispatch_same_provider_model_repair(
+            "gpt-new",
+            || Err("找不到 Codex app-server".to_string()),
+            || {
+                Ok(crate::migration::FastRepairOutcome::Done(vec![
+                    "模型：已切换为 gpt-new（路径：fast）".to_string(),
+                ]))
+            },
+            || true,
+            || false,
+        );
+        assert_eq!(
+            step_done,
+            ModelRepairStep::Done(vec![
+                "模型：app-server 不可用，已回退本地快路径（原因：找不到 Codex app-server）"
+                    .to_string(),
+                "模型：已切换为 gpt-new（路径：fast）".to_string(),
+            ])
+        );
+
+        let step_fb = dispatch_same_provider_model_repair(
+            "gpt-new",
+            || Err("找不到 Codex app-server".to_string()),
+            || {
+                Ok(crate::migration::FastRepairOutcome::Fallback(
+                    "分片格式不支持".to_string(),
+                ))
+            },
+            || true,
+            || false,
+        );
+        assert_eq!(
+            step_fb,
+            ModelRepairStep::Failed(
+                "模型修复失败：app-server 不可用（找不到 Codex app-server），快路径回退（分片格式不支持）"
+                    .to_string()
+            )
+        );
     }
 }
