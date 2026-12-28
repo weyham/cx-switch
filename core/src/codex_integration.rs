@@ -15,8 +15,7 @@ use crate::config::{
 
 pub const HALCYON_CATALOG_FILENAME: &str = "halcyon-model-catalog.json";
 pub const DEFAULT_CONTEXT_WINDOW: u64 = 1_000_000;
-pub const DEFAULT_REASONING_LEVEL: &str = "high";
-pub const DEFAULT_REASONING_LEVELS: [&str; 3] = ["low", "medium", "high"];
+pub use crate::reasoning::{DEFAULT_REASONING_LEVEL, DEFAULT_REASONING_LEVELS};
 pub const DEFAULT_BASE_INSTRUCTIONS: &str =
     "You are Codex, a coding agent. You and the user share the same workspace and collaborate to achieve the user's goals.";
 
@@ -70,16 +69,6 @@ pub fn preview_aggregated_models(config: &ResolvedConfig) -> Vec<AggregatedModel
     out
 }
 
-fn effort_description(effort: &str) -> &'static str {
-    match effort {
-        "low" => "Fast responses with lighter reasoning",
-        "medium" => "Balanced reasoning depth and latency",
-        "high" => "Greater reasoning depth for complex problems",
-        "max" | "xhigh" => "Maximum reasoning depth for the hardest problems",
-        _ => "Configured reasoning effort level",
-    }
-}
-
 /// 构造面向 ChatGPT 桌面版的 `halcyon-model-catalog.json` 内容。
 pub fn build_model_catalog(config: &ResolvedConfig) -> Value {
     let mut models = Vec::new();
@@ -93,7 +82,7 @@ pub fn build_model_catalog(config: &ResolvedConfig) -> Value {
             let display_name = model.display_label(&route.display_name);
             let context_window = model.context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW);
             let auto_compact_token_limit = context_window.saturating_mul(90) / 100;
-            let levels: Vec<String> = model
+            let raw_levels: Vec<String> = model
                 .supported_reasoning_levels
                 .as_ref()
                 .filter(|v| !v.is_empty())
@@ -104,25 +93,26 @@ pub fn build_model_catalog(config: &ResolvedConfig) -> Value {
                         .map(|s| (*s).to_string())
                         .collect()
                 });
-            let default_effort = model
-                .default_reasoning_level
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| {
-                    if levels.iter().any(|l| l == DEFAULT_REASONING_LEVEL) {
-                        DEFAULT_REASONING_LEVEL.to_string()
-                    } else {
-                        levels[0].clone()
-                    }
-                });
+            let levels = crate::reasoning::canonical_reasoning_levels(&raw_levels);
+            let levels = if levels.is_empty() {
+                DEFAULT_REASONING_LEVELS
+                    .iter()
+                    .map(|level| (*level).to_string())
+                    .collect()
+            } else {
+                levels
+            };
+            let default_effort = crate::reasoning::default_reasoning_level(
+                &levels,
+                model.default_reasoning_level.as_deref(),
+            )
+            .unwrap_or_else(|| DEFAULT_REASONING_LEVEL.to_string());
             let supported_reasoning_levels: Vec<Value> = levels
                 .iter()
                 .map(|effort| {
                     json!({
                         "effort": effort,
-                        "description": effort_description(effort),
+                        "description": crate::reasoning::description(effort),
                     })
                 })
                 .collect();

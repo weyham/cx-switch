@@ -34,6 +34,10 @@ pub struct RepairRecord {
     pub title: Option<String>,
     #[serde(default)]
     pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_cwd: Option<String>,
     pub kinds: RepairKinds,
     /// "done" / "failed" / "skipped"
     pub outcome: String,
@@ -71,6 +75,12 @@ pub struct QueueItem {
     /// 独立「更改提供商」入队时的显式目标模型（优先于队列全局 target_model）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_model: Option<String>,
+    /// 独立「工作目录修复」的目标目录；仅当 `kinds.cwd = true` 时使用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_cwd: Option<String>,
+    /// 子代理任务迁移需先通过隔离 Codex 副本验收；未放行前保持 Pending 不执行。
+    #[serde(default)]
+    pub requires_validation: bool,
     #[serde(default)]
     pub automatic: bool,
     #[serde(default)]
@@ -121,6 +131,9 @@ pub struct RepairKinds {
     pub model: bool,
     #[serde(default)]
     pub migration: bool,
+    /// 独立工作目录修复（旧队列文件无此字段时按 false 兼容）。
+    #[serde(default)]
+    pub cwd: bool,
     pub roots: bool,
     /// 血缘断链回填（旧队列文件无此字段时按 false 兼容）。
     #[serde(default)]
@@ -135,6 +148,7 @@ impl RepairKinds {
         Self {
             model: true,
             migration: false,
+            cwd: false,
             roots: false,
             lineage: false,
             images: false,
@@ -142,7 +156,7 @@ impl RepairKinds {
     }
 
     pub fn is_empty(&self) -> bool {
-        !self.model && !self.migration && !self.roots && !self.lineage && !self.images
+        !self.model && !self.migration && !self.cwd && !self.roots && !self.lineage && !self.images
     }
 }
 
@@ -160,6 +174,22 @@ pub struct AutoRepairQueue {
     pub retry_after_ms: u64,
     #[serde(default)]
     pub items: Vec<QueueItem>,
+    /// 图片瘦身显式逐图选择：thread_id -> 最终 slim 集合与源指纹。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub image_slim_selections:
+        std::collections::BTreeMap<String, crate::image_slim::ImageSlimSelection>,
+}
+
+fn prune_image_selections(queue: &mut AutoRepairQueue) {
+    let active: std::collections::HashSet<String> = queue
+        .items
+        .iter()
+        .filter(|i| i.status == QueueStatus::Pending && i.kinds.images)
+        .map(|i| i.thread_id.clone())
+        .collect();
+    queue
+        .image_slim_selections
+        .retain(|tid, _| active.contains(tid));
 }
 
 impl AutoRepairQueue {
@@ -185,7 +215,11 @@ impl AutoRepairQueue {
     pub fn ready_count(&self, now: u64) -> usize {
         self.items
             .iter()
-            .filter(|i| i.status == QueueStatus::Pending && i.retry_after_ms <= now)
+            .filter(|i| {
+                i.status == QueueStatus::Pending
+                    && !i.requires_validation
+                    && i.retry_after_ms <= now
+            })
             .count()
     }
 }
@@ -285,11 +319,25 @@ fn run_image_slim_pipeline(
     details: &mut Vec<String>,
     errors: &mut Vec<String>,
     reason_suffix: &str,
+    selection: Option<&crate::image_slim::ImageSlimSelection>,
 ) {
     let roots = crate::codex_paths::all_sessions_dirs(codex_home);
     let keep_recent = crate::config::DEFAULT_IMAGE_SLIM_KEEP_RECENT;
     let mut mutated = false;
-    match crate::repair::slim_thread_images(thread_id, &roots, keep_recent) {
+    let slim_res = match selection {
+        Some(sel) => {
+            let ids: std::collections::BTreeSet<String> =
+                sel.slim_image_ids.iter().cloned().collect();
+            crate::repair::slim_thread_images_selected(
+                thread_id,
+                &roots,
+                &ids,
+                &sel.source_fingerprint,
+            )
+        }
+        None => crate::repair::slim_thread_images(thread_id, &roots, keep_recent),
+    };
+    match slim_res {
         Ok(report) if report.slimmed == 0 => {
             details.push(format!("图片瘦身：扫描已无需瘦身{reason_suffix}"));
         }
@@ -297,10 +345,16 @@ fn run_image_slim_pipeline(
             mutated = true;
             let saved_mb =
                 report.bytes_before.saturating_sub(report.bytes_after) as f64 / 1024.0 / 1024.0;
-            details.push(format!(
-                "图片瘦身：替换 {} 张（保留最近 {keep_recent} 张），回放体积缩小 {saved_mb:.1} MB{reason_suffix}",
-                report.slimmed
-            ));
+            match selection {
+                Some(_) => details.push(format!(
+                    "图片瘦身（按选择）：替换 {} 张，回放体积缩小 {saved_mb:.1} MB{reason_suffix}",
+                    report.slimmed
+                )),
+                None => details.push(format!(
+                    "图片瘦身：替换 {} 张（保留最近 {keep_recent} 张），回放体积缩小 {saved_mb:.1} MB{reason_suffix}",
+                    report.slimmed
+                )),
+            }
             details.extend(
                 report
                     .backups
@@ -384,8 +438,11 @@ fn resume_skip_reason(message: &str) -> Option<&'static str> {
         || (error.contains("this chat uses") && error.contains("current provider is"))
     {
         Some("提供商不一致，需要单独迁移。未切换模型")
-    } else if error.contains("unloaded multi-agent v2 sub-agent") {
-        Some("子任务无法单独恢复")
+    } else if error.contains("cannot resume an unloaded multi-agent v2 sub-agent")
+        || error.contains("direct app-server input is not allowed")
+    {
+        // Codex 对 multi-agent v2 子代理禁止单独恢复与直接投递 turn：保留原任务并如实记录原因。
+        Some("Codex v2 子代理不支持独立恢复续跑，已保留原任务")
     } else if error.contains("no rollout found")
         || (error.contains("failed to resolve rollout path")
             && error.contains("file does not exist"))
@@ -452,7 +509,6 @@ fn dispatch_same_provider_model_repair(
         }
     }
 }
-
 fn resolve_effective_model_target(
     item: &QueueItem,
     queue: &AutoRepairQueue,
@@ -465,6 +521,176 @@ fn resolve_effective_model_target(
             queue.target_model.clone(),
             false,
         )
+    }
+}
+
+fn catalog_slugs_from_file(path: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    val.get("models")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            m.get("slug")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+/// 目标任务提供商的可用模型集合：与全局默认 `model_provider` / `model` 解耦。
+fn task_provider_available_models(
+    codex_home: &Path,
+    task_provider: &str,
+) -> std::collections::HashSet<String> {
+    let mut slugs = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(codex_home.join("config.toml")) {
+        if let Ok(val) = toml::from_str::<toml::Value>(text.trim_start_matches('\u{feff}')) {
+            if let Some(rel) = val.get("model_catalog_json").and_then(toml::Value::as_str) {
+                slugs.extend(catalog_slugs_from_file(&codex_home.join(rel)));
+            }
+        }
+    }
+    if task_provider == crate::config::HALCYON_PROVIDER_ID {
+        slugs.extend(catalog_slugs_from_file(
+            &codex_home.join(crate::codex_integration::HALCYON_CATALOG_FILENAME),
+        ));
+    }
+    slugs.extend(crate::migration::read_models_cache_candidates(
+        codex_home,
+        task_provider,
+    ));
+    slugs
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| crate::config::is_provider_model_compatible(task_provider, s))
+        .collect()
+}
+
+struct CwdRepairRunner<'a> {
+    codex_home: &'a Path,
+    codex_exe: Option<&'a Path>,
+    work_cwd: &'a Path,
+    client: &'a mut Option<AppServerClient>,
+    spawn_error: &'a mut Option<String>,
+    active_child_pid: &'a std::sync::atomic::AtomicU32,
+    batch_snapshot: &'a mut Option<crate::migration::BatchSnapshot>,
+    snapshot_attempted: &'a mut bool,
+}
+
+impl CwdRepairRunner<'_> {
+    fn fast_fallback(
+        &mut self,
+        reason_label: &str,
+        thread_id: &str,
+        target_cwd: &Path,
+        still_allowed: &impl Fn() -> bool,
+    ) -> ModelRepairStep {
+        // 释放 app-server 对该任务持有的 writer 锁与文件句柄，避免快路径写入冲突。
+        *self.client = None;
+        if !*self.snapshot_attempted {
+            *self.snapshot_attempted = true;
+            match crate::migration::create_state_db_snapshot(self.codex_home, still_allowed) {
+                Ok(snap) => *self.batch_snapshot = Some(snap),
+                Err(e) => log::warn!("工作目录修复 state_5.sqlite 快照跳过: {e}"),
+            }
+        }
+        match crate::migration::fast_repair_cwd(
+            self.codex_home,
+            thread_id,
+            target_cwd,
+            still_allowed,
+            self.batch_snapshot.as_ref(),
+        ) {
+            Ok(crate::migration::FastRepairOutcome::Done(mut msgs)) => {
+                let mut out = vec![format!(
+                    "工作目录：app-server 路径不可用（{reason_label}），已回退本地快路径"
+                )];
+                out.append(&mut msgs);
+                ModelRepairStep::Done(out)
+            }
+            Ok(crate::migration::FastRepairOutcome::Skipped(reason)) => {
+                ModelRepairStep::Skipped(format!("工作目录：{reason}"))
+            }
+            Ok(crate::migration::FastRepairOutcome::Fallback(reason)) => {
+                ModelRepairStep::Failed(format!(
+                    "工作目录修复失败：app-server 路径（{reason_label}），快路径回退（{reason}）"
+                ))
+            }
+            Err(_)
+                if !still_allowed()
+                    && !crate::migration::has_pending_migration(self.codex_home) =>
+            {
+                ModelRepairStep::Abort
+            }
+            Err(e) => ModelRepairStep::Failed(format!("工作目录快路径修复失败: {e}")),
+        }
+    }
+
+    fn dispatch(
+        &mut self,
+        thread_id: &str,
+        target_cwd: &Path,
+        still_allowed: &impl Fn() -> bool,
+    ) -> ModelRepairStep {
+        if self.client.is_none() && self.spawn_error.is_none() {
+            match self
+                .codex_exe
+                .ok_or_else(|| "找不到 Codex app-server".to_owned())
+                .and_then(|exe| AppServerClient::spawn(exe, self.work_cwd))
+            {
+                Ok(c) => {
+                    self.active_child_pid
+                        .store(c.pid(), std::sync::atomic::Ordering::Release);
+                    *self.client = Some(c);
+                }
+                Err(e) => *self.spawn_error = Some(e),
+            }
+        }
+        let resume_result = match self.client.as_mut() {
+            Some(c) => {
+                c.resume_with_overrides(thread_id, None, None, Some(&target_cwd.to_string_lossy()))
+            }
+            None => Err(self
+                .spawn_error
+                .clone()
+                .unwrap_or_else(|| "找不到 Codex app-server".to_owned())),
+        };
+        match resume_result {
+            Ok(()) => {
+                let expected = target_cwd
+                    .canonicalize()
+                    .unwrap_or_else(|_| target_cwd.to_path_buf());
+                let sessions_root = crate::codex_paths::sessions_dir(self.codex_home);
+                match crate::model_repair::thread_cwd(&sessions_root, thread_id) {
+                    Some(actual)
+                        if actual.canonicalize().unwrap_or_else(|_| actual.clone()) == expected =>
+                    {
+                        ModelRepairStep::Done(vec![format!(
+                            "工作目录：已更新为 {}（路径：app-server）",
+                            target_cwd.display()
+                        )])
+                    }
+                    _ => self.fast_fallback(
+                        "app-server 返回后索引 cwd 未生效",
+                        thread_id,
+                        target_cwd,
+                        still_allowed,
+                    ),
+                }
+            }
+            Err(e) if e.contains("already has an active writer") => ModelRepairStep::RetryLater,
+            Err(e) if resume_skip_reason(&e).is_some() => ModelRepairStep::Skipped(format!(
+                "工作目录：{}",
+                resume_skip_reason(&e).unwrap_or_default()
+            )),
+            Err(e) => self.fast_fallback(&e, thread_id, target_cwd, still_allowed),
+        }
     }
 }
 
@@ -482,6 +708,7 @@ impl AutoRepair {
             .items
             .retain(|i| i.status == QueueStatus::Pending && !i.automatic);
         let dropped = queue.items.len() != before;
+        prune_image_selections(&mut queue);
         let ar = Self {
             data_dir: data_dir.to_path_buf(),
             queue,
@@ -494,7 +721,10 @@ impl AutoRepair {
 
     pub fn save(&self) {
         let path = self.data_dir.join(QUEUE_FILE);
-        if let Ok(text) = serde_json::to_string_pretty(&self.queue) {
+        let _ = std::fs::create_dir_all(&self.data_dir);
+        let mut snapshot = self.queue.clone();
+        prune_image_selections(&mut snapshot);
+        if let Ok(text) = serde_json::to_string_pretty(&snapshot) {
             let tmp = path.with_extension("tmp");
             if std::fs::write(&tmp, text).is_ok() {
                 let _ = std::fs::rename(&tmp, &path);
@@ -563,11 +793,12 @@ impl AutoRepair {
         Ok(())
     }
 
-    fn has_pending_model_or_migration(&self) -> bool {
+    fn has_pending_non_explicit_migration(&self) -> bool {
         self.queue.items.iter().any(|item| {
             item.status == QueueStatus::Pending
+                && !item.requires_validation
                 && item.explicit_target().is_none()
-                && (item.kinds.model || item.kinds.migration)
+                && item.kinds.migration
         })
     }
 
@@ -575,7 +806,10 @@ impl AutoRepair {
         self.queue.retry_after_ms = 0;
         let mut cleared = 0;
         self.queue.items.retain_mut(|item| {
-            if item.status == QueueStatus::Pending && item.explicit_target().is_none() {
+            if item.status == QueueStatus::Pending
+                && !item.requires_validation
+                && item.explicit_target().is_none()
+            {
                 let touched =
                     item.kinds.model || item.kinds.migration || item.migration_from.is_some();
                 item.kinds.model = false;
@@ -635,6 +869,24 @@ impl AutoRepair {
             .map(|t| (t.thread_id.as_str(), t))
             .collect();
 
+        // 与前端一致的后端硬门禁：子代理与普通任务不得混入同一批更改提供商，
+        // 绕过 UI 直接调用也不能写队列；纯子代理批次仍需逐条副本验收后放行。
+        let mut has_subagent = false;
+        let mut has_non_subagent = false;
+        for raw_id in thread_ids {
+            let tid = raw_id.trim();
+            if let Some(task) = by_id.get(tid) {
+                if task.source == "subagent" {
+                    has_subagent = true;
+                } else {
+                    has_non_subagent = true;
+                }
+            }
+        }
+        if has_subagent && has_non_subagent {
+            return Err("子代理任务与普通任务不能混入同一批更改提供商，请分开提交".to_string());
+        }
+
         let mut seen = std::collections::HashSet::new();
         let mut enqueued = 0usize;
         let mut skipped = Vec::new();
@@ -680,6 +932,16 @@ impl AutoRepair {
                 });
                 continue;
             }
+            if self.queue.items.iter().any(|item| {
+                item.thread_id == tid && item.status == QueueStatus::Pending && item.kinds.cwd
+            }) {
+                skipped.push(ProviderChangeSkip {
+                    thread_id: tid.to_string(),
+                    title: task.title.clone(),
+                    reason: "请先完成或取消该任务的工作目录修复，再更改提供商".to_string(),
+                });
+                continue;
+            }
             let Some(src) = task
                 .model_provider
                 .as_deref()
@@ -714,11 +976,14 @@ impl AutoRepair {
                     migration_from: None,
                     target_provider: Some(tp.to_string()),
                     target_model: Some(tm.to_string()),
+                    target_cwd: None,
+                    requires_validation: task.source == "subagent",
                     automatic: false,
                     retry_after_ms: 0,
                     kinds: RepairKinds {
                         model: true,
                         migration: false,
+                        cwd: false,
                         roots: false,
                         lineage: false,
                         images: false,
@@ -757,11 +1022,14 @@ impl AutoRepair {
                 migration_from: Some(src.to_string()),
                 target_provider: Some(tp.to_string()),
                 target_model: Some(tm.to_string()),
+                target_cwd: None,
+                requires_validation: task.source == "subagent",
                 automatic: false,
                 retry_after_ms: 0,
                 kinds: RepairKinds {
                     model: false,
                     migration: true,
+                    cwd: false,
                     roots: false,
                     lineage: false,
                     images: false,
@@ -770,6 +1038,201 @@ impl AutoRepair {
             enqueued += 1;
         }
         self.save();
+        Ok(ProviderChangeReport { enqueued, skipped })
+    }
+
+    /// 副本验收通过后放行指定的待验收迁移项（只放行 Pending 且 requires_validation=true 的项）。
+    pub fn approve_subagent_migration(&mut self, thread_ids: &[String]) -> usize {
+        let wanted: HashSet<&str> = thread_ids
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if wanted.is_empty() {
+            return 0;
+        }
+        let mut approved = 0usize;
+        for item in self.queue.items.iter_mut() {
+            if item.requires_validation
+                && item.status == QueueStatus::Pending
+                && wanted.contains(item.thread_id.as_str())
+            {
+                item.requires_validation = false;
+                approved += 1;
+            }
+        }
+        if approved > 0 {
+            self.save();
+        }
+        approved
+    }
+
+    /// 按当前有效项目归属重投影历史记录（只改内存返回值，不写回历史文件）。
+    pub fn reproject_history(
+        codex_home: &Path,
+        mut records: Vec<RepairRecord>,
+    ) -> Vec<RepairRecord> {
+        let ownership: std::collections::HashMap<String, (Option<String>, Option<String>)> =
+            crate::task_center::list_tasks(
+                codex_home,
+                None,
+                &crate::task_center::TaskFilter {
+                    include_archived: true,
+                    include_guardian_review: true,
+                    ..Default::default()
+                },
+            )
+            .into_iter()
+            .map(|t| (t.thread_id, (t.project, t.project_source)))
+            .collect();
+        for record in records.iter_mut() {
+            if let Some((project, project_source)) = ownership.get(&record.thread_id) {
+                record.project = project.clone();
+                record.project_source = project_source.clone();
+            }
+        }
+        records
+    }
+
+    /// 独立「工作目录修复」入队：仅接受当前工作目录确实失效的任务。
+    /// 目标目录必须已经存在；不自动创建目录，也不把它并入更改提供商流程。
+    pub fn enqueue_cwd_repair(
+        &mut self,
+        codex_home: &Path,
+        thread_ids: &[String],
+        target_cwd: &str,
+    ) -> Result<ProviderChangeReport, String> {
+        let raw_target = target_cwd.trim();
+        if raw_target.is_empty() {
+            return Err("请选择要修复到的工作目录".to_string());
+        }
+        let target_path = Path::new(raw_target);
+        if !target_path.is_absolute()
+            || target_path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+            || crate::migration::is_network_path(target_path)
+        {
+            return Err("目标工作目录必须是本机绝对路径，且不能包含父级跳转或网络路径".to_string());
+        }
+        let canonical = target_path
+            .canonicalize()
+            .map_err(|_| "目标目录不存在或不可访问，请选择一个已有目录".to_string())?;
+        if !canonical.is_dir() || crate::migration::is_network_path(&canonical) {
+            return Err("目标路径不是有效的本机目录".to_string());
+        }
+        let clean_target = clean_path_string(&canonical);
+        if crate::migration::has_pending_migration(codex_home) {
+            return Err("发现未完成的迁移，请先核对相邻备份并恢复".to_string());
+        }
+
+        let inventory = crate::task_center::list_tasks(
+            codex_home,
+            None,
+            &crate::task_center::TaskFilter {
+                include_archived: true,
+                include_guardian_review: true,
+                ..Default::default()
+            },
+        );
+        let by_id: std::collections::HashMap<&str, &crate::task_center::TaskSummary> = inventory
+            .iter()
+            .map(|t| (t.thread_id.as_str(), t))
+            .collect();
+
+        let mut seen = std::collections::HashSet::new();
+        let mut enqueued = 0usize;
+        let mut skipped = Vec::new();
+        for raw_id in thread_ids {
+            let tid = raw_id.trim();
+            if tid.is_empty() || !seen.insert(tid.to_string()) {
+                continue;
+            }
+            let Some(task) = by_id.get(tid) else {
+                skipped.push(ProviderChangeSkip {
+                    thread_id: tid.to_string(),
+                    title: None,
+                    reason: "未找到该任务".to_string(),
+                });
+                continue;
+            };
+            if task.archived {
+                skipped.push(ProviderChangeSkip {
+                    thread_id: tid.to_string(),
+                    title: task.title.clone(),
+                    reason: "已归档任务不可修复工作目录，请先取消归档".to_string(),
+                });
+                continue;
+            }
+            if task.source == "guardian_review" {
+                skipped.push(ProviderChangeSkip {
+                    thread_id: tid.to_string(),
+                    title: task.title.clone(),
+                    reason: "自动审查任务不支持工作目录修复".to_string(),
+                });
+                continue;
+            }
+            if task.cwd_exists != Some(false) {
+                skipped.push(ProviderChangeSkip {
+                    thread_id: tid.to_string(),
+                    title: task.title.clone(),
+                    reason: "仅支持工作目录确实失效的任务".to_string(),
+                });
+                continue;
+            }
+            if self.queue.items.iter().any(|item| {
+                item.thread_id == tid
+                    && item.status == QueueStatus::Pending
+                    && (item.explicit_target().is_some() || item.kinds.migration)
+            }) {
+                skipped.push(ProviderChangeSkip {
+                    thread_id: tid.to_string(),
+                    title: task.title.clone(),
+                    reason: "该任务已有待执行的提供商/模型变更，请先完成或取消".to_string(),
+                });
+                continue;
+            }
+            if self.queue.items.iter().any(|item| {
+                item.thread_id == tid && item.status == QueueStatus::Pending && !item.kinds.cwd
+            }) {
+                skipped.push(ProviderChangeSkip {
+                    thread_id: tid.to_string(),
+                    title: task.title.clone(),
+                    reason: "该任务已有其他待执行修复，请先完成或取消".to_string(),
+                });
+                continue;
+            }
+
+            // 同一目录修复重复提交时只更新目标目录，不新增重复项。
+            self.queue.items.retain(|item| {
+                !(item.thread_id == tid && item.status == QueueStatus::Pending && item.kinds.cwd)
+            });
+            self.queue.items.push(QueueItem {
+                thread_id: tid.to_string(),
+                title: task.title.clone(),
+                project: task.project.clone(),
+                status: QueueStatus::Pending,
+                migration_from: None,
+                target_provider: None,
+                target_model: None,
+                target_cwd: Some(clean_target.clone()),
+                requires_validation: false,
+                automatic: false,
+                retry_after_ms: 0,
+                kinds: RepairKinds {
+                    model: false,
+                    migration: false,
+                    cwd: true,
+                    roots: false,
+                    lineage: false,
+                    images: false,
+                },
+            });
+            enqueued += 1;
+        }
+        if enqueued > 0 {
+            self.save();
+        }
         Ok(ProviderChangeReport { enqueued, skipped })
     }
 
@@ -851,6 +1314,16 @@ impl AutoRepair {
                 });
                 continue;
             }
+            if self.queue.items.iter().any(|item| {
+                item.thread_id == tid && item.status == QueueStatus::Pending && item.kinds.cwd
+            }) {
+                skipped.push(ProviderChangeSkip {
+                    thread_id: tid.to_string(),
+                    title: task.title.clone(),
+                    reason: "请先完成或取消该任务的工作目录修复".to_string(),
+                });
+                continue;
+            }
             if task.oversized_images == 0 {
                 skipped.push(ProviderChangeSkip {
                     thread_id: tid.to_string(),
@@ -879,11 +1352,14 @@ impl AutoRepair {
                     migration_from: None,
                     target_provider: None,
                     target_model: None,
+                    target_cwd: None,
+                    requires_validation: false,
                     automatic: false,
                     retry_after_ms: 0,
                     kinds: RepairKinds {
                         model: false,
                         migration: false,
+                        cwd: false,
                         roots: false,
                         lineage: false,
                         images: true,
@@ -896,6 +1372,102 @@ impl AutoRepair {
             self.save();
         }
         Ok(ProviderChangeReport { enqueued, skipped })
+    }
+
+    /// 按预览选择入队图片瘦身：后端重算默认并校验指纹与全部 imageId，任一不一致 fail closed 且不写队列。
+    /// 队列持久化最终选中的 slim 图片集合；无实际 slim 选择或已在队列时返回 enqueued=0 且不写队列。
+    pub fn enqueue_image_slim_selection(
+        &mut self,
+        codex_home: &Path,
+        thread_id: &str,
+        source_fingerprint: &str,
+        overrides: &[crate::image_slim::ImageSlimOverride],
+    ) -> Result<ProviderChangeReport, String> {
+        if crate::migration::has_pending_migration(codex_home) {
+            return Err("发现未完成的迁移，请先核对相邻备份并恢复".to_string());
+        }
+        let resolved = crate::image_slim::resolve_image_selection(
+            codex_home,
+            thread_id,
+            source_fingerprint,
+            overrides,
+        )?;
+        let tid = resolved.thread_id.clone();
+        let skipped_report = |reason: &str| ProviderChangeReport {
+            enqueued: 0,
+            skipped: vec![ProviderChangeSkip {
+                thread_id: tid.clone(),
+                title: resolved.title.clone(),
+                reason: reason.to_string(),
+            }],
+        };
+        if resolved.slim_image_ids.is_empty() {
+            return Ok(skipped_report("未选择需要瘦身的图片，未加入队列"));
+        }
+        if self.queue.items.iter().any(|item| {
+            item.thread_id == tid && item.status == QueueStatus::Pending && item.kinds.images
+        }) {
+            let same = self
+                .queue
+                .image_slim_selections
+                .get(&tid)
+                .is_some_and(|prev| {
+                    prev.slim_image_ids == resolved.slim_image_ids
+                        && prev.source_fingerprint == resolved.source_fingerprint
+                });
+            return Ok(skipped_report(if same {
+                "相同图片瘦身选择已在待执行队列中"
+            } else {
+                "该任务已有待执行的图片瘦身项，请先执行或取消后再提交"
+            }));
+        }
+        if self.queue.items.iter().any(|item| {
+            item.thread_id == tid
+                && item.status == QueueStatus::Pending
+                && (item.explicit_target().is_some() || item.kinds.migration)
+        }) {
+            return Ok(skipped_report(
+                "该任务已有待执行的提供商/模型变更，请先等待完成或取消",
+            ));
+        }
+        if self.queue.items.iter().any(|item| {
+            item.thread_id == tid && item.status == QueueStatus::Pending && item.kinds.cwd
+        }) {
+            return Ok(skipped_report("请先完成或取消该任务的工作目录修复"));
+        }
+        self.queue.items.push(QueueItem {
+            thread_id: tid.clone(),
+            title: resolved.title.clone(),
+            project: resolved.project.clone(),
+            status: QueueStatus::Pending,
+            migration_from: None,
+            target_provider: None,
+            target_model: None,
+            target_cwd: None,
+            requires_validation: false,
+            automatic: false,
+            retry_after_ms: 0,
+            kinds: RepairKinds {
+                model: false,
+                migration: false,
+                cwd: false,
+                roots: false,
+                lineage: false,
+                images: true,
+            },
+        });
+        self.queue.image_slim_selections.insert(
+            tid,
+            crate::image_slim::ImageSlimSelection {
+                source_fingerprint: resolved.source_fingerprint,
+                slim_image_ids: resolved.slim_image_ids,
+            },
+        );
+        self.save();
+        Ok(ProviderChangeReport {
+            enqueued: 1,
+            skipped: Vec::new(),
+        })
     }
 
     /// 修复页「修复所选」：仅处理独立修复项（同提供商模型不匹配、目录失效、血缘断链）。
@@ -938,6 +1510,7 @@ impl AutoRepair {
             // 内容形态问题只走请求出口实时改写；离线图片瘦身已拆为显式专项优化。
             let kinds = RepairKinds {
                 migration: false,
+                cwd: false,
                 model: target_compatible
                     && task.model_mismatch.is_some()
                     && task.provider_mismatch.is_none(),
@@ -946,6 +1519,13 @@ impl AutoRepair {
                 images: false,
             };
             if kinds.is_empty() {
+                continue;
+            }
+            if self.queue.items.iter().any(|item| {
+                item.thread_id == task.thread_id
+                    && item.status == QueueStatus::Pending
+                    && item.kinds.cwd
+            }) {
                 continue;
             }
             if let Some(existing) = self.queue.items.iter_mut().find(|i| {
@@ -970,6 +1550,8 @@ impl AutoRepair {
                     migration_from: None,
                     target_provider: None,
                     target_model: None,
+                    target_cwd: None,
+                    requires_validation: false,
                     automatic: false,
                     retry_after_ms: 0,
                     kinds,
@@ -990,12 +1572,36 @@ impl AutoRepair {
         self.queue.items.len() != before
     }
 
+    /// 官方删除成功的任务同步取消对应待执行项（含待副本验收项，但不放行它们）。
+    /// 失败 / 中止项保留 Pending；不触碰非 Pending 项、历史修复记录或剩余项的 `requires_validation`。
+    pub fn cancel_succeeded_deletes(
+        &mut self,
+        outcomes: &[crate::appserver::BatchItemOutcome],
+    ) -> usize {
+        let done_ids: std::collections::HashSet<String> = outcomes
+            .iter()
+            .filter(|o| o.status == crate::appserver::BatchItemStatus::Done)
+            .map(|o| crate::repair::parse_thread_id(&o.thread_id).to_ascii_lowercase())
+            .collect();
+        if done_ids.is_empty() {
+            return 0;
+        }
+        let before = self.queue.items.len();
+        self.queue.items.retain(|i| {
+            !(i.status == QueueStatus::Pending
+                && done_ids
+                    .contains(&crate::repair::parse_thread_id(&i.thread_id).to_ascii_lowercase()))
+        });
+        before - self.queue.items.len()
+    }
+
     /// 落盘前维持队列不变量：只留待执行项，已结算的（Done/Failed）移除。
     /// 结果在结算时已逐条写入修复历史（append_history），移除不丢信息。
     fn prune_and_save(&mut self) {
         self.queue
             .items
             .retain(|i| i.status == QueueStatus::Pending);
+        prune_image_selections(&mut self.queue);
         self.save();
     }
 
@@ -1067,7 +1673,7 @@ impl AutoRepair {
                 items,
             }
         };
-        if self.has_pending_model_or_migration()
+        if self.has_pending_non_explicit_migration()
             && !crate::config::is_provider_model_compatible(
                 &self.queue.target_provider,
                 &self.queue.target_model,
@@ -1075,7 +1681,19 @@ impl AutoRepair {
         {
             let provider = self.queue.target_provider.clone();
             let model = self.queue.target_model.clone();
-            self.clear_pending_model_and_migration();
+            self.queue.retry_after_ms = 0;
+            self.queue.items.retain_mut(|item| {
+                if item.status == QueueStatus::Pending
+                    && !item.requires_validation
+                    && item.explicit_target().is_none()
+                    && item.kinds.migration
+                {
+                    item.kinds.migration = false;
+                    item.migration_from = None;
+                    item.retry_after_ms = 0;
+                }
+                !item.kinds.is_empty()
+            });
             warn_provider_model_mismatch(&provider, &model);
             self.prune_and_save();
         }
@@ -1090,6 +1708,19 @@ impl AutoRepair {
         }
         let sessions = crate::codex_paths::sessions_dir(codex_home);
         let display = crate::model_repair::load_display_index(&sessions);
+        let current_ownership: std::collections::HashMap<String, (Option<String>, Option<String>)> =
+            crate::task_center::list_tasks(
+                codex_home,
+                None,
+                &crate::task_center::TaskFilter {
+                    include_archived: true,
+                    include_guardian_review: true,
+                    ..Default::default()
+                },
+            )
+            .into_iter()
+            .map(|t| (t.thread_id, (t.project, t.project_source)))
+            .collect();
         let mut client: Option<AppServerClient> = None;
         let active_child_pid = std::sync::atomic::AtomicU32::new(0);
         let mut spawn_error = None;
@@ -1099,6 +1730,7 @@ impl AutoRepair {
         for i in 0..self.queue.items.len() {
             if self.queue.items[i].status != QueueStatus::Pending
                 || self.queue.items[i].retry_after_ms > batch_time
+                || self.queue.items[i].requires_validation
             {
                 continue;
             }
@@ -1207,6 +1839,51 @@ impl AutoRepair {
                     }
                 }
             }
+            let mut skipped = false;
+            if kinds.cwd && errors.is_empty() {
+                let target = self.queue.items[i].target_cwd.clone().unwrap_or_default();
+                if target.trim().is_empty() {
+                    errors.push("工作目录修复缺少目标目录".to_string());
+                }
+                let target_path = PathBuf::from(&target);
+                if target.trim().is_empty() {
+                    // 错误已在上方记录。
+                } else if !target_path.is_dir() {
+                    errors.push("目标工作目录已失效，请重新选择".to_string());
+                } else {
+                    let fast_guard = || {
+                        !is_external_codex_running(&active_child_pid, &running)
+                            && target_path.is_dir()
+                    };
+                    let mut runner = CwdRepairRunner {
+                        codex_home,
+                        codex_exe,
+                        work_cwd,
+                        client: &mut client,
+                        spawn_error: &mut spawn_error,
+                        active_child_pid: &active_child_pid,
+                        batch_snapshot: &mut batch_snapshot,
+                        snapshot_attempted: &mut snapshot_attempted,
+                    };
+                    let step = runner.dispatch(&thread_id, &target_path, &fast_guard);
+                    match step {
+                        ModelRepairStep::Done(msgs) => details.extend(msgs),
+                        ModelRepairStep::Skipped(msg) => {
+                            skipped = true;
+                            details.push(msg);
+                        }
+                        ModelRepairStep::RetryLater => {
+                            self.queue.items[i].retry_after_ms = now_ms() + 30_000;
+                            continue;
+                        }
+                        ModelRepairStep::Abort => {
+                            self.prune_and_save();
+                            return make_summary(&self.queue, counts, items, true);
+                        }
+                        ModelRepairStep::Failed(msg) => errors.push(msg),
+                    }
+                }
+            }
             if kinds.roots
                 && errors.is_empty()
                 && kinds.migration
@@ -1235,6 +1912,7 @@ impl AutoRepair {
                     &mut details,
                     &mut errors,
                     "",
+                    self.queue.image_slim_selections.get(&thread_id),
                 );
             } else if kinds.lineage && errors.is_empty() {
                 let roots = crate::codex_paths::all_sessions_dirs(codex_home);
@@ -1262,123 +1940,127 @@ impl AutoRepair {
                     );
                 }
             }
-            let mut skipped = false;
             if kinds.model && !kinds.migration && errors.is_empty() {
-                let (target_provider, target, is_explicit) =
+                let (requested_provider, target, is_explicit) =
                     resolve_effective_model_target(&self.queue.items[i], &self.queue);
-                let conflict = crate::model_repair::thread_provider_mismatch(
-                    &sessions,
-                    &thread_id,
-                    &target_provider,
-                );
-                if conflict.is_some() {
-                    skipped = true;
-                    details.push("模型：提供商不一致，需要单独迁移。未切换模型".into());
+                let target_info_opt: Option<ModelInfo> = if is_explicit
+                    && !crate::config::is_provider_model_compatible(&requested_provider, &target)
+                {
+                    errors.push(format!(
+                        "目标模型 {target} 与目标提供商 {requested_provider} 不兼容"
+                    ));
+                    None
                 } else {
-                    let target_info_opt = if is_explicit {
-                        if !crate::config::is_provider_model_compatible(&target_provider, &target) {
-                            errors.push(format!(
-                                "目标模型 {target} 与目标提供商 {target_provider} 不兼容"
-                            ));
+                    match crate::model_repair::thread_current_provider(&sessions, &thread_id) {
+                        None => {
+                            skipped = true;
+                            details.push("模型：无法确认任务当前提供商，未切换模型".into());
                             None
-                        } else {
-                            Some(ModelInfo {
-                                default_provider: target_provider.clone(),
-                                default_model: target.clone(),
-                                available_models: [target.clone()].into_iter().collect(),
-                            })
                         }
-                    } else {
-                        let loaded = ModelInfo::load(codex_home);
-                        if !loaded.as_ref().is_some_and(|info| {
-                            self.queue.matches_target(info)
-                                && crate::config::is_provider_model_compatible(
-                                    &info.default_provider,
-                                    &info.default_model,
-                                )
-                        }) {
-                            if let Some(info) = loaded.as_ref() {
-                                if !crate::config::is_provider_model_compatible(
-                                    &info.default_provider,
-                                    &info.default_model,
-                                ) {
-                                    self.clear_pending_model_and_migration();
-                                    warn_provider_model_mismatch(
-                                        &info.default_provider,
-                                        &info.default_model,
+                        Some(tp)
+                            if crate::model_repair::thread_provider_mismatch(
+                                &sessions, &thread_id, &tp,
+                            )
+                            .is_some() =>
+                        {
+                            skipped = true;
+                            details.push("模型：任务提供商索引与权威记录不一致，未切换模型".into());
+                            None
+                        }
+                        Some(tp) => {
+                            if is_explicit && requested_provider != tp {
+                                skipped = true;
+                                details.push(
+                                    "模型：目标提供商与任务当前提供商不同，需通过更改提供商迁移。未切换模型"
+                                        .into(),
+                                );
+                                None
+                            } else if !crate::config::is_provider_model_compatible(&tp, &target) {
+                                skipped = true;
+                                details.push(
+                                    "模型：目标模型与任务当前提供商不兼容，未切换模型".into(),
+                                );
+                                None
+                            } else if is_explicit {
+                                Some(ModelInfo {
+                                    default_provider: tp.clone(),
+                                    default_model: target.clone(),
+                                    available_models: [target.clone()].into_iter().collect(),
+                                })
+                            } else {
+                                let available = task_provider_available_models(codex_home, &tp);
+                                if available.contains(&target) {
+                                    Some(ModelInfo {
+                                        default_provider: tp.clone(),
+                                        default_model: target.clone(),
+                                        available_models: available,
+                                    })
+                                } else {
+                                    skipped = true;
+                                    details.push(
+                                        "模型：目标模型不在任务当前提供商的可用目录中，未切换模型"
+                                            .into(),
                                     );
+                                    None
                                 }
                             }
-                            self.prune_and_save();
-                            return make_summary(&self.queue, counts, items, true);
                         }
-                        loaded
+                    }
+                };
+                if let Some(target_info) = target_info_opt {
+                    let task_provider = target_info.default_provider.clone();
+                    let target_still_allowed = || {
+                        crate::config::is_provider_model_compatible(&task_provider, &target)
+                            && (is_explicit
+                                || task_provider_available_models(codex_home, &task_provider)
+                                    .contains(&target))
                     };
-                    if let Some(target_info) = target_info_opt {
-                        if client.is_none() && spawn_error.is_none() {
-                            match codex_exe
-                                .ok_or_else(|| "找不到 Codex app-server".to_owned())
-                                .and_then(|exe| AppServerClient::spawn(exe, work_cwd))
-                            {
-                                Ok(c) => {
-                                    active_child_pid
-                                        .store(c.pid(), std::sync::atomic::Ordering::Release);
-                                    client = Some(c);
-                                }
-                                Err(e) => spawn_error = Some(e),
-                            }
+                    // 每项使用按任务 provider 配置的独立 app-server，项结束即释放；先关闭 cwd 遗留 client，
+                    // 保证同一时刻最多只有一个代理拉起的 app-server 子进程供 active_child_pid 排除。
+                    client = None;
+                    let mut model_client = None;
+                    let mut model_spawn_error = None;
+                    match codex_exe
+                        .ok_or_else(|| "找不到 Codex app-server".to_owned())
+                        .and_then(|exe| {
+                            AppServerClient::spawn_for_provider(
+                                exe,
+                                work_cwd,
+                                &[("CODEX_HOME".to_string(), clean_path_string(codex_home))],
+                                &task_provider,
+                            )
+                        }) {
+                        Ok(c) => {
+                            active_child_pid.store(c.pid(), std::sync::atomic::Ordering::Release);
+                            model_client = Some(c);
                         }
-                        if client.is_some() {
-                            let target_still_valid = if is_explicit {
-                                crate::config::is_provider_model_compatible(
-                                    &target_provider,
-                                    &target,
-                                )
-                            } else {
-                                // 配置写入、扫描及子进程初始化之间都可能再次切换目标。
-                                ModelInfo::load(codex_home).is_some_and(|info| {
-                                    self.queue.matches_target(&info)
-                                        && crate::config::is_provider_model_compatible(
-                                            &info.default_provider,
-                                            &info.default_model,
-                                        )
-                                })
-                            };
-                            if !target_still_valid
-                                || is_external_codex_running(&active_child_pid, &running)
-                            {
-                                self.prune_and_save();
-                                return make_summary(&self.queue, counts, items, true);
-                            }
-                        }
+                        Err(e) => model_spawn_error = Some(e),
+                    }
+                    if is_external_codex_running(&active_child_pid, &running) {
+                        self.prune_and_save();
+                        return make_summary(&self.queue, counts, items, true);
+                    }
+                    if !target_still_allowed() {
+                        skipped = true;
+                        details.push(
+                            "模型：目标模型已不在任务当前提供商的可用目录中，未切换模型".into(),
+                        );
+                    } else {
                         let fast_guard = || {
-                            if is_external_codex_running(&active_child_pid, &running) {
-                                return false;
-                            }
-                            if is_explicit {
-                                crate::config::is_provider_model_compatible(
-                                    &target_provider,
-                                    &target,
-                                )
-                            } else {
-                                ModelInfo::load(codex_home).is_some_and(|info| {
-                                    self.queue.matches_target(&info)
-                                        && crate::config::is_provider_model_compatible(
-                                            &info.default_provider,
-                                            &info.default_model,
-                                        )
-                                })
-                            }
+                            !is_external_codex_running(&active_child_pid, &running)
+                                && target_still_allowed()
                         };
                         let step = dispatch_same_provider_model_repair(
                             &target,
                             || {
-                                if let Some(c) = client.as_mut() {
+                                if let Some(c) = model_client.as_mut() {
                                     let started = std::time::Instant::now();
+                                    // 进程已通过 -c 固定任务 provider，同时传 Some(task_provider) 让
+                                    // resume_with_overrides 复核官方返回的 modelProvider 未被改变。
                                     let res = c.resume_with_overrides(
                                         &thread_id,
                                         Some(&target),
-                                        Some(&target_provider),
+                                        Some(&task_provider),
                                         None,
                                     );
                                     log::info!(
@@ -1387,7 +2069,7 @@ impl AutoRepair {
                                     );
                                     Ok(res)
                                 } else {
-                                    Err(spawn_error
+                                    Err(model_spawn_error
                                         .clone()
                                         .unwrap_or_else(|| "找不到 Codex app-server".to_owned()))
                                 }
@@ -1442,6 +2124,22 @@ impl AutoRepair {
                 }
             }
 
+            if !errors.is_empty() {
+                log::warn!(
+                    "修复项失败 thread_id={} reason={}",
+                    thread_id,
+                    crate::server::redact_secret_like_tokens(&errors.join("；"))
+                );
+            } else if skipped {
+                log::info!(
+                    "修复项跳过 thread_id={} reason={}",
+                    thread_id,
+                    details
+                        .first()
+                        .map(|d| crate::server::redact_secret_like_tokens(d))
+                        .unwrap_or_else(|| "skipped".to_string())
+                );
+            }
             let outcome = if !errors.is_empty() {
                 let message = errors.join("；");
                 details.push(format!("错误：{message}"));
@@ -1460,17 +2158,23 @@ impl AutoRepair {
                 .get(&thread_id)
                 .cloned()
                 .or_else(|| self.queue.items[i].title.clone());
-            let display_project = display
-                .projects
-                .get(&thread_id)
-                .cloned()
-                .or_else(|| self.queue.items[i].project.clone());
+            let current_owner = current_ownership.get(&thread_id);
+            let display_project = current_owner.map(|m| m.0.clone()).unwrap_or_else(|| {
+                display
+                    .projects
+                    .get(&thread_id)
+                    .cloned()
+                    .or_else(|| self.queue.items[i].project.clone())
+            });
+            let display_project_source = current_owner.and_then(|m| m.1.clone());
             let elapsed_ms = started_item.elapsed().as_millis() as u64;
             let batch_details = details.iter().map(|d| sanitize_batch_detail(d)).collect();
             self.append_history(&RepairRecord {
                 thread_id: thread_id.clone(),
                 title: display_title.clone(),
                 project: display_project.clone(),
+                project_source: display_project_source,
+                target_cwd: self.queue.items[i].target_cwd.clone(),
                 kinds: self.queue.items[i].kinds,
                 outcome: outcome.record(&mut counts).into(),
                 details,
@@ -1499,6 +2203,18 @@ fn warn_provider_model_mismatch(provider: &str, model: &str) {
     log::warn!(
         "默认模型与当前提供商不匹配，跳过入队与执行 provider={safe_provider} model={safe_model}"
     );
+}
+
+fn clean_path_string(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        raw.into_owned()
+    }
 }
 
 fn now_ms() -> u64 {
@@ -1614,68 +2330,79 @@ mod tests {
     use super::*;
 
     #[test]
-    fn execute_clears_dirty_mismatched_model_and_migration_without_repairing() {
+    fn cwd_runner_falls_back_to_fast_path_when_app_server_missing() {
+        let _serial = crate::MIGRATION_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
-        let codex_home = dir.path().join("codex");
-        std::fs::create_dir_all(codex_home.join("sessions")).unwrap();
-        std::fs::write(
-            codex_home.join("config.toml"),
-            "model_provider = \"openai\"\nmodel = \"hcy-demo/m-1\"\n",
+        let home = dir.path().join("codex-home");
+        let sessions = home.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let tid = uuid::Uuid::new_v4().to_string();
+        let shard = sessions.join(format!("rollout-{tid}.jsonl"));
+        let target_dir = dir.path().join("new-cwd");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let old_cwd = dir.path().join("gone-cwd");
+        let settings = serde_json::json!({
+            "model":"m1", "model_provider_id":"openai", "cwd":old_cwd,
+            "approval_policy":"never", "approvals_reviewer":"user",
+            "permission_profile":{"type":"disabled"},
+            "collaboration_mode":{"mode":"default","settings":{"model":"m1"}}
+        });
+        let body = format!(
+            "{}\n{}\n",
+            serde_json::json!({"type":"session_meta","ordinal":1,"timestamp":"2026-01-01T00:00:00Z","payload":{"id":tid,"model_provider":"openai","cwd":old_cwd}}),
+            serde_json::json!({"type":"event_msg","ordinal":2,"timestamp":"2026-01-01T00:00:01Z","payload":{"type":"thread_settings_applied","thread_id":tid,"thread_settings":settings}})
+        );
+        std::fs::write(&shard, body.as_bytes()).unwrap();
+        let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, model_provider TEXT,
+                model TEXT, cwd TEXT, reasoning_effort TEXT, project_id TEXT, thread_source TEXT, archived INTEGER);",
         )
         .unwrap();
+        db.execute(
+            "INSERT INTO threads VALUES (?1, ?2, 'openai', 'm1', ?3, 'low', NULL, 'user', 0)",
+            rusqlite::params![tid, shard.to_str().unwrap(), old_cwd.to_str().unwrap()],
+        )
+        .unwrap();
+        drop(db);
 
-        let mut ar = AutoRepair::load(dir.path());
-        ar.queue.target_provider = "openai".to_string();
-        ar.queue.target_model = "hcy-demo/m-1".to_string();
-        ar.queue.items = vec![
-            QueueItem {
-                thread_id: "t-dirty-model".to_string(),
-                title: None,
-                project: None,
-                status: QueueStatus::Pending,
-                migration_from: None,
-                target_provider: None,
-                target_model: None,
-                automatic: true,
-                retry_after_ms: 0,
-                kinds: RepairKinds::model_only(),
-            },
-            QueueItem {
-                thread_id: "t-dirty-migration".to_string(),
-                title: None,
-                project: None,
-                status: QueueStatus::Pending,
-                migration_from: Some("custom".to_string()),
-                target_provider: None,
-                target_model: None,
-                automatic: true,
-                retry_after_ms: 0,
-                kinds: RepairKinds {
-                    model: false,
-                    migration: true,
-                    roots: false,
-                    lineage: false,
-                    images: false,
-                },
-            },
-        ];
-
-        let mut progressed = 0usize;
-        let counts = ar.execute_with_probe(
-            None,
-            dir.path(),
-            &codex_home,
-            &mut |_, _, _, _, _| progressed += 1,
-            |_| false,
+        let pid = std::sync::atomic::AtomicU32::new(0);
+        let mut client = None;
+        let mut spawn_error = None;
+        let mut batch_snapshot = None;
+        let mut snapshot_attempted = false;
+        let mut runner = CwdRepairRunner {
+            codex_home: &home,
+            codex_exe: None,
+            work_cwd: dir.path(),
+            client: &mut client,
+            spawn_error: &mut spawn_error,
+            active_child_pid: &pid,
+            batch_snapshot: &mut batch_snapshot,
+            snapshot_attempted: &mut snapshot_attempted,
+        };
+        let step = runner.dispatch(&tid, &target_dir, &|| true);
+        assert!(
+            matches!(step, ModelRepairStep::Done(_)),
+            "app-server 不可用时必须回退快路径"
         );
-        assert_eq!(counts, RepairCounts::default());
-        assert_eq!(progressed, 0);
-        assert!(ar.queue.items.is_empty(), "脏模型与迁移项必须被清空");
-        assert!(AutoRepair::load_history(dir.path()).is_empty());
-        let saved: AutoRepairQueue =
-            serde_json::from_str(&std::fs::read_to_string(dir.path().join(QUEUE_FILE)).unwrap())
-                .unwrap();
-        assert!(saved.items.is_empty());
+        let content = String::from_utf8(std::fs::read(&shard).unwrap()).unwrap();
+        assert!(content.starts_with(&body), "历史前缀逐字节不变");
+        assert_eq!(
+            crate::model_repair::thread_cwd(&sessions, &tid).as_deref(),
+            Some(target_dir.as_path())
+        );
+
+        // 目标目录不存在时拒绝修改且文件不变。
+        let before_bad = std::fs::read(&shard).unwrap();
+        let step_bad = runner.dispatch(&tid, &dir.path().join("missing-target"), &|| true);
+        assert!(matches!(
+            step_bad,
+            ModelRepairStep::Failed(_) | ModelRepairStep::Skipped(_)
+        ));
+        assert_eq!(std::fs::read(&shard).unwrap(), before_bad);
     }
 
     #[test]
@@ -1694,8 +2421,12 @@ mod tests {
             thread_id: "manual-roots-task".to_string(),
             title: Some("手动任务".to_string()),
             project: Some("demo".to_string()),
+            project_source: None,
+            parent_thread_id: None,
+            cwd_exists: None,
             model_mismatch: None,
             provider_mismatch: None,
+            provider_issue_kind: None,
             can_migrate: false,
             archived: false,
             stale_roots: vec![crate::roots_repair::StaleRoot {
@@ -1787,6 +2518,32 @@ mod tests {
             );
             assert!(!fast_called, "must not fall back on server error: {err}");
             assert_eq!(step, expected);
+        }
+    }
+
+    #[test]
+    fn v2_subagent_non_resumable_rejection_skips_and_preserves_original() {
+        for msg in [
+            "cannot resume an unloaded multi-agent v2 sub-agent through its parent; resume the parent first",
+            "direct app-server input is not allowed for multi-agent v2 sub-agents",
+        ] {
+            assert!(resume_skip_reason(msg).is_some(), "必须识别不可续跑原因: {msg}");
+            let mut fast_called = false;
+            let step = dispatch_same_provider_model_repair(
+                "target-model",
+                || Ok(Err(msg.to_string())),
+                || {
+                    fast_called = true;
+                    Ok(crate::migration::FastRepairOutcome::Done(vec!["fast".into()]))
+                },
+                || true,
+                || false,
+            );
+            assert!(!fast_called, "遇到 Codex v2 不可续跑拒绝时不得快路径写入原任务");
+            assert!(
+                matches!(step, ModelRepairStep::Skipped(ref reason) if reason.contains("Codex v2 子代理不支持独立恢复续跑") && reason.contains("已保留原任务")),
+                "必须跳过并给出不可续跑原因，实际：{step:?}"
+            );
         }
     }
 
@@ -1944,7 +2701,7 @@ mod tests {
         assert_eq!(eff_m, "hcy-demo/m2");
 
         // 顶部兼容性清理不得误清显式目标项。
-        assert!(!ar.has_pending_model_or_migration());
+        assert!(!ar.has_pending_non_explicit_migration());
         ar.queue.target_provider = "halcyon".to_string();
         ar.queue.target_model = "incompatible-model".to_string();
         ar.clear_pending_model_and_migration();
@@ -1994,10 +2751,13 @@ mod tests {
                 migration_from: None,
                 target_provider: Some("halcyon".to_string()),
                 target_model: Some("hcy-demo/m2".to_string()),
+                target_cwd: None,
+                requires_validation: false,
                 automatic: false,
                 retry_after_ms: 0,
                 kinds: RepairKinds::model_only(),
             }],
+            image_slim_selections: Default::default(),
         };
         let (eff_p, eff_m, is_explicit) = resolve_effective_model_target(&queue.items[0], &queue);
         assert!(is_explicit);
@@ -2048,11 +2808,14 @@ mod tests {
                 migration_from: None,
                 target_provider: None,
                 target_model: None,
+                target_cwd: None,
+                requires_validation: false,
                 automatic: false,
                 retry_after_ms: 0,
                 kinds: RepairKinds {
                     model: false,
                     migration: false,
+                    cwd: false,
                     roots: true,
                     lineage: false,
                     images: false,
@@ -2066,6 +2829,8 @@ mod tests {
                 migration_from: None,
                 target_provider: Some("openai".to_string()),
                 target_model: Some("hcy-bad/model".to_string()),
+                target_cwd: None,
+                requires_validation: false,
                 automatic: false,
                 retry_after_ms: 0,
                 kinds: RepairKinds::model_only(),
@@ -2106,6 +2871,8 @@ mod tests {
             migration_from: None,
             target_provider: tp.map(str::to_string),
             target_model: tm.map(str::to_string),
+            target_cwd: None,
+            requires_validation: false,
             automatic: false,
             retry_after_ms: 0,
             kinds: RepairKinds::model_only(),
@@ -2169,6 +2936,8 @@ mod tests {
             migration_from: None,
             target_provider: None,
             target_model: None,
+            target_cwd: None,
+            requires_validation: false,
             automatic: false,
             retry_after_ms: 0,
             kinds: RepairKinds::model_only(),
@@ -2196,8 +2965,12 @@ mod tests {
                 thread_id: tid.to_string(),
                 title: None,
                 project: None,
+                project_source: None,
+                parent_thread_id: None,
+                cwd_exists: None,
                 model_mismatch: Some("hcy-demo/m1".to_string()),
                 provider_mismatch: Some("halcyon".to_string()),
+                provider_issue_kind: None,
                 can_migrate: true,
                 archived: false,
                 stale_roots: vec![crate::roots_repair::StaleRoot {
@@ -2289,6 +3062,8 @@ mod tests {
             migration_from: None,
             target_provider: Some("halcyon".to_string()),
             target_model: Some("hcy-demo/m1".to_string()),
+            target_cwd: None,
+            requires_validation: false,
             automatic: false,
             retry_after_ms: 0,
             kinds: RepairKinds::model_only(),
@@ -2355,7 +3130,7 @@ mod tests {
         .unwrap();
         let mut details = Vec::new();
         let mut errors = Vec::new();
-        run_image_slim_pipeline(home, tid, true, &mut details, &mut errors, "");
+        run_image_slim_pipeline(home, tid, true, &mut details, &mut errors, "", None);
         assert!(errors.is_empty());
         let proj_backups_0 = std::fs::read_dir(home)
             .unwrap()
@@ -2389,7 +3164,7 @@ mod tests {
 
         details.clear();
         errors.clear();
-        run_image_slim_pipeline(home, tid, true, &mut details, &mut errors, "");
+        run_image_slim_pipeline(home, tid, true, &mut details, &mut errors, "", None);
         assert!(errors.is_empty(), "unexpected errors: {errors:?}");
         let proj_backups_1 = std::fs::read_dir(home)
             .unwrap()
@@ -2405,5 +3180,775 @@ mod tests {
             1,
             "血缘回填只应记录一次"
         );
+    }
+
+    struct ModelProviderFixture {
+        _dir: tempfile::TempDir,
+        home: PathBuf,
+        data_dir: PathBuf,
+        work: PathBuf,
+        tid: String,
+        shard: PathBuf,
+    }
+
+    fn setup_model_provider_fixture(
+        global_provider: &str,
+        global_model: &str,
+        catalog_slugs: &[&str],
+        task_provider: &str,
+        task_model: &str,
+    ) -> ModelProviderFixture {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("codex");
+        let data_dir = dir.path().join("data");
+        let work = dir.path().join("ws");
+        std::fs::create_dir_all(home.join("sessions")).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let catalog: Vec<serde_json::Value> = catalog_slugs
+            .iter()
+            .map(|s| serde_json::json!({ "slug": s }))
+            .collect();
+        std::fs::write(
+            home.join("catalog.json"),
+            serde_json::json!({ "models": catalog }).to_string(),
+        )
+        .unwrap();
+        let hcy_catalog: Vec<serde_json::Value> = catalog_slugs
+            .iter()
+            .filter(|s| s.starts_with("hcy-"))
+            .map(|s| serde_json::json!({ "slug": s }))
+            .collect();
+        std::fs::write(
+            home.join(crate::codex_integration::HALCYON_CATALOG_FILENAME),
+            serde_json::json!({ "models": hcy_catalog }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                "model_provider = \"{global_provider}\"\nmodel = \"{global_model}\"\nmodel_catalog_json = \"catalog.json\"\nmodel_reasoning_effort = \"low\"\n\n[model_providers.halcyon]\nname = \"Halcyon\"\nbase_url = \"http://127.0.0.1:8788/v1\"\n"
+            ),
+        )
+        .unwrap();
+        let tid = uuid::Uuid::new_v4().to_string();
+        let shard = home
+            .join("sessions")
+            .join(format!("rollout-2026-01-01T00-00-00-{tid}.jsonl"));
+        let settings = serde_json::json!({
+            "model": task_model, "model_provider_id": task_provider, "cwd": work,
+            "reasoning_effort": "low",
+            "approval_policy": "never", "approvals_reviewer": "user",
+            "permission_profile": {"type": "disabled"},
+            "collaboration_mode": {"mode": "default", "settings": {"model": task_model, "reasoning_effort": "low"}}
+        });
+        let lines = [
+            serde_json::json!({
+                "timestamp": "2026-01-01T00:00:00Z", "ordinal": 1, "type": "session_meta",
+                "payload": {"id": tid, "session_id": tid, "model_provider": task_provider, "cwd": work, "timestamp": "2026-01-01T00:00:00Z", "source": "vscode", "thread_source": "user"}
+            }),
+            serde_json::json!({
+                "timestamp": "2026-01-01T00:00:02Z", "ordinal": 2, "type": "event_msg",
+                "payload": {"type": "thread_settings_applied", "thread_id": tid, "thread_settings": settings}
+            }),
+        ];
+        let body: String = lines
+            .iter()
+            .map(|l| format!("{}\n", serde_json::to_string(l).unwrap()))
+            .collect();
+        std::fs::write(&shard, body).unwrap();
+        let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY, title TEXT, name TEXT, project_id TEXT, cwd TEXT,
+                model_provider TEXT, model TEXT, reasoning_effort TEXT, thread_source TEXT,
+                archived INTEGER, created_at INTEGER, updated_at INTEGER, rollout_path TEXT,
+                source TEXT, attached_thread_parent_id TEXT
+            );",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO threads (id, title, cwd, model_provider, model, reasoning_effort, thread_source, archived, created_at, updated_at, rollout_path, source) VALUES (?1, 't', ?2, ?3, ?4, 'low', 'user', 0, 1, 2, ?5, 'vscode')",
+            rusqlite::params![
+                tid,
+                work.to_string_lossy().as_ref(),
+                task_provider,
+                task_model,
+                shard.to_string_lossy().as_ref()
+            ],
+        )
+        .unwrap();
+        drop(db);
+        ModelProviderFixture {
+            _dir: dir,
+            home,
+            data_dir,
+            work,
+            tid,
+            shard,
+        }
+    }
+
+    fn fixture_db_model(f: &ModelProviderFixture) -> (String, String) {
+        let db = rusqlite::Connection::open(f.home.join("state_5.sqlite")).unwrap();
+        db.query_row(
+            "SELECT model_provider, model FROM threads WHERE id = ?1",
+            [&f.tid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    fn queue_model_item(ar: &mut AutoRepair, tid: &str, explicit: Option<(&str, &str)>) {
+        ar.queue.items.push(QueueItem {
+            thread_id: tid.to_string(),
+            title: None,
+            project: None,
+            status: QueueStatus::Pending,
+            migration_from: None,
+            target_provider: explicit.map(|(p, _)| p.to_string()),
+            target_model: explicit.map(|(_, m)| m.to_string()),
+            target_cwd: None,
+            requires_validation: false,
+            automatic: false,
+            retry_after_ms: 0,
+            kinds: RepairKinds::model_only(),
+        });
+    }
+
+    #[test]
+    fn non_explicit_model_repair_uses_task_provider_not_global_openai_provider() {
+        let _serial = crate::MIGRATION_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let f = setup_model_provider_fixture(
+            "openai",
+            "gpt-5",
+            &["hcy-kimi/k3.2-flash", "gpt-5"],
+            "halcyon",
+            "hcy-kimi2/k3.2-flash",
+        );
+        let mut ar = AutoRepair::load(&f.data_dir);
+        ar.queue.target_provider = "openai".to_string();
+        ar.queue.target_model = "hcy-kimi/k3.2-flash".to_string();
+        queue_model_item(&mut ar, &f.tid, None);
+        let summary =
+            ar.execute_with_probe_summary(None, &f.work, &f.home, &mut |_, _, _, _, _| {}, |_| {
+                false
+            });
+        assert_eq!(summary.done, 1, "summary={summary:?}");
+        assert_eq!(summary.failed, 0, "summary={summary:?}");
+        assert_eq!(
+            fixture_db_model(&f),
+            ("halcyon".to_string(), "hcy-kimi/k3.2-flash".to_string())
+        );
+        let authority =
+            crate::model_repair::read_thread_authority(&f.shard, &f.tid).expect("authority");
+        assert_eq!(authority.provider.as_deref(), Some("halcyon"));
+        assert_eq!(authority.model.as_deref(), Some("hcy-kimi/k3.2-flash"));
+        assert!(!crate::migration::has_pending_migration(&f.home));
+    }
+
+    #[test]
+    fn non_explicit_model_repair_not_aborted_by_global_provider_model_mismatch() {
+        let _serial = crate::MIGRATION_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let f = setup_model_provider_fixture(
+            "openai",
+            "hcy-kimi2/k3.1-pro-highspeed",
+            &[
+                "hcy-kimi/k3.2-flash",
+                "hcy-kimi2/k3.1-pro-highspeed",
+                "gpt-5",
+            ],
+            "halcyon",
+            "hcy-kimi2/k3.2-flash",
+        );
+        let mut ar = AutoRepair::load(&f.data_dir);
+        ar.queue.target_provider = "halcyon".to_string();
+        ar.queue.target_model = "hcy-kimi/k3.2-flash".to_string();
+        queue_model_item(&mut ar, &f.tid, None);
+        let summary =
+            ar.execute_with_probe_summary(None, &f.work, &f.home, &mut |_, _, _, _, _| {}, |_| {
+                false
+            });
+        assert!(!summary.paused, "不应中止非显式模型队列: {summary:?}");
+        assert_eq!(summary.done, 1, "summary={summary:?}");
+        assert_eq!(
+            fixture_db_model(&f),
+            ("halcyon".to_string(), "hcy-kimi/k3.2-flash".to_string())
+        );
+    }
+
+    #[test]
+    fn explicit_same_provider_model_repair_keeps_halcyon_under_both_global_configs() {
+        let _serial = crate::MIGRATION_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (gp, gm) in [
+            ("openai", "gpt-5"),
+            ("openai", "hcy-kimi2/k3.1-pro-highspeed"),
+        ] {
+            let f = setup_model_provider_fixture(
+                gp,
+                gm,
+                &["hcy-kimi/k3.2-flash", "gpt-5"],
+                "halcyon",
+                "hcy-kimi2/k3.2-flash",
+            );
+            let prefix = std::fs::read(&f.shard).unwrap();
+            let mut ar = AutoRepair::load(&f.data_dir);
+            queue_model_item(&mut ar, &f.tid, Some(("halcyon", "hcy-kimi/k3.2-flash")));
+            let summary = ar.execute_with_probe_summary(
+                None,
+                &f.work,
+                &f.home,
+                &mut |_, _, _, _, _| {},
+                |_| false,
+            );
+            assert_eq!(summary.done, 1, "gp={gp} gm={gm} summary={summary:?}");
+            assert_eq!(
+                fixture_db_model(&f),
+                ("halcyon".to_string(), "hcy-kimi/k3.2-flash".to_string())
+            );
+            let after = std::fs::read(&f.shard).unwrap();
+            assert!(after.starts_with(&prefix), "原始前缀必须逐字节保留");
+            assert!(!crate::migration::has_pending_migration(&f.home));
+        }
+    }
+
+    #[test]
+    fn model_only_explicit_cross_provider_does_not_change_provider() {
+        let _serial = crate::MIGRATION_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let f = setup_model_provider_fixture(
+            "openai",
+            "gpt-5",
+            &["hcy-kimi/k3.2-flash", "gpt-5"],
+            "halcyon",
+            "hcy-kimi2/k3.2-flash",
+        );
+        let before = std::fs::read(&f.shard).unwrap();
+        let mut ar = AutoRepair::load(&f.data_dir);
+        queue_model_item(&mut ar, &f.tid, Some(("openai", "gpt-5")));
+        let summary =
+            ar.execute_with_probe_summary(None, &f.work, &f.home, &mut |_, _, _, _, _| {}, |_| {
+                false
+            });
+        assert_eq!(summary.done, 0);
+        assert_eq!(summary.failed, 0);
+        assert_eq!(
+            summary.skipped, 1,
+            "跨 provider 的 model-only 项必须跳过: {summary:?}"
+        );
+        assert_eq!(
+            fixture_db_model(&f),
+            ("halcyon".to_string(), "hcy-kimi2/k3.2-flash".to_string())
+        );
+        assert_eq!(std::fs::read(&f.shard).unwrap(), before);
+    }
+
+    #[test]
+    fn model_only_explicit_incompatible_target_fails_closed() {
+        let _serial = crate::MIGRATION_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let f = setup_model_provider_fixture(
+            "openai",
+            "gpt-5",
+            &["hcy-kimi/k3.2-flash", "gpt-5"],
+            "halcyon",
+            "hcy-kimi2/k3.2-flash",
+        );
+        let before = std::fs::read(&f.shard).unwrap();
+        let mut ar = AutoRepair::load(&f.data_dir);
+        queue_model_item(&mut ar, &f.tid, Some(("openai", "hcy-kimi/k3.2-flash")));
+        let summary =
+            ar.execute_with_probe_summary(None, &f.work, &f.home, &mut |_, _, _, _, _| {}, |_| {
+                false
+            });
+        assert_eq!(
+            summary.failed, 1,
+            "显式 provider/model 不兼容必须失败: {summary:?}"
+        );
+        assert_eq!(
+            fixture_db_model(&f),
+            ("halcyon".to_string(), "hcy-kimi2/k3.2-flash".to_string())
+        );
+        assert_eq!(std::fs::read(&f.shard).unwrap(), before);
+    }
+
+    #[test]
+    fn real_cross_provider_migration_still_switches_to_openai() {
+        let _serial = crate::MIGRATION_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let f = setup_model_provider_fixture(
+            "openai",
+            "gpt-5",
+            &["hcy-kimi/k3.2-flash", "gpt-5"],
+            "halcyon",
+            "hcy-kimi2/k3.2-flash",
+        );
+        let mut ar = AutoRepair::load(&f.data_dir);
+        ar.queue.items.push(QueueItem {
+            thread_id: f.tid.clone(),
+            title: None,
+            project: None,
+            status: QueueStatus::Pending,
+            migration_from: Some("halcyon".to_string()),
+            target_provider: Some("openai".to_string()),
+            target_model: Some("gpt-5".to_string()),
+            target_cwd: None,
+            requires_validation: false,
+            automatic: false,
+            retry_after_ms: 0,
+            kinds: RepairKinds {
+                model: false,
+                migration: true,
+                cwd: false,
+                roots: false,
+                lineage: false,
+                images: false,
+            },
+        });
+        let summary =
+            ar.execute_with_probe_summary(None, &f.work, &f.home, &mut |_, _, _, _, _| {}, |_| {
+                false
+            });
+        assert_eq!(summary.done, 1, "真正跨 provider 迁移应成功: {summary:?}");
+        assert_eq!(
+            fixture_db_model(&f),
+            ("openai".to_string(), "gpt-5".to_string())
+        );
+        assert!(!crate::migration::has_pending_migration(&f.home));
+    }
+
+    #[test]
+    fn task_provider_available_models_filters_catalog_and_cache_by_task_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::write(
+            home.join("config.toml"),
+            "model_provider = \"openai\"\nmodel = \"hcy-kimi2/legacy\"\nmodel_catalog_json = \"catalog.json\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("catalog.json"),
+            r#"{"models":[{"slug":"hcy-kimi/k3.2-flash"},{"slug":"gpt-5"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(crate::codex_integration::HALCYON_CATALOG_FILENAME),
+            r#"{"models":[{"slug":"hcy-kimi/k3.2-flash"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("models_cache.json"),
+            r#"{"models":[{"slug":"hcy-cached/m1"},{"slug":"gpt-5-codex"}]}"#,
+        )
+        .unwrap();
+
+        let hcy = task_provider_available_models(home, "halcyon");
+        assert!(hcy.contains("hcy-kimi/k3.2-flash"));
+        assert!(hcy.contains("hcy-cached/m1"));
+        assert!(!hcy.contains("gpt-5"));
+        assert!(
+            !hcy.contains("hcy-kimi2/legacy"),
+            "已从目录删除的模型不得视为可用"
+        );
+        assert!(hcy.iter().all(|m| m.starts_with("hcy-")));
+
+        let openai = task_provider_available_models(home, "openai");
+        assert!(openai.contains("gpt-5"));
+        assert!(openai.contains("gpt-5-codex"));
+        assert!(openai.iter().all(|m| !m.starts_with("hcy-")));
+    }
+
+    #[test]
+    fn non_explicit_stale_target_model_skips_item_without_touching_task_or_batch() {
+        let _serial = crate::MIGRATION_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let f = setup_model_provider_fixture(
+            "halcyon",
+            "hcy-kimi2/k3.2-flash",
+            &["hcy-kimi/k3.2-flash"],
+            "halcyon",
+            "hcy-kimi2/k3.2-flash",
+        );
+        let before = std::fs::read(&f.shard).unwrap();
+        let mut ar = AutoRepair::load(&f.data_dir);
+        ar.queue.target_provider = "halcyon".to_string();
+        ar.queue.target_model = "hcy-kimi2/k3.2-flash".to_string();
+        queue_model_item(&mut ar, &f.tid, None);
+        let summary =
+            ar.execute_with_probe_summary(None, &f.work, &f.home, &mut |_, _, _, _, _| {}, |_| {
+                false
+            });
+        assert!(!summary.paused);
+        assert_eq!(summary.done, 0);
+        assert_eq!(summary.failed, 0);
+        assert_eq!(summary.skipped, 1, "陈旧目标模型必须单项跳过: {summary:?}");
+        assert_eq!(
+            fixture_db_model(&f),
+            ("halcyon".to_string(), "hcy-kimi2/k3.2-flash".to_string())
+        );
+        assert_eq!(std::fs::read(&f.shard).unwrap(), before);
+    }
+
+    #[test]
+    #[ignore = "显式运行：需要本机捆绑 codex.exe app-server（隔离临时 CODEX_HOME，不访问真实上游）"]
+    fn real_appserver_same_provider_model_repair_keeps_halcyon_with_global_openai_mismatch() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        let _serial = crate::MIGRATION_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(codex_exe) = crate::appserver::default_install_root()
+            .and_then(|root| crate::appserver::find_codex_exe(&root))
+        else {
+            eprintln!("未找到本机捆绑 codex.exe，跳过真实 app-server 合成验收");
+            return;
+        };
+        const DISABLE_ARGS: &[&str] = &[
+            "--disable",
+            "plugins",
+            "--disable",
+            "plugin_discovery_prefetch",
+            "--disable",
+            "remote_plugin",
+            "--disable",
+            "apps",
+            "--disable",
+            "tool_suggest",
+        ];
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let req_lines = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let req_bg = req_lines.clone();
+        let server_thread = std::thread::spawn(move || {
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking listener");
+            while !stop_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let mut stream = stream;
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        let mut content_len = 0usize;
+                        let mut first = true;
+                        loop {
+                            line.clear();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                                break;
+                            }
+                            if first {
+                                req_bg.lock().unwrap().push(line.trim().to_string());
+                                first = false;
+                            }
+                            if let Some(v) =
+                                line.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        if content_len > 0 {
+                            let mut buf = vec![0u8; content_len];
+                            let _ = std::io::Read::read_exact(&mut reader, &mut buf);
+                        }
+                        let body = r#"{"object":"list","data":[{"id":"hcy-kimi/k3.2-flash","object":"model","created":1,"owned_by":"halcyon"}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("codex-home");
+        let work = tmp.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let home_str = clean_path_string(&home);
+        {
+            let init_client = AppServerClient::spawn_with_args(
+                &codex_exe,
+                &work,
+                &[
+                    ("CODEX_HOME".to_string(), home_str.clone()),
+                    ("HOME".to_string(), home_str.clone()),
+                    (
+                        "OPENAI_API_KEY".to_string(),
+                        "sk-loopback-dummy".to_string(),
+                    ),
+                ],
+                DISABLE_ARGS,
+            )
+            .expect("启动隔离 app-server 初始化 schema 失败");
+            drop(init_client);
+        }
+        assert!(home.join("state_5.sqlite").is_file());
+
+        let make_task = |model: &str| -> String {
+            let tid = uuid::Uuid::new_v4().to_string();
+            let shard = home
+                .join("sessions")
+                .join(format!("rollout-2026-01-01T00-00-00-{tid}.jsonl"));
+            std::fs::create_dir_all(shard.parent().unwrap()).unwrap();
+            let settings = serde_json::json!({
+                "model": model, "model_provider_id": "halcyon", "cwd": work,
+                "reasoning_effort": "low",
+                "approval_policy": "never", "approvals_reviewer": "user",
+                "permission_profile": {"type": "disabled"},
+                "collaboration_mode": {"mode": "default", "settings": {"model": model, "reasoning_effort": "low"}}
+            });
+            let lines = [
+                serde_json::json!({
+                    "timestamp": "2026-01-01T00:00:00Z", "ordinal": 1, "type": "session_meta",
+                    "payload": {
+                        "id": tid, "session_id": tid, "model_provider": "halcyon", "cwd": work,
+                        "timestamp": "2026-01-01T00:00:00Z",
+                        "runtime_workspace_roots": [work],
+                        "originator": "Codex Desktop", "cli_version": "0.179.0",
+                        "source": "vscode", "thread_source": "user", "history_mode": "paginated",
+                        "base_instructions": {
+                            "text": "You are Codex.",
+                            "provenance": { "type": "model", "model": model }
+                        }
+                    }
+                }),
+                serde_json::json!({
+                    "timestamp": "2026-01-01T00:00:01Z", "ordinal": 2, "type": "response_item",
+                    "payload": { "type": "message", "role": "user",
+                        "content": [{ "type": "input_text", "text": "synthetic fixture" }] }
+                }),
+                serde_json::json!({
+                    "timestamp": "2026-01-01T00:00:02Z", "ordinal": 3, "type": "event_msg",
+                    "payload": {
+                        "type": "thread_settings_applied", "thread_id": tid, "thread_settings": settings
+                    }
+                }),
+            ];
+            let body: String = lines
+                .iter()
+                .map(|l| format!("{}\n", serde_json::to_string(l).unwrap()))
+                .collect();
+            std::fs::write(&shard, body).unwrap();
+
+            let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+            let cols: std::collections::BTreeSet<String> = {
+                let mut stmt = db.prepare("PRAGMA table_info(threads)").unwrap();
+                stmt.query_map([], |r| r.get::<_, String>(1))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect()
+            };
+            let candidates = [
+                ("id", rusqlite::types::Value::from(tid.clone())),
+                (
+                    "rollout_path",
+                    rusqlite::types::Value::from(shard.to_string_lossy().into_owned()),
+                ),
+                (
+                    "model_provider",
+                    rusqlite::types::Value::from("halcyon".to_string()),
+                ),
+                ("model", rusqlite::types::Value::from(model.to_string())),
+                (
+                    "reasoning_effort",
+                    rusqlite::types::Value::from("low".to_string()),
+                ),
+                (
+                    "cwd",
+                    rusqlite::types::Value::from(work.to_string_lossy().into_owned()),
+                ),
+                (
+                    "title",
+                    rusqlite::types::Value::from("synthetic".to_string()),
+                ),
+                (
+                    "thread_source",
+                    rusqlite::types::Value::from("user".to_string()),
+                ),
+                ("source", rusqlite::types::Value::from("vscode".to_string())),
+                ("archived", rusqlite::types::Value::from(0)),
+                ("created_at", rusqlite::types::Value::from(1)),
+                ("updated_at", rusqlite::types::Value::from(2)),
+                ("created_at_ms", rusqlite::types::Value::from(1000)),
+                ("updated_at_ms", rusqlite::types::Value::from(2000)),
+                ("recency_at", rusqlite::types::Value::from(2)),
+                ("recency_at_ms", rusqlite::types::Value::from(2000)),
+                ("tokens_used", rusqlite::types::Value::from(0)),
+                ("has_user_event", rusqlite::types::Value::from(0)),
+                (
+                    "sandbox_policy",
+                    rusqlite::types::Value::from("{\"type\":\"disabled\"}".to_string()),
+                ),
+                (
+                    "approval_mode",
+                    rusqlite::types::Value::from("never".to_string()),
+                ),
+                (
+                    "history_mode",
+                    rusqlite::types::Value::from("paginated".to_string()),
+                ),
+            ];
+            let chosen: Vec<_> = candidates
+                .into_iter()
+                .filter(|(k, _)| cols.contains(*k))
+                .collect();
+            let names: Vec<&str> = chosen.iter().map(|(k, _)| *k).collect();
+            let placeholders: Vec<String> = (1..=chosen.len()).map(|i| format!("?{i}")).collect();
+            let sql = format!(
+                "INSERT INTO threads ({}) VALUES ({})",
+                names.join(", "),
+                placeholders.join(", ")
+            );
+            let values: Vec<rusqlite::types::Value> = chosen.into_iter().map(|(_, v)| v).collect();
+            db.execute(&sql, rusqlite::params_from_iter(values))
+                .unwrap();
+            tid
+        };
+
+        let probe_tid = make_task("hcy-kimi2/k3.2-flash");
+        let explicit_tid = make_task("hcy-kimi2/k3.2-flash");
+        let nonexplicit_tid = make_task("hcy-kimi2/k3.2-flash");
+
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                "model_provider = \"openai\"\nmodel = \"hcy-kimi2/k3.1-pro-highspeed\"\nmodel_reasoning_effort = \"low\"\n\n[model_providers.halcyon]\nname = \"Halcyon\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\nwire_api = \"responses\"\nexperimental_bearer_token = \"sk-loopback-dummy\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(crate::codex_integration::HALCYON_CATALOG_FILENAME),
+            r#"{"models":[{"slug":"hcy-kimi/k3.2-flash"}]}"#,
+        )
+        .unwrap();
+
+        // 直接验证官方行为：不带 -c 时即使传 modelProvider=halcyon 也报 modelProviderMismatch；
+        // 使用 spawn_for_provider（-c model_provider="halcyon"）后 thread/resume 成功且保持 provider。
+        {
+            let mut plain_client = AppServerClient::spawn_with_args(
+                &codex_exe,
+                &work,
+                &[
+                    ("CODEX_HOME".to_string(), home_str.clone()),
+                    ("HOME".to_string(), home_str.clone()),
+                    (
+                        "OPENAI_API_KEY".to_string(),
+                        "sk-loopback-dummy".to_string(),
+                    ),
+                ],
+                DISABLE_ARGS,
+            )
+            .expect("启动直接 probe app-server 失败");
+            let plain_err = plain_client
+                .resume_with_overrides(
+                    &probe_tid,
+                    Some("hcy-kimi/k3.2-flash"),
+                    Some("halcyon"),
+                    None,
+                )
+                .expect_err("不带 -c 且全局为 openai 时传 modelProvider 也应被官方拒绝");
+            eprintln!("不带 -c 官方报错: {plain_err}");
+            assert!(plain_err.contains("This chat uses halcyon"));
+            drop(plain_client);
+
+            let mut provider_client = AppServerClient::spawn_for_provider(
+                &codex_exe,
+                &work,
+                &[("CODEX_HOME".to_string(), home_str.clone())],
+                "halcyon",
+            )
+            .expect("spawn_for_provider 启动失败");
+            provider_client
+                .resume_with_overrides(
+                    &probe_tid,
+                    Some("hcy-kimi/k3.2-flash"),
+                    Some("halcyon"),
+                    None,
+                )
+                .expect("显式传任务 provider=halcyon 的官方 thread/resume 必须成功");
+            drop(provider_client);
+        }
+
+        // 完整队列执行：全局 config.toml 是 openai + hcy-kimi2 遗留错配，且包含非显式 queue.target_provider=openai。
+        let data_dir = tmp.path().join("data");
+        let mut ar = AutoRepair::load(&data_dir);
+        ar.queue.target_provider = "openai".to_string();
+        ar.queue.target_model = "hcy-kimi/k3.2-flash".to_string();
+        queue_model_item(
+            &mut ar,
+            &explicit_tid,
+            Some(("halcyon", "hcy-kimi/k3.2-flash")),
+        );
+        queue_model_item(&mut ar, &nonexplicit_tid, None);
+        let summary = ar.execute_with_probe_summary(
+            Some(&codex_exe),
+            &work,
+            &home,
+            &mut |_, _, _, _, _| {},
+            |_| false,
+        );
+        stop.store(true, Ordering::SeqCst);
+        let _ = server_thread.join();
+
+        assert!(!summary.paused, "不应暂停: {summary:?}");
+        assert_eq!(
+            summary.done, 2,
+            "真实 app-server 路径应两个都完成: {summary:?}"
+        );
+        assert_eq!(summary.failed, 0);
+        assert_eq!(summary.skipped, 0);
+        assert_eq!(summary.items.len(), 2);
+        for entry in &summary.items {
+            assert!(
+                entry.details.iter().any(|d| d.contains("路径：app-server")),
+                "必须真实走 app-server 而非快路径回退: {entry:?}"
+            );
+        }
+        for tid in [&explicit_tid, &nonexplicit_tid] {
+            let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+            let (prov, model): (String, String) = db
+                .query_row(
+                    "SELECT model_provider, model FROM threads WHERE id = ?1",
+                    [tid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(prov, "halcyon");
+            assert_eq!(model, "hcy-kimi/k3.2-flash");
+            assert!(crate::model_repair::thread_provider_mismatch(
+                &home.join("sessions"),
+                tid,
+                "halcyon",
+            )
+            .is_none());
+        }
+        assert!(!crate::migration::has_pending_migration(&home));
+        let reqs = req_lines.lock().unwrap();
+        assert!(
+            !reqs.iter().any(|r| r.contains("/responses")),
+            "模型修复 resume 不得向模型上游发送推理请求: {reqs:?}"
+        );
+        drop(ar);
     }
 }

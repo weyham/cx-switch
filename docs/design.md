@@ -179,9 +179,17 @@ multimodal 形状。其他 provider 保持原始形状。
 app-server，等待会话写入者退出。ChatGPT 辅助进程按启动参数过滤，Halcyon 自己启动的
 app-server 按 PID 排除。每项执行前重新检测。
 
-模型和提供商共同确定队列目标。缺省提供商为 `openai`。同提供商的模型修复优先复用单个
-`app-server` 进程串行调用 `thread/resume`（`excludeTurns: true`），每项执行前重测桌面版
-未运行并核对返回的任务、模型与提供商；写入者冲突时仅推迟该任务 30 秒，其余任务继续。
+同提供商模型修复（非跨提供商迁移）以**任务当前提供商**（状态库 `model_provider` 优先，缺失时回退活动分片
+权威设置）为目标提供商，与全局默认 `model_provider` 变化解耦：目标模型须与任务当前提供商兼容；显式目标
+还须与显式目标提供商前缀兼容（不兼容直接失败且不改文件），非显式目标须仍在任务当前提供商的可用模型目录中
+（不存在则单项跳过，不清空或中止整批）。显式目标提供商与任务当前提供商不同且未走迁移时跳过不改，跨提供商
+切换统一走「更改提供商」迁移。
+
+官方 `thread/resume` 会校验任务持久化提供商与进程当前 `model_provider` 配置一致，因此同提供商模型修复按
+目标任务提供商以 `-c model_provider="<任务提供商>"`（位于 `app-server` 子命令前）启动独立 `app-server`
+（注入目标 `CODEX_HOME`），传 `model` 与任务 `modelProvider` 调用 `thread/resume`（`excludeTurns: true`），
+核对返回的任务、模型与提供商；每项结束后释放该进程。每项执行前重测桌面版未运行；写入者冲突时仅推迟该任务
+30 秒，其余任务继续。
 服务端明确拒绝（如提供商不一致、子任务不可恢复或活跃写入者冲突）时不走自研强改；仅在找不到
 `codex.exe` 或 `app-server` 进程启动失败时回退至本地快路径追加修复，并在日志与修复记录中
 注明回退原因。结果和耗时进入修复记录。
@@ -243,6 +251,13 @@ content 各文本 part 原样映射为 `output_text`（正文逐字保留；协�
 `turn_context.model`。提供商单独对照索引与设置记录，创建时的提供商只作后备。
 索引和活动分片的绑定冲突时停止自动迁移。
 
+提供商与模型状态只对照任务自身当前提供商，不因与全局默认 `model_provider` 不同而标故障；任务中心、统一修复扫描与模型诊断共用同一判定：
+
+- **提供商不存在**（`providerIssueKind = "missing"`）：任务 provider 不在合法集合中（OpenAI 官方、Halcyon 及 `config.toml` 的 `[model_providers.*]` 已登记项之外，如遗留未登记的 `custom`）；`providerMismatch` 携带该 provider 标识，不叠加 `modelMismatch`。
+- **提供商失效**（`providerIssueKind = "unavailable"`）：provider 已知/已登记但配置不可用（如 `halcyon` 缺少代理 `base_url`）；`providerMismatch` 携带该 provider 标识，不叠加 `modelMismatch`。
+- **模型失效**（`providerMismatch` 与 `providerIssueKind` 均为空，`modelMismatch` 携带模型名）：模型与任务 provider 前缀不兼容，或在任务 provider 下不可用。Halcyon 任务的可用聚合模型以当前启用入口路由为准（剔除磁盘目录文件与全局默认模型中的陈旧 `hcy-*` 残留），入口删除后旧模型（如已删除的 `kimi2` 对应模型）只报模型失效；非 Halcyon 任务与全局默认 provider 相同时对照其模型目录，不同时只校验前缀兼容、不拿其他 provider 目录误判。
+- 跨提供商迁移资格使用独立的源 provider（`source_provider`）与目标默认 provider 配对判断，不依赖扫描的 `provider_mismatch` 标记；纯提供商问题本身不是离线修复项，不会单独进入「修复所选」入队。
+
 扫描范围由修复页手动触发（按项目筛选或全量扫描），仅读取所选任务的详细问题。
 `config.toml` 中选定的配置档优先于顶层设置，合法模型集合来自显式指定的目录和默认模型。
 
@@ -271,6 +286,26 @@ nginx 体积限制（Kimi 实测 `413 Payload Too Large`，阈值约 100 MB）�
 隐式触发。仅当用户在任务中心显式勾选并确认「图片瘦身」时才入队执行——改写 rollout 把旧
 `input_image` 替换为占位文本，改前备份并联动血缘回填（直接复用瘦身阶段产出的回填与错误，不重复
 执行血缘修复）。离线瘦身需要 Codex 未运行（与其它静态修复同窗口约束）。
+
+离线图片瘦身支持**按页预览与逐图选择**（`list_thread_images` / `enqueue_image_slim_selection`）：
+
+- 预览只读扫描线程相关分片（`function_call_output` 中的 `input_image` 图片，`.jsonl` 与 `.jsonl.zst` 均可预览），
+  按 `shard_ref`（分片文件名哈希短码）+ 物理行号 + `output` 下标生成不含本机路径的稳定 opaque `imageId`；
+  分页默认 `pageSize=12`、最大 `24`，顺序稳定，游标为偏移量字符串；返回 `sourceFingerprint`（全部相关分片
+  文件名与原始字节 SHA-256 汇总哈希），任何分片变化都会改变指纹。
+- 缩略图在 Rust 本地生成，只对当前分页的图片做 base64 与图像解码，统一缩放至最长边约 256px 的 JPEG
+  data URL（单张字符串 < 64 KB），不返回原图 base64；`width / height / mime / byteSize` 来自原图，
+  无法解码的图片给占位缩略图与空尺寸。日志与导出不含图片内容。
+- 默认动作复用现有规则：超过 64 KB 行阈值的图片中保留最后 `5` 张（默认 `keep`），其余默认 `slim`，
+  未达阈值图片默认 `keep`。`.zst` 分片内图片项 `writable=false`，只要存在 `.zst` 分片或任务归档/审查/
+  无图片则报告 `writable=false`。
+- 选择入队为稀疏 `overrides`（仅允许 `slim` / `keep`）：后端重新扫描并重算默认动作，校验 `sourceFingerprint`
+  一致、全部 `imageId` 合法且不重复、明文 `.jsonl` 可写；任一不一致返回错误且 fail closed 不写队列。
+  最终选中的 slim 图片集合与源指纹持久化在队列文件 `imageSlimSelections` 中（不在队列项与历史里存图片内容）；
+  未选择任何 slim 图片返回 `enqueued=0` 及 `skipped` 原因且不写队列，重复提交相同选择幂等返回 `enqueued=0`。
+- 执行沿用队列执行窗口（Codex 完全退出后才执行，逐项前复检进程）并在改写前再次核对指纹；只替换选中的
+  `input_image` 部分为既有占位文本（同一行未选中的图片原样保留），改前建 `.bak-slim` 备份、联动直接子分片
+  `history_base` 偏移回填，实际改动后重置该线程分页历史投影（历史库先一致性备份）。无实际改动时不重置投影。
 
 **投影重置（仅在发生实际改动时触发）**：仅当图片瘦身实际替换了图片或血缘回填实际更新了偏移后，
 执行器才清除该线程全部身份（主 tid + 各分片 ref id）在 `thread_history_1.sqlite` 中的派生投影
@@ -453,7 +488,8 @@ app 侧只做 PowerShell 读写，不再自带判定分支。
 - `label_map` / `label_strip_prefix`：档位名映射与去前缀（先映射后剥前缀）；
 - `field_map`：detail 占位值替换，`"*"` 通配项里 `{raw}` 引用原值；
 - `flag_suffix`：条件追加后缀（如 `is_available=false` → `（不可用）`）；
-- `row_filter` / `row_overrides` / `sort`：行过滤、map 按键覆盖、分组稳定排序；
+- `row_filter` / `row_overrides` / `sort`：行过滤（`one_of` 非空时做白名单，`none_of` 做排除列表，
+  两者至少一个非空；`path` 支持 `@key` 取 map 键名）、map 按键覆盖、分组稳定排序；
 - detail 任一占位缺失且无缺省 → **整个 detail 丢弃**（不字面输出）；
 - 行的保留条件：`pct` 或 `detail` 至少其一；全部来源提取不到行 → 解析失败
   （面板显示"解析失败"+原始数据仍可见，不崩溃、不显假零）。
@@ -462,6 +498,12 @@ app 侧只做 PowerShell 读写，不再自带判定分支。
 `{ code, data: { limits } }`；`TOKENS_LIMIT unit=3 number=5` 是 5 小时窗口，
 `TOKENS_LIMIT unit=6 number=1` 是周窗口，`TIME_LIMIT unit=5 number=1` 是
 MCP 月度工具额度（detail 取 `currentValue/usage`，如 `0/4000`）。
+
+内置 Kimi 模板语义：只展示 5 小时（`5h 额度`）、月总额度、月编程额度等剩余窗口及各自重置时间，
+不生成周额度 / `7d` 行——忽略根级 `usage` 周计数与 `usages.limit_7d`（即使历史响应仍带这些字段）。
+双形态合并保留 5h 去重：根级 `limits[].detail` 的 5h 真实计数优先，`usages` 仅补缺并按标签去重；
+排序保持 `5h → 月总额度 → 月编程额度 → 其他月窗口`。若响应只含周窗口则按解析失败处理（不显示空白或
+0% 假行）。界面与托盘直接渲染统一 `QuotaRow` 列表，不做前端过滤。
 
 安全边界不变：规则只接触**响应体**；查询仅使用 `SecretsStore` 受控托管的 API Key，
 不落盘、不进日志、不回显界面；未配置 Key 时提示先为入口保存 API Key，不发网络请求。
@@ -647,12 +689,13 @@ apply 三个入口都是 async，不阻塞 UI 线程。
   「谁启动了进程」的用户环境，从 Codex 应用容器（MSIX）内启动时会被重定向到容器视图，
   同一台机器出现两份互不可见的 `halcyon.log`，排障时表现为「日志忽然停了」。
   安装版仍用系统日志目录。
-- **cwd → 项目名必须同时认 `\` 与 `/`**：rollout 里的 `cwd` 是写入端平台的写法
-  （Windows 会话写 `F:\Projects\X`），用宿主 `Path::file_name()` 解析会在 macOS 上
-  把整条路径当成一个文件名。统一实现 `unified_scan::project_name_from_cwd`
-  （扫描入口与 `scan_model_mismatches` 共用）。
-- 项目名优先级：global-state SQLite 用户归属（仅读 `.codex-global-state.sqlite`，侧边栏分组依据）→ 状态库 `projects` 连表 →
-  cwd 目录名兜底。
+- **项目归属展示**：任务中心与修复记录共用项目分组。明确的项目归属优先读取
+  `.codex-global-state.sqlite` 的 `thread-project-assignments`，`state_5.sqlite` 的
+  `project_id → projects.name` 作为补充；子代理仅在父任务有明确项目时继承，
+  并标记“继承自父任务”。没有明确归属的任务统一放入「未归属项目」并置底，
+  `cwd` 仅用于详情展示，不再用于推断项目身份。项目带显示任务数与待修复数，
+  项目全选框位于项目名前，任务行使用一级缩进；折叠状态仅保留在当前面板会话，
+  历史记录按当前有效归属重新展示，不回写历史文件。
 - **历史备份安全清理**：仅扫描并管理 Codex Switch 自身生成的 6 类白名单备份（`state_5.sqlite.bak-migration-*`、`thread_history_1.sqlite.bak-projection-*`、`.codex-global-state.sqlite.bak-halcyon-*`、`sessions`/`archived_sessions` 下的 `*.bak-migration-*`、`*.bak-slim-*`、`*.bak-lineage-*`，以及 `<data_dir>/deleted-backups/<YYYYMMDD>-<HHMMSS>-<thread_id>/` 任务删前备份目录），不触碰外部备份、嵌套子目录与符号链接。支持按原文件保留最近 N 份（`0` 为全部清理）与清理早于 N 天的备份，删除前服务端重新扫描校验且在自动修复执行中或存在未完成迁移标记时 fail closed；修复页提供策略预览与不可恢复二次确认。
 - **任务修复为按需工具**：由用户在修复页手动扫描并勾选入队；加载持久化队列时丢弃非手动（`automatic: true`）条目并立即落盘。手动入队与执行前校验提供商与模型前缀一致性（`halcyon` 仅允许 `hcy-*`，非 `halcyon` 禁止 `hcy-*`），不匹配时跳过并清理待执行的模型/迁移项（保留独立修复项）。
 
@@ -666,3 +709,117 @@ apply 三个入口都是 async，不阻塞 UI 线程。
   5. `record_schema_sample`：采样最近活跃分片（`.jsonl` / `.jsonl.zst`，跳过自动审查分片），检测未知顶层记录类型、未知结构复杂检查点（与迁移校验复用同一规则）及新增检查点字段。
 - 调度与提示：应用启动 15 秒后首检，之后每 30 分钟仅在距上次检查满 24 小时或检测到 Codex 版本号变化时重检；仅在存在结构漂移（`drift_count > 0`）时于托盘 tooltip 与修复页顶部显示克制提示。
 - 脱敏边界：`redacted_summary` 仅含版本、检查时间、整体状态、漂移数及各项状态与摘要，不包含本机绝对路径、用户名、线程 ID、对话正文或凭据。
+
+## 17. 工作目录修复与模型元数据
+
+- **独立工作目录修复**：只有 `cwdExists = false` 的任务可使用该门类，
+  不放在「更改提供商」流程中。用户选择已经存在的目标目录后进入修复队列，
+  不自动创建目录，不更改模型、提供商或项目归属；正常项目任务不显示该入口。
+- **推理档位编辑**：模型编辑器支持逐模型选择 `none / minimal / low / medium / high /
+  xhigh / max / ultra` 及默认档位，也支持将同一设置批量应用到本入口全部模型。
+  档位按固定顺序去重保存，未知值拒绝；默认档位未显式指定或不支持时优先 `high`，
+  不支持 `high` 时取最高已声明档位。仅声明 `none` 表示关闭思考，
+  空选择表示沿用默认而不是关闭思考。`persistent` 仅保留在已有配置中，不作为可选档位。
+- **模型元数据补全**：拉取上游模型时可使用 `models.dev` 只补全新模型的空字段，
+  带 TTL 缓存与网络失败 stale 回退，不覆盖上游或用户已有值，不发送 API Key、
+  Provider URL 或对话内容。元数据目录不可用时不阻断模型列表拉取并允许手动编辑。
+  `contextWindow / supportedReasoningLevels / inputModalities` 与本地 `EntryModel` 字段对应，
+  上游 `/v1/models` 与本地配置共用同一事实源，不要求 `model_catalog_json`。
+
+## 18. 子代理迁移副本验收
+
+- **入口与契约**：`validate_subagent_migration` IPC 接收 `{ threadId, targetProvider, targetModel }`，
+  返回 camelCase 报告（`threadId / targetProvider / targetModel / status / canApprove /
+  originalUnchanged / startedAt / finishedAt / steps`）。参数为空或格式非法、目标模型前缀与提供商
+  不兼容、已有另一场验收或正式修复执行中、源索引无法只读定位时返回 `Err`；验收未通过本身返回
+  `status = "failed"` 的报告。`canApprove = true` 当且仅当 `status = "passed"` 且 `originalUnchanged = true`，
+  验收本身不调用放行接口，放行仍由用户确认后单独触发。
+- **固定六步判定**：`snapshot → preflight → migrate → resume → turn → original` 六步恒按顺序齐全；
+  任一必须步骤 `failed` 或因前序失败而 `skipped`，整体即为 `failed` 且 `canApprove = false`。
+- **隔离快照**：在系统临时目录创建独立 `CODEX_HOME`，只读打开源 `state_5.sqlite` 并用 SQLite 在线
+  备份导出一致性快照（含全局状态库快照），复制活动分片及沿 `history_base` 回溯的完整祖先分片
+  （覆盖 `sessions` 与 `archived_sessions`；重复引用、真缺失、成环或路径越界一律 fail closed），
+  隔离库内重写目标 `rollout_path` 并删除无关任务行。隔离 `config.toml` 绑定入参指定的目标
+  `model_provider` / `model`（不静默改用全局默认），移除 `profile` 选择器与 `mcp_servers` / `hooks`
+  配置段，并通过 `app-server --disable` 关闭插件、远端插件、市场预取、`apps` 与工具推荐，避免后台
+  外网市场拉取和残留子进程锁目录。`auth.json` 仅在临时目录内字节复制并收敛权限，内容不进入内存日志。
+- **真实预检、迁移与官方续跑**：在隔离副本上执行现有迁移预检、目标迁移计划校验与本地迁移，并确认
+  无残留 pending 标记；随后在显式注入 `CODEX_HOME` 的独立 `codex app-server` 进程上执行官方
+  `thread/resume`（核对返回的任务、提供商、模型与目标一致）并发送不含用户正文的固定最小测试 turn，
+  必须收到对应 `turn/completed` 且 `status = "completed"`。官方拒绝 multi-agent v2 子代理直接
+  resume 或 turn 时如实判 `failed` 不放行。测试 turn 会把副本上下文发送到目标上游。Codex 桌面正在
+  运行不妨碍隔离验收（不调用桌面进程探测中止），但验收与正式修复队列共用同一执行闸门互斥，
+  进程内同一时间只允许一场验收。
+- **原任务完整性**：验收前后对原任务相关 rollout 分片及 `state_5.sqlite` 计算 SHA-256 指纹并比较；
+  验收期间若外部 Codex 改动了原任务文件，则 `original` 步骤 `failed`、`originalUnchanged = false`、
+  整体 `failed` 并提示重新验收，不宣称原任务未变。
+- **清理与脱敏**：临时目录无论成功失败均在关闭隔离 app-server 后带退避重试清理，报告不返回临时路径；
+  步骤 `detail` 仅为固定说明或经路径与凭据样式 token 脱敏并截断的短诊断，不包含本机路径、API Key、
+  `Authorization`、聊天正文或完整请求/响应。
+
+## 19. 任务管理删除与队列联动
+
+- **官方操作边界**：任务的归档、取消归档、删除与重命名只调用官方 `codex app-server` 的
+  `thread/*` 接口；CXS 不直接改写 `state_5.sqlite`、不手工删除或移动 rollout 分片。
+  每项操作前重新探测桌面进程，检测到 Codex 启动时当前及剩余项返回 `aborted`。
+- **删除标记防复活**：`manage_codex_tasks(action = "delete")` 仅对官方返回 `Done` 的任务写入
+  CXS 管理数据目录下的 `deleted-task-tombstones.json`。该文件为排序去重后的 UUID 字符串
+  JSON 数组，不存路径、标题或正文，也不写入 Codex 目录；写入采用临时文件原子替换，重复记录幂等。
+  `Failed` / `Aborted` 的任务不记录标记（全为失败/中止时不创建文件）。
+- **只读盘点口径**：`list_codex_tasks`、`get_codex_task_detail`、目录定位与报告导出统一读取删除标记。
+  标记只作用于「`state_5.sqlite` 无对应行时的孤立分片兜底」分支：已成功删除但仍残留分片的任务不再
+  以孤立分片身份复活；本来就未写入 `state_5` 的孤立分片仍正常列出；同一 UUID 之后重新写入 `state_5`
+  （视为新任务）时不受标记影响、正常展示。标记文件缺失或内容损坏时按空集合处理，不影响只读列表。
+- **删除成功联动队列**：在同一 `ExecutionGate` 保护下，仅对官方删除成功（`Done`）的任务同步取消
+  （移除）对应 `Pending` 队列项——普通待执行项与待副本验收项都会被取消移除，而不是被放行——并持久化
+  队列文件、发出 `auto-repair-changed` 事件。`Failed` / `Aborted` 的任务保留原有 `Pending` 项及其
+  `requiresValidation` 标志；非 `Pending` 项与修复历史文件不被改动。锁顺序保持
+  `auto_repair_mutation → auto_repair`，在释放队列锁之后再发送事件。归档、取消归档与重命名不触碰队列。
+
+## 20. 单入口多 Key 池与稳定额度路由
+
+- **单入口 Key 池与零自动迁移**：`entries.<entry_key>`（`UpstreamEntry`）可含 `keys` 元数据数组
+  `[{ id, label, enabled, priority }]`；`EntryKeyMeta` 启用 `deny_unknown_fields`，拒绝任何多余字段，
+  绝不把明文密钥写进 `config.json`。未写 `keys`（缺省）等价于 `[{ id:"default", label:"默认 Key", enabled:true, priority:0 }]`，
+  保存配置时不向无 `keys` 的旧入口自动写入 `keys` 字段；显式写 `keys: []` 表示空 Key 池（不注入 `default`，
+  无可用候选时 fail closed）；不自动合并、改名或故障转移串联 `kimi` / `kimi2` 等独立入口。
+- **受控密钥存储**：`SecretsStore` 按 `(entryKey, keyId)` 独立加解密与落盘（Windows DPAPI、macOS/Linux 权限收敛），
+  `keyId = "default"` 直接复用旧 `secrets.json` 中的 `entryKey` 存储槽位（旧单密钥零迁移），非 `default` 使用
+  `entryKey::keyId` 存储键（`keyId` 仅允许 ASCII 字母、数字、`-`、`_` 且 ≤64 字符）。日志、`config.json`、导出与前端
+  只出现 `configured` 与脱敏掩码（如 `sk-...a1b2`），绝不出现明文。
+- **Key 管理 IPC（独立于 `save_config`）**：
+  - `set_entry_api_key`：支持 `{ entryKey, keyId, apiKey }`（`keyId` 缺省为 `default`），同时兼容旧调用 `{ key, apiKey }`；
+    立即热更新运行中代理的内存密钥表并触发一次余额刷新。
+  - `delete_entry_api_key`：接收 `{ entryKey, keyId }`（`keyId` 缺省为 `default`），删除对应密钥并同步运行中内存表；
+    旧 `clear_entry_api_key` 保持不变。
+  - `get_entry_key_statuses({ entryKey })`：返回裸数组 `[{ keyId, configured, masked }]`（`default` 排首位，
+    合并配置元数据与已存储密钥的 keyId）；旧 `get_entry_api_key_statuses` 返回结构保持不变。
+- **共享额度快照**：`balance_poll` 启动立即、之后每 5 分钟以及收到手动刷新信号时，轮询每个启用入口下**全部启用的 Key**
+  （停用 Key 不轮询；未配置 Key 记状态不发请求），把每个 Key 的 `QuotaRow`、结构化窗口、状态、时间与递增序号写入
+  进程内共享快照池。`get_balances` 在每个路由原有字段（含旧 `rows`）之外新增 `keys` 数组：
+  `[{ keyId, label, enabled, priority, configured, masked, rows, status, fetchedAtMs, cooldownUntilMs, windows }]`。
+  旧无 `keys` 单 Key 路由的顶层 `rows` / `status` 与原先完全一致；代理路由只读同一共享快照做选择，绝不自行发起额度请求。
+- **结构化窗口状态**：只从结构化 `QuotaRow` 的 `pct`（已用百分比）、`window_secs` / 标签映射与 `reset_at_ms` 生成
+  `{ kind:"5h"|"week"|"month"|"month-code", remainingRatio, resetAtMs, exhausted, fetchedAtMs }`，绝不反推格式化 `reset` 文本。
+  `remainingRatio` 为 `(100 - pct)/100`（未知 `pct` 为 null，不当 0）；`pct >= 100` 或剩余比例为 0 记 `exhausted=true`。
+  `resetAtMs` 已过则解除基于时间的冷却并将旧 `exhausted` 与 `remainingRatio` 视为未知（`exhausted=false, remainingRatio=null`），
+  等待下轮快照确认。Kimi 不生成 `week` 窗口，月度主窗口优先 `month-code`，缺失才回退 `month`；其他提供商可含 `week`。
+- **资格与排序（仅新会话、空闲重选、额度错误重选时计算）**：候选必须 `enabled` 且已配置密钥；任一已跟踪窗口
+  已知耗尽且 reset 未到、或处于有效错误冷却中的 Key 被排除（Kimi `month-code` 耗尽即排除即使 `month` 有余）。
+  排序键依次为：含已知窗口的一组优先于全未知组（usage 未知不视为 0 也不视为充足）；月主窗口 `resetAtMs` 近者优先
+  （无未来 reset 排后）→（有 week 语义的提供商）week `resetAtMs` 近者优先 → `5h` `resetAtMs` 近者优先 → 月主窗口
+  `remainingRatio` 高者优先（再比 5h 剩余比例）→ `priority` 数值升序、`keyId` 字典序升序稳定决胜。
+- **稳定映射与空闲重选**：内存粘性映射键为 `entry + 作用域`，作用域优先取请求体 `prompt_cache_key`（前缀 `pk:`）
+  或 `conversation_id`（前缀 `conv:`）等真实稳定字段，绝不使用 `previous_response_id`、绝不哈希正文；无稳定字段时
+  使用 `entry + model` 作用域。映射值含 `{ keyId, lastUsedAt }`，容量上限 4096（超出淘汰最久未使用）。每次请求刷新
+  `lastUsedAt`：距上次使用不足 1800 秒（30 分钟）且映射 Key 仍启用、已配置且无活动错误冷却时保持原 Key 不改（后台用量快照
+  变化不改活跃映射）；空闲满 30 分钟或无映射时按上述排序重算，仍当前 Key 最优则保持并刷新时间。内存映射有界。
+- **配额错误冷却与一次切换**：只对 HTTP `429` 且错误语义明确为配额耗尽（如 `insufficient_quota` / `quota_exceeded` /
+  `usage_limit_reached` / 额度不足或耗尽等）触发切换；非配额 429（如 RPM 限流）、401/403、413、5xx 以及已开始流式输出
+  的响应绝不切换。配额错误按具体窗口记录冷却：窗口内快照有未来 `resetAtMs` 时冷却到该 reset，否则冷却到下一次快照更新
+  （序号前进），不猜固定周期。仅当响应尚未向客户端写出任何字节时允许切换最多一次；备用请求成功（HTTP < 400）后才把
+  粘性映射更新为备用 Key，备用失败保留原映射（旧 Key 因错误冷却在后续选择中回避）并直接回传备用响应。所有其他 Key 均冷却
+  或无可用备用时，向客户端原样回传本次原始配额错误状态、响应体与上游恢复头（如 `Retry-After`）。
+- **安全与兼容**：每次转发（含重试）都剥离入站 `authorization` / `chatgpt-account-id` / `x-api-key` / `api-key`
+  与 hop-by-hop 头，以当前选中的池化 Key 替换 `Authorization: Bearer ...`，绝不透传官方 token 或 `PROXY_MANAGED`。
+  无 `keys` 的旧单 Key 路由走原代码路径，行为、模型目录、`/health` 与 `kimi2` 独立入口均不变。

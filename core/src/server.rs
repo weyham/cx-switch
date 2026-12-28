@@ -592,12 +592,389 @@ fn join_upstream_url(upstream: &str, rest: &str) -> String {
 /// 运行期入口托管密钥内存表（entry_key → 明文 API Key；绝不落盘、不进日志、不回显）。
 pub type EntrySecrets = Arc<Mutex<HashMap<String, String>>>;
 
+/// 池化密钥内存表：entry_key → (key_id → 明文)。`default` 与旧 `entry_secrets` 同步维护。
+type EntryKeySecrets = Arc<Mutex<HashMap<String, HashMap<String, String>>>>;
+
 struct Ctx {
     config: ResolvedConfig,
     stats: Arc<Stats>,
     agent: ureq::Agent,
     entry_secrets: EntrySecrets,
+    entry_key_secrets: EntryKeySecrets,
+    key_pool: Arc<Mutex<crate::key_pool::SharedKeyPool>>,
     log_health: Option<Arc<LogHealth>>,
+}
+
+fn now_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 单次上游请求：复用鉴权头剥离与托管 Authorization 替换，统计与日志不含正文或密钥。
+#[allow(clippy::too_many_arguments)]
+fn run_upstream_once(
+    ctx: &Ctx,
+    route: &Route,
+    path: &str,
+    req: &Request,
+    url: &str,
+    key_plain: &str,
+    outgoing: &[u8],
+) -> Result<ureq::http::Response<ureq::Body>, String> {
+    let override_auth = format!("Bearer {key_plain}");
+    let mut builder = ureq::http::Request::builder()
+        .method(req.method.as_str())
+        .uri(url);
+    for (k, v) in &req.headers {
+        let lower = k.to_ascii_lowercase();
+        if HOP_BY_HOP.contains(&lower.as_str()) || lower == "host" || lower == "content-length" {
+            continue;
+        }
+        if AGGREGATED_STRIP_HEADERS.contains(&lower.as_str()) {
+            continue;
+        }
+        builder = builder.header(k, v);
+    }
+    builder = builder.header("Authorization", override_auth.as_str());
+    let upstream_req = builder.body(outgoing.to_vec()).map_err(|e| {
+        let summary = format!("构造上游请求失败：{e}");
+        ctx.stats.record_entry_upstream_error(&route.name, &summary);
+        e.to_string()
+    })?;
+    ctx.agent.run(upstream_req).map_err(|e| {
+        let summary = format!("上游连接失败：{e}");
+        ctx.stats.record_entry_upstream_error(&route.name, &summary);
+        log::warn!(
+            "upstream 转发失败 route={} path={} err={}",
+            route.name,
+            path,
+            redact_secret_like_tokens(&e.to_string())
+        );
+        e.to_string()
+    })
+}
+
+fn send_upstream_connect_error(stream: &mut TcpStream, detail: &str) -> io::Result<bool> {
+    send_json(
+        stream,
+        502,
+        json!({"error": "upstream error", "detail": redact_secret_like_tokens(detail)}),
+        true,
+    )?;
+    Ok(false)
+}
+
+/// 原样转发上游响应（头部/流式/小错误摘要规则与原单 Key 路径完全一致）。
+#[allow(clippy::too_many_arguments)]
+fn forward_response_to_client(
+    stream: &mut TcpStream,
+    req: &Request,
+    ctx: &Ctx,
+    route: &Route,
+    path: &str,
+    resp: ureq::http::Response<ureq::Body>,
+    report: &crate::rewrite::RewriteReport,
+    outgoing_len: usize,
+    originator: &str,
+    started: Instant,
+) -> io::Result<bool> {
+    let status = resp.status().as_u16();
+    let length: Option<usize> = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok());
+
+    let resp_hdrs = resp_headers(&resp);
+    let small_error = status >= 400 && length.is_some_and(|l| l <= ERROR_BODY_LIMIT);
+    if small_error {
+        let mut body_bytes = Vec::new();
+        let mut reader = resp.into_body().into_reader();
+        let _ = reader.read_to_end(&mut body_bytes);
+        return send_buffered_body(stream, req, ctx, route, status, resp_hdrs, body_bytes);
+    }
+    if status >= 400 {
+        ctx.stats.record_entry_status(&route.name, status, None);
+    }
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for (k, v) in resp_hdrs {
+        let lower = k.to_ascii_lowercase();
+        if HOP_BY_HOP.contains(&lower.as_str()) || lower == "content-length" {
+            continue;
+        }
+        headers.push((k, v));
+    }
+    let chunked = length.is_none();
+    if chunked {
+        headers.push(("Transfer-Encoding".to_string(), "chunked".to_string()));
+    } else {
+        headers.push(("Content-Length".to_string(), length.unwrap().to_string()));
+    }
+    write_head(stream, status, &headers)?;
+    let is_head = req.method.eq_ignore_ascii_case("HEAD");
+    if !is_head {
+        if let Err(e) = pump(resp.into_body().into_reader(), stream, chunked, &ctx.stats) {
+            log::debug!("client disconnected while streaming {path}: {e}");
+        }
+    }
+
+    log_request_complete(
+        req,
+        route,
+        path,
+        status,
+        originator,
+        req.body.len(),
+        outgoing_len,
+        report,
+        started,
+    );
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn log_request_complete(
+    req: &Request,
+    route: &Route,
+    path: &str,
+    status: u16,
+    originator: &str,
+    in_bytes: usize,
+    out_bytes: usize,
+    report: &crate::rewrite::RewriteReport,
+    started: Instant,
+) {
+    let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+    log::info!(
+        "{} {} route={} originator={} status={} {:.0}ms bytes={}->{} orphan={} tool={} empty_msg={} empty_part={} empty_rs={} enc_strip={} note={} drop={} normalize={} agent_msg={} img_slim={} img_text={}",
+        req.method,
+        path,
+        route.name,
+        if originator.is_empty() { "(未标注)" } else { originator },
+        status,
+        elapsed,
+        in_bytes,
+        out_bytes,
+        report.orphan_outputs,
+        report.tool_rounds_repaired,
+        report.empty_messages_dropped,
+        report.empty_parts_stripped,
+        report.empty_reasoning_dropped,
+        report.unverifiable_encrypted_content_stripped,
+        report.web_search_noted,
+        report.web_search_dropped,
+        report.web_search_normalized,
+        report.agent_messages_normalized,
+        report.images_slimmed,
+        report.image_tool_results_text_only,
+    );
+    if !report.notes.is_empty() {
+        log::info!("route={} 备注：{}", route.name, report.notes.join("; "));
+    }
+}
+
+/// 发送已读入内存的响应体（用于非配额 429 原样回传或全部冷却时回传原始配额错误）。
+fn send_buffered_body(
+    stream: &mut TcpStream,
+    req: &Request,
+    ctx: &Ctx,
+    route: &Route,
+    status: u16,
+    resp_hdrs: Vec<(String, String)>,
+    body_bytes: Vec<u8>,
+) -> io::Result<bool> {
+    let summary = summarize_error_body(&body_bytes);
+    ctx.stats
+        .record_entry_status(&route.name, status, Some(&summary));
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for (k, v) in resp_hdrs {
+        let lower = k.to_ascii_lowercase();
+        if HOP_BY_HOP.contains(&lower.as_str()) || lower == "content-length" {
+            continue;
+        }
+        headers.push((k, v));
+    }
+    headers.push(("Content-Length".to_string(), body_bytes.len().to_string()));
+    write_head(stream, status, &headers)?;
+    if !req.method.eq_ignore_ascii_case("HEAD") {
+        stream.write_all(&body_bytes)?;
+    }
+    stream.flush()?;
+    if !summary.is_empty() {
+        log::warn!(
+            "上游 {status} route={} path={}：{summary}",
+            route.name,
+            req.target
+        );
+    }
+    Ok(true)
+}
+
+/// 多 Key 池转发：稳定映射 + 明确配额错误且未向客户端发字节时最多换 Key 重试一次。
+#[allow(clippy::too_many_arguments)]
+fn forward_pool_request(
+    stream: &mut TcpStream,
+    req: &Request,
+    ctx: &Ctx,
+    route: &Route,
+    model_str: &str,
+    real_model: &str,
+    parsed_body: &serde_json::Value,
+    path: &str,
+    url: &str,
+    outgoing: &[u8],
+    report: &crate::rewrite::RewriteReport,
+    originator: &str,
+    started: Instant,
+) -> io::Result<bool> {
+    use crate::key_pool::SelectParams;
+    use std::collections::HashSet;
+
+    let shared_pool = ctx.key_pool.lock().unwrap().clone();
+    let configured_key_ids: HashSet<String> = ctx
+        .entry_key_secrets
+        .lock()
+        .unwrap()
+        .get(&route.name)
+        .map(|m| {
+            m.iter()
+                .filter(|(_, v)| !v.trim().is_empty())
+                .map(|(k, _)| k.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let keys_meta = crate::key_pool::effective_keys_for_route(route);
+    let provider = crate::balance::route_provider(route);
+
+    let mut chosen_id = shared_pool.lock().unwrap().select_key(&SelectParams {
+        entry_key: &route.name,
+        real_model,
+        provider,
+        keys_meta: &keys_meta,
+        configured_key_ids: &configured_key_ids,
+        body: parsed_body,
+        now_ms: now_epoch_ms(),
+    });
+    let Some(mut chosen) = chosen_id.take() else {
+        return reject_aggregated(
+            stream,
+            req,
+            path,
+            429,
+            "insufficient_quota",
+            "entry_keys_unavailable",
+            "入口当前无可用 API Key（额度耗尽或冷却中）",
+            Some(model_str),
+        );
+    };
+
+    let mut switched = false;
+    loop {
+        let plain_key: Option<String> = ctx
+            .entry_key_secrets
+            .lock()
+            .unwrap()
+            .get(&route.name)
+            .and_then(|m| m.get(&chosen))
+            .cloned()
+            .filter(|k| !k.trim().is_empty());
+        let Some(plain_key) = plain_key else {
+            return reject_aggregated(
+                stream,
+                req,
+                path,
+                401,
+                "authentication_error",
+                "missing_entry_api_key",
+                format!("聚合入口 {} 未配置 API Key", route.name),
+                Some(model_str),
+            );
+        };
+        let resp = match run_upstream_once(ctx, route, path, req, url, &plain_key, outgoing) {
+            Ok(r) => r,
+            Err(detail) => return send_upstream_connect_error(stream, &detail),
+        };
+        let status = resp.status().as_u16();
+        if !switched && status == 429 {
+            let resp_hdrs = resp_headers(&resp);
+            let mut body_bytes = Vec::new();
+            let reader = resp.into_body().into_reader();
+            let _ = reader
+                .take((ERROR_BODY_LIMIT + 1) as u64)
+                .read_to_end(&mut body_bytes);
+            if crate::key_pool::is_quota_exhausted_error(status, &body_bytes) {
+                let now_ms = now_epoch_ms();
+                let backup = {
+                    let mut pool = shared_pool.lock().unwrap();
+                    let snap = pool.snapshot(&route.name, &chosen).cloned();
+                    let kind = crate::key_pool::infer_quota_window_kind(
+                        &body_bytes,
+                        provider,
+                        snap.as_ref(),
+                        now_ms,
+                    );
+                    pool.record_quota_cooldown(&route.name, &chosen, kind, now_ms);
+                    let exclude: HashSet<String> = [chosen.clone()].into_iter().collect();
+                    pool.select_backup(
+                        &SelectParams {
+                            entry_key: &route.name,
+                            real_model,
+                            provider,
+                            keys_meta: &keys_meta,
+                            configured_key_ids: &configured_key_ids,
+                            body: parsed_body,
+                            now_ms,
+                        },
+                        &exclude,
+                    )
+                };
+                if let Some(backup_id) = backup {
+                    log::info!(
+                        "配额耗尽切换备用 Key route={} from_key_id={} to_key_id={}",
+                        route.name,
+                        chosen,
+                        backup_id
+                    );
+                    chosen = backup_id;
+                    switched = true;
+                    continue;
+                }
+                // 所有备用 Key 均冷却/不可选：回传原始配额错误与上游恢复信息（如 Retry-After）。
+                log::info!(
+                    "配额错误无可用备用 Key，保留原始配额错误 route={} key_id={}",
+                    route.name,
+                    chosen
+                );
+                return send_buffered_body(stream, req, ctx, route, status, resp_hdrs, body_bytes);
+            }
+            // 非配额 429（如 RPM 限流）：绝不切换，原样回传。
+            return send_buffered_body(stream, req, ctx, route, status, resp_hdrs, body_bytes);
+        }
+        if switched && status < 400 {
+            // 备用成功后才更新粘性映射。
+            shared_pool.lock().unwrap().commit_mapping(
+                &route.name,
+                real_model,
+                parsed_body,
+                &chosen,
+                now_epoch_ms(),
+            );
+        }
+        return forward_response_to_client(
+            stream,
+            req,
+            ctx,
+            route,
+            path,
+            resp,
+            report,
+            outgoing.len(),
+            originator,
+            started,
+        );
+    }
 }
 
 /// 处理单个请求（在连接线程内调用）。
@@ -755,28 +1132,6 @@ fn handle_request(stream: &mut TcpStream, req: &Request, ctx: &Ctx) -> io::Resul
         None => path.clone(),
     };
 
-    // 鉴权隔离：必须使用入口托管 Key 替换 Authorization（绝不透传官方 token / 占位符），缺失即 fail closed。
-    let Some(key) = ctx
-        .entry_secrets
-        .lock()
-        .unwrap()
-        .get(&route.name)
-        .cloned()
-        .filter(|k| !k.trim().is_empty())
-    else {
-        return reject_aggregated(
-            stream,
-            req,
-            &path,
-            401,
-            "authentication_error",
-            "missing_entry_api_key",
-            format!("聚合入口 {} 未配置 API Key", route.name),
-            Some(model_str),
-        );
-    };
-    let override_auth = format!("Bearer {key}");
-
     let originator = req.header("originator").unwrap_or("").to_string();
     ctx.stats.record_client(&originator);
 
@@ -790,149 +1145,62 @@ fn handle_request(stream: &mut TcpStream, req: &Request, ctx: &Ctx) -> io::Resul
         .into_bytes();
     ctx.stats.record_for_entry(Some(&route.name), &report);
 
-    // 目标 URL = upstream base（去尾斜杠）+ rest（去重 /v1）
     let url = join_upstream_url(&route.upstream, &rest);
 
-    let mut builder = ureq::http::Request::builder()
-        .method(req.method.as_str())
-        .uri(&url);
-    for (k, v) in &req.headers {
-        let lower = k.to_ascii_lowercase();
-        if HOP_BY_HOP.contains(&lower.as_str()) || lower == "host" || lower == "content-length" {
-            continue;
-        }
-        if AGGREGATED_STRIP_HEADERS.contains(&lower.as_str()) {
-            continue;
-        }
-        builder = builder.header(k, v);
-    }
-    builder = builder.header("Authorization", override_auth.as_str());
-    let upstream_req = match builder.body(outgoing.clone()) {
-        Ok(r) => r,
-        Err(e) => {
-            let summary = format!("构造上游请求失败：{e}");
-            ctx.stats.record_entry_upstream_error(&route.name, &summary);
-            send_json(
+    // 旧无 keys 配置走原单密钥路径（行为完全不变）；配置 keys 的入口走共享快照池路径。
+    if !route.keys_explicit {
+        let Some(key) = ctx
+            .entry_secrets
+            .lock()
+            .unwrap()
+            .get(&route.name)
+            .cloned()
+            .filter(|k| !k.trim().is_empty())
+        else {
+            return reject_aggregated(
                 stream,
-                502,
-                json!({"error": "upstream error", "detail": redact_secret_like_tokens(&e.to_string())}),
-                true,
-            )?;
-            return Ok(false);
-        }
-    };
-
-    let resp = match ctx.agent.run(upstream_req) {
-        Ok(r) => r,
-        Err(e) => {
-            let summary = format!("上游连接失败：{e}");
-            ctx.stats.record_entry_upstream_error(&route.name, &summary);
-            log::warn!(
-                "upstream 转发失败 route={} path={path} err={}",
-                route.name,
-                redact_secret_like_tokens(&e.to_string())
+                req,
+                &path,
+                401,
+                "authentication_error",
+                "missing_entry_api_key",
+                format!("聚合入口 {} 未配置 API Key", route.name),
+                Some(model_str),
             );
-            send_json(
-                stream,
-                502,
-                json!({"error": "upstream error", "detail": redact_secret_like_tokens(&e.to_string())}),
-                true,
-            )?;
-            return Ok(false);
-        }
-    };
-
-    let status = resp.status().as_u16();
-    let length: Option<usize> = resp
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse().ok());
-
-    // 小错误体先读下来记摘要，再原样回给客户端（先取响应头，再消费 body）
-    let resp_hdrs = resp_headers(&resp);
-    let small_error = status >= 400 && length.is_some_and(|l| l <= ERROR_BODY_LIMIT);
-    if small_error {
-        let mut body_bytes = Vec::new();
-        let mut reader = resp.into_body().into_reader();
-        let _ = reader.read_to_end(&mut body_bytes);
-        let summary = summarize_error_body(&body_bytes);
-        ctx.stats
-            .record_entry_status(&route.name, status, Some(&summary));
-        let mut headers: Vec<(String, String)> = Vec::new();
-        for (k, v) in resp_hdrs {
-            let lower = k.to_ascii_lowercase();
-            if HOP_BY_HOP.contains(&lower.as_str()) || lower == "content-length" {
-                continue;
-            }
-            headers.push((k, v));
-        }
-        headers.push(("Content-Length".to_string(), body_bytes.len().to_string()));
-        write_head(stream, status, &headers)?;
-        stream.write_all(&body_bytes)?;
-        stream.flush()?;
-        if !summary.is_empty() {
-            log::warn!(
-                "上游 {status} route={} path={}：{summary}",
-                route.name,
-                req.target
-            );
-        }
-    } else {
-        if status >= 400 {
-            ctx.stats.record_entry_status(&route.name, status, None);
-        }
-        let mut headers: Vec<(String, String)> = Vec::new();
-        for (k, v) in resp_hdrs {
-            let lower = k.to_ascii_lowercase();
-            if HOP_BY_HOP.contains(&lower.as_str()) || lower == "content-length" {
-                continue;
-            }
-            headers.push((k, v));
-        }
-        let chunked = length.is_none();
-        if chunked {
-            headers.push(("Transfer-Encoding".to_string(), "chunked".to_string()));
-        } else {
-            headers.push(("Content-Length".to_string(), length.unwrap().to_string()));
-        }
-        write_head(stream, status, &headers)?;
-        let is_head = req.method.eq_ignore_ascii_case("HEAD");
-        if !is_head {
-            if let Err(e) = pump(resp.into_body().into_reader(), stream, chunked, &ctx.stats) {
-                log::debug!("client disconnected while streaming {path}: {e}");
-            }
-        }
+        };
+        let resp = match run_upstream_once(ctx, route, &path, req, &url, &key, &outgoing) {
+            Ok(r) => r,
+            Err(detail) => return send_upstream_connect_error(stream, &detail),
+        };
+        return forward_response_to_client(
+            stream,
+            req,
+            ctx,
+            route,
+            &path,
+            resp,
+            &report,
+            outgoing.len(),
+            &originator,
+            started,
+        );
     }
 
-    let elapsed = started.elapsed().as_secs_f64() * 1000.0;
-    log::info!(
-        "{} {} route={} originator={} status={} {:.0}ms bytes={}->{} orphan={} tool={} empty_msg={} empty_part={} empty_rs={} enc_strip={} note={} drop={} normalize={} agent_msg={} img_slim={} img_text={}",
-        req.method,
-        path,
-        route.name,
-        if originator.is_empty() { "(未标注)" } else { &originator },
-        status,
-        elapsed,
-        req.body.len(),
-        outgoing.len(),
-        report.orphan_outputs,
-        report.tool_rounds_repaired,
-        report.empty_messages_dropped,
-        report.empty_parts_stripped,
-        report.empty_reasoning_dropped,
-        report.unverifiable_encrypted_content_stripped,
-        report.web_search_noted,
-        report.web_search_dropped,
-        report.web_search_normalized,
-        report.agent_messages_normalized,
-        report.images_slimmed,
-        report.image_tool_results_text_only,
-    );
-    if !report.notes.is_empty() {
-        log::info!("route={} 备注：{}", route.name, report.notes.join("; "));
-    }
-    Ok(true)
+    forward_pool_request(
+        stream,
+        req,
+        ctx,
+        route,
+        model_str,
+        real_model,
+        &parsed_body,
+        &path,
+        &url,
+        &outgoing,
+        &report,
+        &originator,
+        started,
+    )
 }
 
 /// 复制响应头为 (name, value) 列表（需要在消费 body 前完成）。
@@ -1003,6 +1271,8 @@ pub struct ServerHandle {
     accept_thread: Option<JoinHandle<()>>,
     stats: Arc<Stats>,
     entry_secrets: EntrySecrets,
+    entry_key_secrets: EntryKeySecrets,
+    key_pool: Arc<Mutex<crate::key_pool::SharedKeyPool>>,
 }
 
 impl ServerHandle {
@@ -1016,13 +1286,60 @@ impl ServerHandle {
 
     /// 热更新某入口的托管 API Key（`None` 表示清除）。
     pub fn set_entry_secret(&self, entry_key: &str, plaintext: Option<String>) {
-        let mut guard = self.entry_secrets.lock().unwrap();
-        match plaintext {
-            Some(k) if !k.trim().is_empty() => {
-                guard.insert(entry_key.to_string(), k);
+        self.set_entry_key_secret(entry_key, "default", plaintext);
+    }
+
+    /// 热更新 `(entryKey, keyId)` 的托管 API Key；`default` 同步更新旧单密钥表。
+    pub fn set_entry_key_secret(&self, entry_key: &str, key_id: &str, plaintext: Option<String>) {
+        let clean: Option<String> = plaintext.and_then(|k| {
+            let t = k.trim().to_string();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t)
             }
-            _ => {
-                guard.remove(entry_key);
+        });
+        if key_id == "default" {
+            let mut guard = self.entry_secrets.lock().unwrap();
+            match &clean {
+                Some(k) => {
+                    guard.insert(entry_key.to_string(), k.clone());
+                }
+                None => {
+                    guard.remove(entry_key);
+                }
+            }
+        }
+        {
+            let mut pool_guard = self.entry_key_secrets.lock().unwrap();
+            let entry_map = pool_guard.entry(entry_key.to_string()).or_default();
+            match clean {
+                Some(k) => {
+                    entry_map.insert(key_id.to_string(), k);
+                }
+                None => {
+                    entry_map.remove(key_id);
+                }
+            }
+        }
+    }
+
+    /// 绑定与 Tauri 共享的额度快照池，并批量注入池化明文密钥（启动时先注入再放行流量）。
+    pub fn configure_pool(
+        &self,
+        pool: crate::key_pool::SharedKeyPool,
+        secrets: HashMap<(String, String), String>,
+    ) {
+        *self.key_pool.lock().unwrap() = pool;
+        {
+            let mut legacy = self.entry_secrets.lock().unwrap();
+            let mut map = self.entry_key_secrets.lock().unwrap();
+            map.clear();
+            for ((entry, kid), plain) in secrets {
+                if kid == "default" {
+                    legacy.insert(entry.clone(), plain.clone());
+                }
+                map.entry(entry).or_default().insert(kid, plain);
             }
         }
     }
@@ -1090,12 +1407,23 @@ pub fn start_with_secrets(
         .accept_encoding(ureq::config::AutoHeaderValue::None)
         .build()
         .into();
+    let mut initial_pool: HashMap<String, HashMap<String, String>> = HashMap::new();
+    for (k, v) in &initial_secrets {
+        initial_pool
+            .entry(k.clone())
+            .or_default()
+            .insert("default".to_string(), v.clone());
+    }
     let entry_secrets: EntrySecrets = Arc::new(Mutex::new(initial_secrets));
+    let entry_key_secrets: EntryKeySecrets = Arc::new(Mutex::new(initial_pool));
+    let key_pool = Arc::new(Mutex::new(crate::key_pool::KeyPoolState::shared()));
     let ctx = Arc::new(Ctx {
         config,
         stats: stats.clone(),
         agent,
         entry_secrets: entry_secrets.clone(),
+        entry_key_secrets: entry_key_secrets.clone(),
+        key_pool: key_pool.clone(),
         log_health,
     });
     let active_conns = Arc::new(AtomicUsize::new(0));
@@ -1143,6 +1471,8 @@ pub fn start_with_secrets(
         accept_thread: Some(accept_thread),
         stats,
         entry_secrets,
+        entry_key_secrets,
+        key_pool,
     })
 }
 

@@ -42,6 +42,7 @@ export default function SettingsModal({
   appInfo,
   updateBusy,
   updateMessage,
+  updateMessageKind,
   onCheckUpdate,
   onDownloadUpdate,
   onInstallUpdate,
@@ -74,6 +75,7 @@ export default function SettingsModal({
   appInfo: AppInfo | null;
   updateBusy: boolean;
   updateMessage: string | null;
+  updateMessageKind?: "ok" | "err";
   onCheckUpdate: () => void;
   onDownloadUpdate: () => void;
   onInstallUpdate: () => void;
@@ -177,6 +179,7 @@ export default function SettingsModal({
                 appInfo={appInfo}
                 busy={updateBusy}
                 message={updateMessage}
+                messageKind={updateMessageKind}
                 onCheck={onCheckUpdate}
                 onDownload={onDownloadUpdate}
                 onInstall={onInstallUpdate}

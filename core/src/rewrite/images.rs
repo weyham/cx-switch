@@ -31,21 +31,50 @@ pub fn slim_image_output(item: &Value) -> Value {
     if let Some(parts) = item.get_mut("output").and_then(Value::as_array_mut) {
         for part in parts.iter_mut() {
             if part.get("type").and_then(Value::as_str) == Some("input_image") {
-                let url_len = part
-                    .get("image_url")
-                    .and_then(Value::as_str)
-                    .map_or(0, |s| s.len());
-                let mb = url_len as f64 / 1024.0 / 1024.0;
-                *part = json!({
-                    "type": "input_text",
-                    "text": format!(
-                        "[图片输出已省略：原始 base64 约 {mb:.1} MB，为通过上游体积限制已移除。调用：{call_id}]"
-                    ),
-                });
+                *part = slim_placeholder(part, &call_id);
             }
         }
     }
     item
+}
+
+fn slim_placeholder(part: &Value, call_id: &str) -> Value {
+    let url_len = part
+        .get("image_url")
+        .and_then(Value::as_str)
+        .map_or(0, |s| s.len());
+    let mb = url_len as f64 / 1024.0 / 1024.0;
+    json!({
+        "type": "input_text",
+        "text": format!(
+            "[图片输出已省略：原始 base64 约 {mb:.1} MB，为通过上游体积限制已移除。调用：{call_id}]"
+        ),
+    })
+}
+
+/// 只把 `output` 数组中指定下标的 `input_image` 部分替换为占位文本，返回 `(新条目, 替换张数)`。
+pub fn slim_image_output_parts(
+    item: &Value,
+    selected_output_indices: &std::collections::BTreeSet<usize>,
+) -> (Value, usize) {
+    let mut item = item.clone();
+    let call_id = item
+        .get("call_id")
+        .and_then(Value::as_str)
+        .unwrap_or("?")
+        .to_string();
+    let mut replaced = 0usize;
+    if let Some(parts) = item.get_mut("output").and_then(Value::as_array_mut) {
+        for (idx, part) in parts.iter_mut().enumerate() {
+            if part.get("type").and_then(Value::as_str) == Some("input_image")
+                && selected_output_indices.contains(&idx)
+            {
+                *part = slim_placeholder(part, &call_id);
+                replaced += 1;
+            }
+        }
+    }
+    (item, replaced)
 }
 
 /// 请求体超限时，从最旧的图片条目开始替换为占位文本，保留最近 `keep_recent` 张。

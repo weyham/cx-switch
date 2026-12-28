@@ -1,0 +1,736 @@
+//! 单入口 Key 池端到端代理测试：本地 mock 上游 + 真实代理 TCP 客户端（不访问真实上游）。
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use halcyon_core::config::{
+    BalanceCfg, Config, EntryKeyMeta, EntryModel, Preset, ResolvedConfig, UpstreamEntry,
+};
+use halcyon_core::key_pool::KeyPoolState;
+use halcyon_core::server;
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+const KEY_A: &str = "sk-key-a-aaaaaaaaaaaa";
+const KEY_B: &str = "sk-key-b-bbbbbbbbbbbb";
+
+#[derive(Debug, Clone)]
+struct CapturedReq {
+    path: String,
+    authorization: Option<String>,
+    leaked_headers: Vec<String>,
+    body: Vec<u8>,
+}
+
+struct MockReply {
+    status: u16,
+    body: Vec<u8>,
+    content_type: &'static str,
+    extra: Vec<(String, String)>,
+    close_delimited: bool,
+}
+
+impl MockReply {
+    fn json(status: u16, body: &str) -> Self {
+        Self {
+            status,
+            body: body.as_bytes().to_vec(),
+            content_type: "application/json",
+            extra: Vec::new(),
+            close_delimited: false,
+        }
+    }
+}
+
+struct MockUpstream {
+    addr: SocketAddr,
+    requests: Arc<Mutex<Vec<CapturedReq>>>,
+    balance_hits: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl MockUpstream {
+    fn responses(&self) -> Vec<CapturedReq> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| !r.path.contains("usages") && !r.path.contains("quota"))
+            .cloned()
+            .collect()
+    }
+}
+
+impl Drop for MockUpstream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+fn start_mock<F>(handler: F) -> MockUpstream
+where
+    F: Fn(&CapturedReq) -> MockReply + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let handler = Arc::new(handler);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let balance_hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let reqs_bg = requests.clone();
+    let bal_bg = balance_hits.clone();
+
+    let join = thread::spawn(move || {
+        while !stop_bg.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let h = handler.clone();
+                    let rq = reqs_bg.clone();
+                    let bh = bal_bg.clone();
+                    thread::spawn(move || {
+                        // 非阻塞监听 accept 出的 socket 在 Windows 上可能继承非阻塞模式，必须显式切回阻塞。
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut reader = BufReader::new(match stream.try_clone() {
+                            Ok(s) => s,
+                            Err(_) => return,
+                        });
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                break;
+                            }
+                            let mut parts = line.split_whitespace();
+                            let _method = parts.next().unwrap_or("");
+                            let req_path = parts.next().unwrap_or("").to_string();
+                            let mut content_len = 0usize;
+                            let mut authorization = None;
+                            let mut leaked_headers = Vec::new();
+                            loop {
+                                line.clear();
+                                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                                    break;
+                                }
+                                if let Some((k, v)) = line.split_once(':') {
+                                    let lk = k.trim().to_ascii_lowercase();
+                                    let val = v.trim().to_string();
+                                    match lk.as_str() {
+                                        "content-length" => content_len = val.parse().unwrap_or(0),
+                                        "authorization" => authorization = Some(val),
+                                        "chatgpt-account-id"
+                                        | "x-api-key"
+                                        | "api-key"
+                                        | "proxy-authorization" => {
+                                            leaked_headers.push(format!("{lk}: {val}"))
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            let mut body = vec![0u8; content_len];
+                            if reader.read_exact(&mut body).is_err() {
+                                break;
+                            }
+                            if req_path.contains("usages") || req_path.contains("quota") {
+                                bh.fetch_add(1, Ordering::SeqCst);
+                            }
+                            let cap = CapturedReq {
+                                path: req_path,
+                                authorization,
+                                leaked_headers,
+                                body,
+                            };
+                            rq.lock().unwrap().push(cap.clone());
+                            let reply = h(&cap);
+                            let close_conn = reply.close_delimited;
+                            let reason = match reply.status {
+                                200 => "OK",
+                                401 => "Unauthorized",
+                                403 => "Forbidden",
+                                413 => "Payload Too Large",
+                                429 => "Too Many Requests",
+                                500 => "Internal Server Error",
+                                503 => "Service Unavailable",
+                                _ => "Status",
+                            };
+                            let mut head = if reply.close_delimited {
+                                format!(
+                                    "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nConnection: close\r\n",
+                                    reply.status, reason, reply.content_type
+                                )
+                            } else {
+                                format!(
+                                    "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
+                                    reply.status,
+                                    reason,
+                                    reply.content_type,
+                                    reply.body.len()
+                                )
+                            };
+                            for (k, v) in reply.extra {
+                                head.push_str(&format!("{k}: {v}\r\n"));
+                            }
+                            head.push_str("\r\n");
+                            if stream.write_all(head.as_bytes()).is_err()
+                                || stream.write_all(&reply.body).is_err()
+                                || stream.flush().is_err()
+                            {
+                                return;
+                            }
+                            if close_conn {
+                                break;
+                            }
+                        }
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                        let _ = reader
+                            .get_mut()
+                            .set_read_timeout(Some(Duration::from_millis(200)));
+                        let mut sink = Vec::new();
+                        let _ = reader.read_to_end(&mut sink);
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    MockUpstream {
+        addr,
+        requests,
+        balance_hits,
+        stop,
+        join: Some(join),
+    }
+}
+fn build_cfg(upstream_addr: SocketAddr, keys: Vec<EntryKeyMeta>, preset: Preset) -> ResolvedConfig {
+    let mut entries = BTreeMap::new();
+    entries.insert(
+        "pool".to_string(),
+        UpstreamEntry {
+            display_name: "Pool".to_string(),
+            enabled: true,
+            preset: Some(preset),
+            upstream: format!("http://{upstream_addr}/v1"),
+            models: vec![EntryModel {
+                id: "m".to_string(),
+                ..Default::default()
+            }],
+            keys: if keys.is_empty() { None } else { Some(keys) },
+            balance: Some(BalanceCfg {
+                url: Some(format!("http://{upstream_addr}/usages")),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    ResolvedConfig::try_from(Config {
+        listen: "127.0.0.1:0".to_string(),
+        entries,
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+fn kmeta(id: &str, priority: i64) -> EntryKeyMeta {
+    EntryKeyMeta {
+        id: id.to_string(),
+        label: id.to_string(),
+        enabled: true,
+        priority,
+    }
+}
+
+fn http_post_proxy(
+    proxy_addr: SocketAddr,
+    body: &serde_json::Value,
+    extra_headers: &[(&str, &str)],
+) -> (u16, String, Vec<u8>) {
+    let raw_body = serde_json::to_string(body).unwrap();
+    let mut stream = TcpStream::connect(proxy_addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut head = format!(
+        "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n",
+        raw_body.len()
+    );
+    for (k, v) in extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(raw_body.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    parse_http_response(&raw)
+}
+
+fn parse_http_response(raw: &[u8]) -> (u16, String, Vec<u8>) {
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP 响应缺少头部结束符");
+    let head = String::from_utf8_lossy(&raw[..sep]).to_string();
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body_raw = &raw[sep + 4..];
+    if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos < body_raw.len() {
+            let Some(line_end) = body_raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+                break;
+            };
+            let size_str = String::from_utf8_lossy(&body_raw[pos..pos + line_end]);
+            let size_hex = size_str.split(';').next().unwrap_or("0").trim();
+            let Ok(size) = usize::from_str_radix(size_hex, 16) else {
+                break;
+            };
+            pos += line_end + 2;
+            if size == 0 || pos + size > body_raw.len() {
+                break;
+            }
+            out.extend_from_slice(&body_raw[pos..pos + size]);
+            pos += size + 2;
+        }
+        (status, head, out)
+    } else {
+        (status, head, body_raw.to_vec())
+    }
+}
+
+fn quota_429_body(msg: &str) -> String {
+    serde_json::json!({
+        "error": { "type": "insufficient_quota", "code": "insufficient_quota", "message": msg }
+    })
+    .to_string()
+}
+
+#[test]
+fn quota_error_switches_once_maps_after_success_and_isolates_auth() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mock = start_mock(|req| {
+        if req.authorization.as_ref() == Some(&format!("Bearer {KEY_A}")) {
+            let mut r = MockReply::json(429, &quota_429_body("key A quota exhausted"));
+            r.extra.push(("Retry-After".to_string(), "90".to_string()));
+            r
+        } else if req.authorization.as_ref() == Some(&format!("Bearer {KEY_B}")) {
+            MockReply::json(200, r#"{"servedBy":"B"}"#)
+        } else {
+            MockReply::json(401, r#"{"error":"unexpected key"}"#)
+        }
+    });
+    let keys = vec![kmeta("k1", 0), kmeta("k2", 1)];
+    let cfg = build_cfg(mock.addr, keys, Preset::Generic);
+    let mut initial = HashMap::new();
+    initial.insert("pool".to_string(), KEY_A.to_string()); // 故意给旧表 A，池表再指定 k1/k2
+    let handle = server::start_with_secrets(cfg, None, initial).unwrap();
+    let pool = KeyPoolState::shared();
+    let mut pool_secrets = HashMap::new();
+    pool_secrets.insert(("pool".to_string(), "k1".to_string()), KEY_A.to_string());
+    pool_secrets.insert(("pool".to_string(), "k2".to_string()), KEY_B.to_string());
+    handle.configure_pool(pool.clone(), pool_secrets);
+
+    let body =
+        serde_json::json!({"model": "hcy-pool/m", "prompt_cache_key": "sess-1", "input": "ping"});
+    let inbound = [
+        ("Authorization", "Bearer OFFICIAL-CHATGPT-TOKEN"),
+        ("chatgpt-account-id", "official-account-id"),
+        ("x-api-key", "inbound-x-api-key"),
+        ("api-key", "inbound-api-key"),
+    ];
+    let (status, _head, resp_body) = http_post_proxy(handle.addr(), &body, &inbound);
+    assert_eq!(
+        status,
+        200,
+        "备用 Key 应成功返回，body={}",
+        String::from_utf8_lossy(&resp_body)
+    );
+    assert!(String::from_utf8_lossy(&resp_body).contains("servedBy"));
+
+    {
+        let reqs = mock.responses();
+        assert_eq!(reqs.len(), 2, "第一次失败 + 切换一次 = 共 2 次上游请求");
+        assert_eq!(
+            reqs[0].authorization.as_ref(),
+            Some(&format!("Bearer {KEY_A}"))
+        );
+        assert_eq!(
+            reqs[1].authorization.as_ref(),
+            Some(&format!("Bearer {KEY_B}"))
+        );
+        for r in &reqs {
+            assert!(
+                r.leaked_headers.is_empty(),
+                "入站凭据头未剥离：{:?}",
+                r.leaked_headers
+            );
+            assert!(!String::from_utf8_lossy(&r.body).contains("OFFICIAL-CHATGPT-TOKEN"));
+        }
+    }
+    {
+        let p = pool.lock().unwrap();
+        assert_eq!(
+            p.current_mapping("pool", &body, "m").as_deref(),
+            Some("k2"),
+            "备用成功后映射更新为 k2"
+        );
+        assert!(
+            p.key_has_active_cooldown("pool", "k1", now_ms()),
+            "失败的 k1 记录冷却"
+        );
+    }
+
+    // 下一次同 stableId 请求直接用 k2（不重复先打 A）。
+    let (s2, _, b2) = http_post_proxy(handle.addr(), &body, &inbound);
+    assert_eq!(s2, 200, "body={}", String::from_utf8_lossy(&b2));
+    assert!(String::from_utf8_lossy(&b2).contains("servedBy"));
+    {
+        let reqs = mock.responses();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(
+            reqs[2].authorization.as_ref(),
+            Some(&format!("Bearer {KEY_B}"))
+        );
+    }
+    // 路由全程不自行请求额度接口。
+    assert_eq!(mock.balance_hits.load(Ordering::SeqCst), 0);
+    handle.shutdown();
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+#[test]
+fn non_quota_errors_never_switch_and_preserve_original_body() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mode: Arc<Mutex<(u16, String)>> = Arc::new(Mutex::new((429, String::new())));
+    let mode_bg = mode.clone();
+    let mock = start_mock(move |req| {
+        if req.authorization.as_ref() == Some(&format!("Bearer {KEY_A}")) {
+            let m = mode_bg.lock().unwrap();
+            MockReply::json(m.0, &m.1)
+        } else {
+            MockReply::json(200, r#"{"servedBy":"B"}"#)
+        }
+    });
+    let cfg = build_cfg(
+        mock.addr,
+        vec![kmeta("k1", 0), kmeta("k2", 1)],
+        Preset::Generic,
+    );
+    let handle = server::start_with_secrets(cfg, None, HashMap::new()).unwrap();
+    let pool = KeyPoolState::shared();
+    let mut ps = HashMap::new();
+    ps.insert(("pool".to_string(), "k1".to_string()), KEY_A.to_string());
+    ps.insert(("pool".to_string(), "k2".to_string()), KEY_B.to_string());
+    handle.configure_pool(pool.clone(), ps);
+
+    let cases = vec![
+        (429u16, r#"{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"Rate limit reached for requests"}}"#.to_string()),
+        (401, r#"{"error":{"message":"invalid token"}}"#.to_string()),
+        (403, r#"{"error":{"message":"forbidden"}}"#.to_string()),
+        (413, r#"{"error":{"message":"payload too large"}}"#.to_string()),
+        (500, r#"{"error":{"message":"internal error"}}"#.to_string()),
+        (503, r#"{"error":{"message":"service unavailable"}}"#.to_string()),
+    ];
+    for (i, (code, body_str)) in cases.into_iter().enumerate() {
+        *mode.lock().unwrap() = (code, body_str.clone());
+        let before = mock.responses().len();
+        let req_body =
+            serde_json::json!({"model":"hcy-pool/m","prompt_cache_key":format!("nq-{i}")});
+        let (status, _h, got_body) = http_post_proxy(handle.addr(), &req_body, &[]);
+        assert_eq!(status, code, "非配额状态 {code} 原样返回");
+        assert_eq!(
+            String::from_utf8_lossy(&got_body),
+            body_str,
+            "错误正文原样保留"
+        );
+        let after = mock.responses().len();
+        assert_eq!(
+            after - before,
+            1,
+            "非配额错误绝不切换 Key（上游只收到 1 次）"
+        );
+        let p = pool.lock().unwrap();
+        assert!(
+            !p.key_has_active_cooldown("pool", "k1", now_ms()),
+            "非配额错误不得给 k1 记冷却"
+        );
+        assert_ne!(
+            p.current_mapping("pool", &req_body, "m").as_deref(),
+            Some("k2")
+        );
+    }
+    handle.shutdown();
+}
+
+#[test]
+fn streaming_after_bytes_sent_never_switches() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mock = start_mock(|req| {
+        if req.authorization.as_ref() == Some(&format!("Bearer {KEY_A}")) {
+            // 200 流已开始输出，且流内带有 quota 错误字样后中断连接（无结束 chunk）。
+            MockReply {
+                status: 200,
+                body: b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\ndata: {\"type\":\"error\",\"error\":{\"code\":\"insufficient_quota\"}}\n\n".to_vec(),
+                content_type: "text/event-stream",
+                extra: Vec::new(),
+                close_delimited: true,
+            }
+        } else {
+            MockReply::json(200, r#"{"servedBy":"B"}"#)
+        }
+    });
+    let cfg = build_cfg(
+        mock.addr,
+        vec![kmeta("k1", 0), kmeta("k2", 1)],
+        Preset::Generic,
+    );
+    let handle = server::start_with_secrets(cfg, None, HashMap::new()).unwrap();
+    let pool = KeyPoolState::shared();
+    let mut ps = HashMap::new();
+    ps.insert(("pool".to_string(), "k1".to_string()), KEY_A.to_string());
+    ps.insert(("pool".to_string(), "k2".to_string()), KEY_B.to_string());
+    handle.configure_pool(pool.clone(), ps);
+
+    let body =
+        serde_json::json!({"model":"hcy-pool/m","prompt_cache_key":"stream-1","stream":true});
+    let (status, head, got) = http_post_proxy(handle.addr(), &body, &[]);
+    assert_eq!(status, 200);
+    assert!(head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked"));
+    let text = String::from_utf8_lossy(&got);
+    assert!(text.contains("partial") && text.contains("insufficient_quota"));
+    assert_eq!(mock.responses().len(), 1, "一旦开始流式输出绝不换 Key 重试");
+    assert!(!pool
+        .lock()
+        .unwrap()
+        .key_has_active_cooldown("pool", "k1", now_ms()));
+    handle.shutdown();
+}
+
+#[test]
+fn backup_cooling_returns_original_quota_error_then_snapshot_recovers() {
+    use halcyon_core::balance::{Provider, QuotaRow};
+    use halcyon_core::key_pool::WindowKind;
+
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mock = start_mock(|req| {
+        if req.authorization.as_ref() == Some(&format!("Bearer {KEY_A}")) {
+            let mut r = MockReply::json(429, &quota_429_body("KEY-A-ORIGINAL-QUOTA"));
+            r.extra.push(("Retry-After".to_string(), "45".to_string()));
+            r
+        } else {
+            MockReply::json(200, r#"{"servedBy":"B"}"#)
+        }
+    });
+    let cfg = build_cfg(
+        mock.addr,
+        vec![kmeta("k1", 0), kmeta("k2", 1)],
+        Preset::Kimi,
+    );
+    let handle = server::start_with_secrets(cfg, None, HashMap::new()).unwrap();
+    let pool = KeyPoolState::shared();
+    let mut ps = HashMap::new();
+    ps.insert(("pool".to_string(), "k1".to_string()), KEY_A.to_string());
+    ps.insert(("pool".to_string(), "k2".to_string()), KEY_B.to_string());
+    handle.configure_pool(pool.clone(), ps);
+
+    let month_row = |pct: i64| QuotaRow {
+        label: "月编程额度".to_string(),
+        pct: Some(pct),
+        reset: None,
+        reset_at_ms: None,
+        window_secs: Some(2_592_000),
+        detail: None,
+    };
+    let now = now_ms();
+    {
+        let mut p = pool.lock().unwrap();
+        p.put_snapshot(
+            "pool",
+            "k1",
+            vec![month_row(20)],
+            "ok".into(),
+            Some(now),
+            Provider::Kimi,
+            now,
+        );
+        p.put_snapshot(
+            "pool",
+            "k2",
+            vec![month_row(20)],
+            "ok".into(),
+            Some(now),
+            Provider::Kimi,
+            now,
+        );
+        // k2 预先进入无 reset 冷却（冷却到下一次快照更新）。
+        p.record_quota_cooldown("pool", "k2", WindowKind::MonthCode, now);
+        assert!(p.key_has_active_cooldown("pool", "k2", now_ms()));
+    }
+
+    let body = serde_json::json!({"model":"hcy-pool/m","prompt_cache_key":"cool-sess"});
+    let (status, head, got) = http_post_proxy(handle.addr(), &body, &[]);
+    assert_eq!(status, 429);
+    assert!(
+        String::from_utf8_lossy(&got).contains("KEY-A-ORIGINAL-QUOTA"),
+        "返回原始配额错误正文"
+    );
+    assert!(
+        head.to_ascii_lowercase().contains("retry-after: 45"),
+        "保留上游恢复信息 Retry-After"
+    );
+    assert_eq!(
+        mock.responses().len(),
+        1,
+        "备用冷却时不应打备用上游，也不二次重试"
+    );
+
+    // 下一次轮询写入新快照（seq 前进）解除无 reset 冷却。
+    let later = now_ms() + 50;
+    pool.lock().unwrap().put_snapshot(
+        "pool",
+        "k2",
+        vec![month_row(10)],
+        "ok".to_string(),
+        Some(later),
+        Provider::Kimi,
+        later,
+    );
+    assert!(!pool
+        .lock()
+        .unwrap()
+        .key_has_active_cooldown("pool", "k2", later + 1));
+
+    // 新会话请求：k1 仍在冷却，k2 已恢复 -> 直接路由到 k2。
+    let body2 = serde_json::json!({"model":"hcy-pool/m","prompt_cache_key":"cool-sess-next"});
+    let (s2, _h2, b2) = http_post_proxy(handle.addr(), &body2, &[]);
+    assert_eq!(s2, 200, "body={}", String::from_utf8_lossy(&b2));
+    assert!(String::from_utf8_lossy(&b2).contains("servedBy"));
+    let reqs = mock.responses();
+    assert_eq!(
+        reqs[reqs.len() - 1].authorization.as_ref(),
+        Some(&format!("Bearer {KEY_B}"))
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn legacy_single_key_unchanged_and_missing_key_fails_closed() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mode: Arc<Mutex<u16>> = Arc::new(Mutex::new(200));
+    let mode_bg = mode.clone();
+    let mock = start_mock(move |req| {
+        let st = *mode_bg.lock().unwrap();
+        if st == 200 {
+            assert_eq!(req.authorization.as_ref(), Some(&format!("Bearer {KEY_A}")));
+            MockReply::json(200, r#"{"ok":"legacy"}"#)
+        } else {
+            MockReply::json(429, &quota_429_body("legacy quota"))
+        }
+    });
+    let cfg = build_cfg(mock.addr, Vec::new(), Preset::Generic);
+    let mut initial = HashMap::new();
+    initial.insert("pool".to_string(), KEY_A.to_string());
+    let handle = server::start_with_secrets(cfg, None, initial).unwrap();
+
+    let body = serde_json::json!({"model":"hcy-pool/m","input":"legacy"});
+    let inbound = [("Authorization", "Bearer PROXY_MANAGED")];
+    let (s1, _h1, b1) = http_post_proxy(handle.addr(), &body, &inbound);
+    assert_eq!(s1, 200);
+    assert_eq!(String::from_utf8_lossy(&b1), r#"{"ok":"legacy"}"#);
+    assert!(mock.requests.lock().unwrap()[0].leaked_headers.is_empty());
+
+    *mode.lock().unwrap() = 429;
+    let before = mock.responses().len();
+    let (s2, _h2, b2) = http_post_proxy(handle.addr(), &body, &inbound);
+    assert_eq!(s2, 429);
+    assert!(String::from_utf8_lossy(&b2).contains("legacy quota"));
+    assert_eq!(
+        mock.responses().len() - before,
+        1,
+        "单 Key 配额错误不反复重试"
+    );
+    handle.shutdown();
+
+    // 缺失托管 Key：fail closed 401 且不发上游。
+    let cfg2 = build_cfg(mock.addr, Vec::new(), Preset::Generic);
+    let handle2 = server::start_with_secrets(cfg2, None, HashMap::new()).unwrap();
+    let before2 = mock.responses().len();
+    let (s3, _h3, b3) = http_post_proxy(handle2.addr(), &body, &inbound);
+    assert_eq!(s3, 401);
+    assert!(String::from_utf8_lossy(&b3).contains("missing_entry_api_key"));
+    assert_eq!(mock.responses().len(), before2, "缺失 Key 绝不请求上游");
+    handle2.shutdown();
+}
+
+#[test]
+fn backup_also_quota_fails_no_second_switch_and_keeps_old_mapping() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mock = start_mock(|req| {
+        if req.authorization.as_ref() == Some(&format!("Bearer {KEY_A}")) {
+            MockReply::json(429, &quota_429_body("quota-from-A"))
+        } else if req.authorization.as_ref() == Some(&format!("Bearer {KEY_B}")) {
+            MockReply::json(429, &quota_429_body("quota-from-B"))
+        } else {
+            MockReply::json(401, "unknown key")
+        }
+    });
+    let cfg = build_cfg(
+        mock.addr,
+        vec![kmeta("k1", 0), kmeta("k2", 1)],
+        Preset::Generic,
+    );
+    let handle = server::start_with_secrets(cfg, None, HashMap::new()).unwrap();
+    let pool = KeyPoolState::shared();
+    let mut ps = HashMap::new();
+    ps.insert(("pool".to_string(), "k1".to_string()), KEY_A.to_string());
+    ps.insert(("pool".to_string(), "k2".to_string()), KEY_B.to_string());
+    handle.configure_pool(pool.clone(), ps);
+
+    let body = serde_json::json!({"model":"hcy-pool/m","prompt_cache_key":"double-fail"});
+    let (status, _h, got) = http_post_proxy(handle.addr(), &body, &[]);
+    assert_eq!(status, 429);
+    assert!(
+        String::from_utf8_lossy(&got).contains("quota-from-B"),
+        "最多切换一次后回传备用响应"
+    );
+    let reqs = mock.responses();
+    assert_eq!(reqs.len(), 2, "首次 + 最多一次切换 = 2 次上游调用");
+    let p = pool.lock().unwrap();
+    assert_eq!(
+        p.current_mapping("pool", &body, "m").as_deref(),
+        Some("k1"),
+        "备用未成功（非 <400）不得更新映射到 k2"
+    );
+    assert!(p.key_has_active_cooldown("pool", "k1", now_ms()));
+    handle.shutdown();
+}

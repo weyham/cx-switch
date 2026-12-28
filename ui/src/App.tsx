@@ -52,6 +52,11 @@ export default function App() {
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updateMessage, setUpdateMessage] = useState<string | null>(null);
+  const [updateMessageKind, setUpdateMessageKind] = useState<"ok" | "err">("ok");
+  const showUpdateMessage = (text: string | null, kind: "ok" | "err" = "ok") => {
+    setUpdateMessage(text);
+    setUpdateMessageKind(kind);
+  };
   const [compatReport, setCompatReport] = useState<CompatReport | null>(null);
   const [compatBusy, setCompatBusy] = useState(false);
   const [compatCopied, setCompatCopied] = useState(false);
@@ -213,7 +218,7 @@ export default function App() {
       try {
         setAppInfo(await invoke<AppInfo>("get_app_info"));
       } catch (e) {
-        setUpdateMessage(`读取应用信息失败：${e}`);
+        showUpdateMessage(`读取应用信息失败：${e}`, "err");
       }
       try {
         setRuntimeInfo(await invoke<RuntimeInfo>("get_runtime_info"));
@@ -231,13 +236,13 @@ export default function App() {
 
   const checkUpdate = async () => {
     setUpdateBusy(true);
-    setUpdateMessage(null);
+    showUpdateMessage(null);
     try {
       const result = await invoke<AppInfo>("check_update");
       setAppInfo(result);
-      setUpdateMessage(result.update_note);
+      showUpdateMessage(result.update_note, result.update_status === "检查失败" ? "err" : "ok");
     } catch (e) {
-      setUpdateMessage(`检查更新失败：${e}`);
+      showUpdateMessage(`检查更新失败：${e}`, "err");
     } finally {
       setUpdateBusy(false);
     }
@@ -247,7 +252,7 @@ export default function App() {
     try {
       await invoke("open_external_url", { url });
     } catch (e) {
-      setUpdateMessage(`打开链接失败：${e}`);
+      showUpdateMessage(`打开链接失败：${e}`, "err");
     }
   };
 
@@ -256,9 +261,9 @@ export default function App() {
     try {
       const result = await invoke<AppInfo>("update_download");
       setAppInfo(result);
-      setUpdateMessage(result.update_note);
+      showUpdateMessage(result.update_note, result.update_status === "检查失败" ? "err" : "ok");
     } catch (e) {
-      setUpdateMessage(`下载更新失败：${e}`);
+      showUpdateMessage(`下载更新失败：${e}`, "err");
     } finally {
       setUpdateBusy(false);
     }
@@ -269,7 +274,7 @@ export default function App() {
     try {
       await invoke("update_install");
     } catch (e) {
-      setUpdateMessage(`安装更新失败：${e}`);
+      showUpdateMessage(`安装更新失败：${e}`, "err");
       setUpdateBusy(false);
     }
   };
@@ -314,9 +319,13 @@ export default function App() {
     setRepairInput(value);
   }, []);
 
-  const previewMigration = async () => {
-    const input = repairInput.trim();
-    if (!input || unifiedBusy || autoQueue?.executing || repairProgress || previewRequest.current) return;
+  const previewMigration = async (targetInput?: string) => {
+    const input = (targetInput ?? repairInput).trim();
+    if (!input) {
+      setUnifiedError("请先指定任务 ID 或深链，再进行迁移预检");
+      return;
+    }
+    if (unifiedBusy || autoQueue?.executing || repairProgress || previewRequest.current) return;
     const request = { stale: false };
     previewRequest.current = request;
     setPreview("loading");
@@ -330,13 +339,22 @@ export default function App() {
     setPreview(request.stale ? null : result);
   };
 
-  const scanUnified = async (single: boolean, includeArchived = false): Promise<UnifiedTask[] | null> => {
+  const scanUnified = async (
+    single: boolean,
+    includeArchived = false,
+    targetInput?: string,
+  ): Promise<UnifiedTask[] | null> => {
+    const trimmedTarget = (targetInput ?? repairInput).trim();
+    if (single && !trimmedTarget) {
+      setUnifiedError("请先输入任务 ID 或深链，空输入不会执行全量诊断");
+      return null;
+    }
     setUnifiedBusy(true);
     setScanning(true);
     setUnifiedError(null);
     try {
       const res = await invoke<UnifiedScanReport>("scan_unified", {
-        input: single ? repairInput.trim() : null,
+        input: single ? trimmedTarget : null,
         includeArchived,
       });
       setUnifiedTasks(res.tasks);
@@ -390,32 +408,6 @@ export default function App() {
     } catch (e) {
       setUnifiedError(`${e}`);
       return false;
-    } finally {
-      submittingRepairs.current = false;
-      setUnifiedBusy(false);
-      void refreshAutoQueue();
-    }
-  };
-
-  const enqueueImageSlim = async (threadIds: string[]): Promise<ProviderChangeReport | null> => {
-    if (repairUnavailable || submittingRepairs.current || threadIds.length === 0) return null;
-    submittingRepairs.current = true;
-    setUnifiedBusy(true);
-    setUnifiedError(null);
-    try {
-      const report = await invoke<ProviderChangeReport>("enqueue_image_slim", { threadIds });
-      handleProviderChangeReport(report);
-      if (report.enqueued > 0 && !autoQueue?.codex_running) {
-        try {
-          await runAutoRepair();
-        } catch {
-          /* 队列由后台 tick 接管 */
-        }
-      }
-      return report;
-    } catch (e) {
-      setUnifiedError(`${e}`);
-      return null;
     } finally {
       submittingRepairs.current = false;
       setUnifiedBusy(false);
@@ -720,7 +712,7 @@ export default function App() {
             defaultModel={defaultModel}
             onScan={scanUnified}
             onRepairSelected={enqueueRepairs}
-            onEnqueueImageSlim={enqueueImageSlim}
+            onRefreshQueue={refreshAutoQueue}
             repairUnavailable={repairUnavailable}
             compatReport={compatReport}
             compatBusy={compatBusy}
@@ -758,6 +750,7 @@ export default function App() {
           appInfo={appInfo}
           updateBusy={updateBusy}
           updateMessage={updateMessage}
+          updateMessageKind={updateMessageKind}
           onCheckUpdate={checkUpdate}
           onDownloadUpdate={downloadUpdate}
           onInstallUpdate={installUpdate}

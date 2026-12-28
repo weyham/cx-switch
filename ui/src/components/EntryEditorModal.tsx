@@ -1,17 +1,24 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
+  effectiveEntryKeys,
   inferEffectivePreset,
+  KEY_POOL_POLICY_TEXT,
+  nextKeyPoolId,
+  type EntryKeyMeta,
   mergeSelectedModels,
   PRESET_META,
   type ApiKeyStatus,
   type EntryRow,
   type FetchedModel,
+  type PoolKeyStatus,
   type FetchModelsResult,
   type ImageMultiToolMode,
   type Preset,
 } from "../types";
 import FetchedModelPickerModal from "./FetchedModelPickerModal";
+import ReasoningLevelsEditor from "./ReasoningLevelsEditor";
+import { canonicalReasoningLevels, fallbackReasoningLevel, normalizeModelReasoningLevels, REASONING_LEVELS, unknownReasoningLevels } from "../reasoning";
 
 const PRESET_OPTIONS: Array<{ value: Preset | ""; label: string }> = [
   { value: "", label: "自动识别" },
@@ -41,8 +48,11 @@ export default function EntryEditorModal({
   const [draft, setDraft] = useState<EntryRow>(() => ({
     ...initial,
     models: initial.models.map((m) => ({ ...m })),
+    keys: initial.keys ? initial.keys.map((k) => ({ ...k })) : undefined,
   }));
-  const [apiKeyDraft, setApiKeyDraft] = useState("");
+  const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
+  const [poolStatuses, setPoolStatuses] = useState<Record<string, { configured: boolean; masked: string | null }>>({});
+  const usedKeyIdsRef = useRef<Set<string>>(new Set(effectiveEntryKeys(initial.keys).map((k) => k.id)));
   const [keyBusy, setKeyBusy] = useState(false);
   const [keyMsg, setKeyMsg] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [saving, setSaving] = useState(false);
@@ -54,12 +64,21 @@ export default function EntryEditorModal({
   const [fetchedModels, setFetchedModels] = useState<FetchedModel[] | null>(null);
   const [fetchedUrl, setFetchedUrl] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [metadataAvailable, setMetadataAvailable] = useState<boolean | undefined>(undefined);
+  const [metadataEnriched, setMetadataEnriched] = useState<boolean | undefined>(undefined);
 
   const keyTrimmed = draft.key.trim();
   const effectivePreset = inferEffectivePreset(draft.preset, draft.upstream);
   const presetInfo = PRESET_META[effectivePreset];
 
   const patch = (partial: Partial<EntryRow>) => setDraft((d) => ({ ...d, ...partial }));
+
+  const patchModel = (index: number, partial: Partial<(typeof draft.models)[number]>) => {
+    setDraft((current) => ({
+      ...current,
+      models: current.models.map((model, i) => (i === index ? { ...model, ...partial } : model)),
+    }));
+  };
 
   const selectPreset = (next: Preset | "") => {
     setDraft((d) => {
@@ -73,38 +92,115 @@ export default function EntryEditorModal({
     });
   };
 
-  const handleSaveKeyNow = async () => {
-    const secret = apiKeyDraft.trim();
-    if (!keyTrimmed || !secret || draft.isNew) return;
+  const poolList = effectiveEntryKeys(draft.keys);
+
+  const refreshPoolStatuses = async (entryKey = keyTrimmed) => {
+    if (!entryKey || draft.isNew) return;
+    try {
+      const raw = await invoke<PoolKeyStatus[] | { statuses: PoolKeyStatus[] }>("get_entry_key_statuses", { entryKey });
+      const list = Array.isArray(raw) ? raw : (raw.statuses ?? []);
+      const map: Record<string, { configured: boolean; masked: string | null }> = {};
+      for (const item of list) {
+        map[item.keyId] = { configured: Boolean(item.configured), masked: item.masked ?? null };
+      }
+      setPoolStatuses(map);
+    } catch {
+      /* 后端命令尚未合入时保留默认 Key 旧状态展示 */
+    }
+  };
+
+  useEffect(() => {
+    if (!initial.isNew && initial.key.trim()) void refreshPoolStatuses(initial.key.trim());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const statusOfPoolKey = (item: EntryKeyMeta) => {
+    const st = poolStatuses[item.id];
+    if (st) return st;
+    if (item.id === 'default' && keyStatus) {
+      return { configured: Boolean(keyStatus.configured), masked: keyStatus.mask };
+    }
+    return { configured: false, masked: null };
+  };
+
+  const patchPoolMeta = (keyId: string, partial: Partial<EntryKeyMeta>) => {
+    setDraft((d) => ({
+      ...d,
+      keys: effectiveEntryKeys(d.keys).map((k) =>
+        k.id === keyId ? { ...k, ...partial } : { ...k },
+      ),
+    }));
+  };
+
+  const addPoolKey = () => {
+    const id = nextKeyPoolId(usedKeyIdsRef.current);
+    usedKeyIdsRef.current.add(id);
+    const maxPriority = poolList.reduce((m, k) => Math.max(m, k.priority), 0);
+    const item: EntryKeyMeta = {
+      id,
+      label: `Key ${poolList.length + 1}`,
+      enabled: true,
+      priority: poolList.length === 0 ? 0 : maxPriority + 1,
+    };
+    patch({ keys: [...poolList.map((k) => ({ ...k })), item] });
+  };
+
+  const setPoolSecret = async (item: EntryKeyMeta) => {
+    if (draft.isNew || !keyTrimmed) {
+      setKeyMsg({ kind: "err", text: "请先保存入口（底部「保存」）后再设置 API Key，避免产生孤立 secrets" });
+      return;
+    }
+    const secret = (keyDrafts[item.id] ?? "").trim();
+    if (!secret) {
+      setKeyMsg({ kind: "err", text: `请先输入「${item.label}」的 API Key` });
+      return;
+    }
+    if (keyBusy) return;
     setKeyBusy(true);
     setKeyMsg(null);
     try {
-      await invoke("set_entry_api_key", { key: keyTrimmed, apiKey: secret });
-      setApiKeyDraft("");
-      setKeyMsg({ kind: "ok", text: "API Key 已受控保存（不回显明文）" });
+      await invoke("set_entry_api_key", { entryKey: keyTrimmed, keyId: item.id, apiKey: secret });
+      setKeyDrafts((prev) => {
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
+      await refreshPoolStatuses();
       onRefreshKeys();
+      setKeyMsg({ kind: "ok", text: `已受控保存「${item.label}」的 API Key（不回显明文）` });
     } catch (e) {
-      setKeyMsg({ kind: "err", text: `保存 Key 失败：${e}` });
+      setKeyMsg({ kind: "err", text: `保存 Key「${item.label}」失败：${e}` });
     } finally {
       setKeyBusy(false);
     }
   };
 
-  const handleClearKey = async () => {
-    if (!keyTrimmed || draft.isNew) return;
+  const removePoolKey = async (item: EntryKeyMeta) => {
+    if (draft.isNew || !keyTrimmed) {
+      patch({ keys: poolList.filter((k) => k.id !== item.id).map((k) => ({ ...k })) });
+      setKeyMsg({ kind: "ok", text: "已移除未保存的本地 Key 行（未调用密钥接口）" });
+      return;
+    }
+    if (keyBusy) return;
     setKeyBusy(true);
     setKeyMsg(null);
     try {
-      await invoke("clear_entry_api_key", { key: keyTrimmed });
-      setKeyMsg({ kind: "ok", text: "API Key 已清除" });
+      await invoke("delete_entry_api_key", { entryKey: keyTrimmed, keyId: item.id });
+      patch({ keys: poolList.filter((k) => k.id !== item.id).map((k) => ({ ...k })) });
+      setKeyDrafts((prev) => {
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
+      await refreshPoolStatuses();
       onRefreshKeys();
+      setKeyMsg({ kind: "ok", text: `已删除「${item.label}」的密钥，点击底部「保存」同步 Key 池元数据` });
     } catch (e) {
-      setKeyMsg({ kind: "err", text: `清除 Key 失败：${e}` });
+      setKeyMsg({ kind: "err", text: `删除 Key「${item.label}」失败：${e}，元数据行已保留` });
     } finally {
       setKeyBusy(false);
     }
   };
-
   const runFetchModels = async () => {
     const upstream = draft.upstream.trim();
     if (!upstream) {
@@ -117,10 +213,12 @@ export default function EntryEditorModal({
       const res = await invoke<FetchModelsResult>("fetch_entry_models", {
         entryKey: keyTrimmed,
         upstream,
-        apiKey: apiKeyDraft.trim() || null,
+        apiKey: keyDrafts.default?.trim() || null,
       });
       setFetchedModels(res.models);
       setFetchedUrl(res.url_used);
+      setMetadataAvailable(res.metadataAvailable);
+      setMetadataEnriched(res.metadataEnriched);
       setPickerOpen(true);
     } catch (e) {
       setFetchError(`${e}`);
@@ -152,15 +250,45 @@ export default function EntryEditorModal({
       setError("上游地址必须以 http:// 或 https:// 开头");
       return;
     }
+    for (const model of draft.models) {
+      const unknown = unknownReasoningLevels(model.supported_reasoning_levels);
+      if (unknown.length > 0) {
+        setError(`模型 ${model.id || "未命名"} 包含不支持的推理档位：${unknown.join(", ")}`);
+        return;
+      }
+      const explicitDefault = model.default_reasoning_level?.trim().toLowerCase() || "";
+      if (explicitDefault && (!REASONING_LEVELS.includes(explicitDefault as (typeof REASONING_LEVELS)[number]))) {
+        setError(`模型 ${model.id || "未命名"} 的默认档位无效：${explicitDefault}`);
+        return;
+      }
+    }
     setSaving(true);
     try {
-      const errMsg = await onSave(draft, apiKeyDraft.trim());
+      const payload: EntryRow = {
+        ...draft,
+        models: draft.models.map((model) => ({
+          ...model,
+          supported_reasoning_levels: normalizeModelReasoningLevels(model.supported_reasoning_levels),
+          default_reasoning_level: fallbackReasoningLevel(
+            canonicalReasoningLevels(model.supported_reasoning_levels),
+            model.default_reasoning_level,
+          ),
+        })),
+      };
+      const errMsg = await onSave(payload, "");
       if (errMsg) {
         setError(errMsg);
         return;
       }
-      setApiKeyDraft("");
-      onClose();
+      setKeyDrafts({});
+      if (draft.isNew) {
+        const savedKey = keyTrimmed;
+        setDraft((d) => ({ ...d, key: savedKey, isNew: false, keys: payload.keys }));
+        setKeyMsg({ kind: "ok", text: `入口「${savedKey}」已保存，现在可设置或添加池内 Key` });
+        void refreshPoolStatuses(savedKey);
+      } else {
+        onClose();
+      }
     } finally {
       setSaving(false);
     }
@@ -240,52 +368,103 @@ export default function EntryEditorModal({
             </div>
           </section>
 
-          <section className="editor-section">
+          <section className="editor-section" aria-label="API Key 池">
             <div className="editor-section-head">
-              <h3>API Key</h3>
-              {keyStatus?.configured ? (
-                <span className="pill pill-ok">
-                  已配置 {keyStatus.mask ?? "***"}（{keyStatus.storage}）
-                </span>
-              ) : (
-                <span className="pill pill-warn">未配置</span>
-              )}
+              <h3>API Key 池</h3>
+              <div className="routes-actions">
+                {poolList.length === 0 && (
+                  <button type="button" onClick={() => patch({ keys: undefined })}>恢复默认 Key</button>
+                )}
+                <button type="button" onClick={addPoolKey}>+ 添加 Key</button>
+              </div>
             </div>
-            <div className="editor-key-row">
-              <input
-                type="password"
-                className="grow"
-                value={apiKeyDraft}
-                disabled={keyBusy}
-                placeholder={
-                  draft.isNew
-                    ? "输入 API Key，点底部「保存」时将先保存入口再受控写入"
-                    : keyStatus?.configured
-                      ? "输入新 API Key 可覆盖当前已托管密钥"
-                      : "输入 API Key 后点「保存 Key」或直接点底部「保存」"
-                }
-                onChange={(e) => setApiKeyDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !draft.isNew && apiKeyDraft.trim() && !keyBusy) {
-                    e.preventDefault();
-                    void handleSaveKeyNow();
-                  }
-                }}
-              />
-              {!draft.isNew && (
-                <button disabled={keyBusy || !apiKeyDraft.trim()} onClick={handleSaveKeyNow}>
-                  {keyBusy ? "保存中…" : "保存 Key"}
-                </button>
-              )}
-              {!draft.isNew && keyStatus?.configured && (
-                <button className="danger-outline" disabled={keyBusy} onClick={handleClearKey}>
-                  清除
-                </button>
-              )}
-            </div>
-            {keyMsg && <div className={`msg ${keyMsg.kind}`}>{keyMsg.text}</div>}
+            <p className="hint">{KEY_POOL_POLICY_TEXT}</p>
+            {draft.isNew && (
+              <div className="msg status-queue" role="note">
+                新入口需先点击底部「保存」写入入口配置，之后才能设置或删除密钥；未保存前不会调用任何密钥接口（可先编辑备注、优先级和启停元数据）。
+              </div>
+            )}
+            {poolList.length === 0 ? (
+              <p className="hint">Key 池暂无行。点击「+ 添加 Key」新增，或点击「恢复默认 Key」。</p>
+            ) : (
+              <div className="key-pool-list">
+                {poolList.map((item) => {
+                  const st = statusOfPoolKey(item);
+                  const configured = st.configured;
+                  return (
+                    <div className="key-pool-row" key={item.id} data-key-id={item.id}>
+                      <div className="key-pool-meta-grid">
+                        <label>
+                          备注名
+                          <input
+                            aria-label={`备注名 ${item.id}`}
+                            value={item.label}
+                            placeholder="默认 Key"
+                            onChange={(e) => patchPoolMeta(item.id, { label: e.target.value })}
+                          />
+                        </label>
+                        <label className="inline-check key-pool-check">
+                          <input
+                            type="checkbox"
+                            aria-label={`启用 ${item.id}`}
+                            checked={item.enabled}
+                            onChange={(e) => patchPoolMeta(item.id, { enabled: e.target.checked })}
+                          />
+                          <span>启用</span>
+                        </label>
+                        <label>
+                          优先级（小优先）
+                          <input
+                            type="number"
+                            aria-label={`优先级 ${item.id}`}
+                            value={item.priority}
+                            onChange={(e) => patchPoolMeta(item.id, { priority: Math.floor(Number(e.target.value) || 0) })}
+                          />
+                        </label>
+                        <div className="key-pool-status">
+                          {configured ? (
+                            <span className="pill pill-ok">已配置 {st.masked ?? "***"}</span>
+                          ) : (
+                            <span className="pill pill-warn">未配置 Key</span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="key-pool-secret-row">
+                        <input
+                          type="password"
+                          className="grow"
+                          aria-label={`密钥输入 ${item.id}`}
+                          placeholder={draft.isNew ? "请先保存入口后再设置密钥" : (configured ? "输入新密钥以更换" : "输入受控 API Key")}
+                          value={keyDrafts[item.id] ?? ""}
+                          disabled={keyBusy}
+                          onChange={(e) => setKeyDrafts((prev) => ({ ...prev, [item.id]: e.target.value }))}
+                        />
+                        <button
+                          type="button"
+                          aria-label={`设置 Key ${item.id}`}
+                          disabled={keyBusy}
+                          onClick={() => void setPoolSecret(item)}
+                        >
+                          {configured ? "更换 Key" : "设置 Key"}
+                        </button>
+                        <button
+                          type="button"
+                          className="danger-outline"
+                          aria-label={`删除 Key ${item.id}`}
+                          disabled={keyBusy}
+                          onClick={() => void removePoolKey(item)}
+                        >
+                          删除
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            <p className="hint">备注、启停与优先级在底部「保存」时写入入口配置（仅元数据，不含密钥明文）；密钥设置/删除即时生效。</p>
+            {keyMsg && <div className={`msg ${keyMsg.kind}`} role={keyMsg.kind === "err" ? "alert" : "status"}>{keyMsg.text}</div>}
           </section>
-
           <section className="editor-section">
             <div className="editor-section-head">
               <div className="editor-title-inline">
@@ -329,47 +508,68 @@ export default function EntryEditorModal({
               <div className="model-table">
                 {draft.models.map((m, mi) => (
                   <div className="model-grid-row" key={mi}>
-                    <input
-                      value={m.id}
-                      placeholder="真实模型 ID，如 kimi-k3"
-                      onChange={(e) => {
-                        const next = draft.models.map((item, j) =>
-                          j === mi ? { ...item, id: e.target.value } : item,
-                        );
-                        patch({ models: next });
-                      }}
-                    />
-                    <input
-                      value={m.display_name ?? ""}
-                      placeholder={`显示名（默认 ${m.id || "模型"}（${draft.display_name || keyTrimmed || "入口"}））`}
-                      onChange={(e) => {
-                        const next = draft.models.map((item, j) =>
-                          j === mi ? { ...item, display_name: e.target.value } : item,
-                        );
-                        patch({ models: next });
-                      }}
-                    />
-                    <input
-                      type="number"
-                      min={0}
-                      value={m.context_window ?? ""}
-                      placeholder="默认 1000000"
-                      title="可选 context_window（默认 1000000，即 1M）"
-                      onChange={(e) => {
-                        const val = e.target.value.trim();
-                        const next = draft.models.map((item, j) =>
-                          j === mi ? { ...item, context_window: val ? Number(val) : null } : item,
-                        );
-                        patch({ models: next });
-                      }}
-                    />
-                    <button
-                      className="link-btn"
-                      onClick={() => patch({ models: draft.models.filter((_, j) => j !== mi) })}
-                    >
-                      移除
-                    </button>
-                  </div>
+                    <div className="model-field-row">
+                      <label className="model-field">
+                        <span>模型 ID</span>
+                        <input
+                          value={m.id}
+                          placeholder="真实模型 ID，如 kimi-k3"
+                          onChange={(e) => {
+                            const next = draft.models.map((item, j) =>
+                              j === mi ? { ...item, id: e.target.value } : item,
+                            );
+                            patch({ models: next });
+                          }}
+                        />
+                      </label>
+                      <label className="model-field">
+                        <span>显示名</span>
+                        <input
+                          value={m.display_name ?? ""}
+                          placeholder={`默认 ${m.id || "模型"}（${draft.display_name || keyTrimmed || "入口"}）`}
+                          onChange={(e) => {
+                            const next = draft.models.map((item, j) =>
+                              j === mi ? { ...item, display_name: e.target.value } : item,
+                            );
+                            patch({ models: next });
+                          }}
+                        />
+                      </label>
+                      <label className="model-field">
+                        <span>上下文窗口</span>
+                        <input
+                          type="number"
+                          min={0}
+                          value={m.context_window ?? ""}
+                          placeholder="默认 1000000"
+                          title="可选 context_window（默认 1000000，即 1M）"
+                          onChange={(e) => {
+                            const val = e.target.value.trim();
+                            const next = draft.models.map((item, j) =>
+                              j === mi ? { ...item, context_window: val ? Number(val) : null } : item,
+                            );
+                            patch({ models: next });
+                          }}
+                        />
+                      </label>
+                      <div className="model-remove-cell">
+                        <button
+                          className="link-btn"
+                          onClick={() => patch({ models: draft.models.filter((_, j) => j !== mi) })}
+                        >
+                          移除
+                        </button>
+                      </div>
+                    </div>
+                    <ReasoningLevelsEditor
+                      levels={m.supported_reasoning_levels}
+                      defaultLevel={m.default_reasoning_level}
+                      onChange={({ levels, defaultLevel }) => patchModel(mi, {
+                        supported_reasoning_levels: levels,
+                        default_reasoning_level: defaultLevel,
+                      })}
+                      ariaLabel={`模型 ${m.id || mi + 1} 推理强度`}
+                    />                  </div>
                 ))}
               </div>
             )}
@@ -461,11 +661,13 @@ export default function EntryEditorModal({
         <FetchedModelPickerModal
           fetched={fetchedModels}
           urlUsed={fetchedUrl}
+          metadataAvailable={metadataAvailable}
+          metadataEnriched={metadataEnriched}
           existingIds={draft.models.map((m) => m.id)}
           loading={fetching}
           onRefresh={() => void runFetchModels()}
           onApply={(ids) => {
-            patch({ models: mergeSelectedModels(draft.models, ids) });
+            patch({ models: mergeSelectedModels(draft.models, ids, fetchedModels) });
             setPickerOpen(false);
           }}
           onClose={() => setPickerOpen(false)}

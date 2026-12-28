@@ -10,6 +10,7 @@ export default function AboutPage({
   appInfo,
   busy,
   message,
+  messageKind,
   onCheck,
   onDownload,
   onInstall,
@@ -24,6 +25,7 @@ export default function AboutPage({
   appInfo: AppInfo | null;
   busy: boolean;
   message: string | null;
+  messageKind?: "ok" | "err";
   onCheck: () => void;
   onDownload: () => void;
   onInstall: () => void;
@@ -46,6 +48,11 @@ export default function AboutPage({
     release_url: null,
   };
   const overallMeta = compatReport ? compatStatusMeta(compatReport.overall) : null;
+  const resolvedMessageKind = messageKind ??
+    (info.update_status === "检查失败" || /失败|错误/.test(message ?? "") ? "err" : "ok");
+  const manualDownloadUrl = info.update_status === "需手动下载"
+    ? (info.release_url || `https://github.com/${info.repository}/releases`)
+    : null;
   const showAbout = section === "all" || section === "about";
   const showCompat = section === "all" || section === "compat";
   return (
@@ -88,8 +95,16 @@ export default function AboutPage({
           <button className="primary" disabled={busy} onClick={onCheck}>{busy ? "检查中…" : "检查更新"}</button>
           {info.update_status === "有更新" && <button className="secondary" disabled={busy} onClick={onDownload}>下载并校验</button>}
           {info.update_status === "待安装" && <button className="primary" disabled={busy} onClick={onInstall}>安装并重启</button>}
-          {message && <span className="msg ok">{message}</span>}
+          {manualDownloadUrl && (
+            <button className="primary" disabled={busy} onClick={() => onOpenExternal(manualDownloadUrl)}>
+              前往 Release 页面手动下载
+            </button>
+          )}
         </div>
+        {manualDownloadUrl && (
+          <p className="hint about-note">当前平台不支持自动安装更新，请点击上方按钮从 Release 页面下载安装包。</p>
+        )}
+        {message && <div className={`msg ${resolvedMessageKind}`} role={resolvedMessageKind === "err" ? "alert" : "status"}>{message}</div>}
         {info.available_version && <p className="hint about-note">可用版本：{info.available_version}</p>}
       </section>
       </>

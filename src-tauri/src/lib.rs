@@ -97,6 +97,8 @@ pub struct ShimState {
     pub secrets: Mutex<halcyon_core::secrets::SecretsStore>,
     /// 路由名 → 余额/额度结果（轮询线程写入）。
     pub balance_rows: Mutex<HashMap<String, RouteBalance>>,
+    /// 共享额度快照与 Key 池运行状态（轮询写入；路由与 UI 共读此快照，不另发额度请求）。
+    pub key_pool: halcyon_core::key_pool::SharedKeyPool,
     /// 余额手动刷新信号（托盘左键触发）。
     pub balance_refresh: Mutex<Option<Sender<()>>>,
     /// 文件日志目标健康状态，随 `/health` 暴露。
@@ -131,6 +133,7 @@ impl Default for ShimState {
             routes: Mutex::new(Vec::new()),
             secrets: Mutex::new(halcyon_core::secrets::SecretsStore::load_default()),
             balance_rows: Mutex::new(HashMap::new()),
+            key_pool: halcyon_core::key_pool::KeyPoolState::shared(),
             balance_refresh: Mutex::new(None),
             log_health: Arc::new(LogHealth::new()),
             auto_repair_mutation: Mutex::new(()),
@@ -173,7 +176,7 @@ fn start_server_inner(app: &AppHandle) {
     *state.routes.lock().unwrap() = resolved.routes.clone();
     *state.usage_display.lock().unwrap() = resolved.usage_display;
     let listen = resolved.listen.clone();
-    let secrets_map = state.secrets.lock().unwrap().resolved_map();
+    let secrets_map = state.secrets.lock().unwrap().resolved_default_map();
     match halcyon_core::server::start_with_secrets(
         resolved,
         Some(state.log_health.clone()),
@@ -181,6 +184,8 @@ fn start_server_inner(app: &AppHandle) {
     ) {
         Ok(handle) => {
             let addr = handle.addr();
+            let pool_secrets = state.secrets.lock().unwrap().resolved_pool_map();
+            handle.configure_pool(state.key_pool.clone(), pool_secrets);
             *state.server.lock().unwrap() = Some(handle);
             *state.last_error.lock().unwrap() = String::new();
             log::info!("代理已启动：http://{addr}（监听 {listen}，配置来源：{source}）");
@@ -376,6 +381,8 @@ pub fn run() {
             commands::get_entry_api_key_statuses,
             commands::set_entry_api_key,
             commands::clear_entry_api_key,
+            commands::delete_entry_api_key,
+            commands::get_entry_key_statuses,
             commands::get_aggregated_models,
             commands::sync_codex_desktop_config,
             commands::fetch_entry_models,
@@ -399,6 +406,8 @@ pub fn run() {
             commands::preview_migration,
             commands::enqueue_unified_repairs,
             commands::enqueue_image_slim,
+            commands::list_thread_images,
+            commands::enqueue_image_slim_selection,
             commands::get_repair_history,
             commands::delete_repair_history_record,
             commands::clear_repair_history,
@@ -410,6 +419,10 @@ pub fn run() {
             commands::get_codex_task_detail,
             commands::get_migration_target_options,
             commands::enqueue_provider_change,
+            commands::enqueue_cwd_repair,
+            commands::approve_subagent_migration,
+            commands::validate_subagent_migration,
+            commands::pick_directory,
             commands::manage_codex_tasks,
             commands::open_task_folder,
             commands::export_tasks_report,

@@ -128,34 +128,118 @@ fn cwd_path(cwd: &str) -> Outcome<Option<PathBuf>> {
     }
 }
 
+fn clean_local_path_string(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        raw.into_owned()
+    }
+}
+
+/// 只读提取任务的父任务链（attached_thread_parent_id 或 source JSON 子代理父任务），防环。
+fn parent_chain_ids(home: &Path, start_id: &str) -> Vec<String> {
+    let sessions = crate::codex_paths::sessions_dir(home);
+    let Some((conn, cols)) = crate::model_repair::open_state_db(&sessions) else {
+        return Vec::new();
+    };
+    let attached_col = if cols.contains("attached_thread_parent_id") {
+        "attached_thread_parent_id"
+    } else {
+        "NULL"
+    };
+    let source_col = if cols.contains("source") {
+        "source"
+    } else {
+        "NULL"
+    };
+    let sql = format!("SELECT {attached_col}, {source_col} FROM threads WHERE id = ?1");
+    let mut chain = Vec::new();
+    let mut current = start_id.to_owned();
+    let mut seen = std::collections::HashSet::from([current.clone()]);
+    for _ in 0..8 {
+        let row: rusqlite::Result<(Option<String>, Option<String>)> =
+            conn.query_row(&sql, [&current], |r| Ok((r.get(0)?, r.get(1)?)));
+        let Ok((attached, source)) = row else { break };
+        let next = attached
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                source
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .and_then(|v| {
+                        v.pointer("/subagent/thread_spawn/parent_thread_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+            });
+        match next {
+            Some(n) if seen.insert(n.clone()) => {
+                chain.push(n.clone());
+                current = n;
+            }
+            _ => break,
+        }
+    }
+    chain
+}
+
 fn mapped_cwd(home: &Path, id: &str, row: &Row) -> Outcome<String> {
     const MAPPING: &str = "目录已失效，无法确认唯一的项目根目录";
     let local = crate::global_state::load_local_projects(home).ok_or(MAPPING)?;
     let assignments = crate::global_state::load_thread_project_assignments(home).ok_or(MAPPING)?;
-    let assigned = assignments[id]["projectId"].as_str().ok_or(MAPPING)?;
-    if row
+    let own_assigned = assignments[id]["projectId"].as_str();
+
+    let project_id = if let Some(assigned) = own_assigned {
+        if row
+            .project
+            .as_deref()
+            .is_some_and(|project| project != assigned)
+        {
+            return Err(MAPPING.into());
+        }
+        assigned.to_string()
+    } else if let Some(pid) = row
         .project
         .as_deref()
-        .is_some_and(|project| project != assigned)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
-        return Err(MAPPING.into());
-    }
+        // 自身无 assignment 时可用 state_5 project_id，再退父任务明确归属。
+        pid.to_string()
+    } else {
+        parent_chain_ids(home, id)
+            .into_iter()
+            .find_map(|ancestor| {
+                assignments[ancestor]["projectId"]
+                    .as_str()
+                    .map(str::to_string)
+            })
+            .ok_or(MAPPING)?
+    };
+
     let mut projects: Box<dyn Iterator<Item = &Value>> = match &local {
         Value::Object(objects) => Box::new(objects.values()),
         Value::Array(list) => Box::new(list.iter()),
         _ => return Err(MAPPING.into()),
     };
-    let project = projects.find(|p| p["id"] == assigned).ok_or(MAPPING)?;
-    if projects.any(|p| p["id"] == assigned) {
+    let project = projects.find(|p| p["id"] == project_id).ok_or(MAPPING)?;
+    if projects.any(|p| p["id"] == project_id) {
         return Err(MAPPING.into());
     }
     let roots = project["rootPaths"].as_array().ok_or(MAPPING)?;
-    let [root] = roots.as_slice() else {
+    let existing: Vec<&str> = roots
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|r| matches!(cwd_path(r), Ok(Some(_))))
+        .collect();
+    if existing.len() != 1 {
         return Err(MAPPING.into());
-    };
-    let root = root.as_str().ok_or(MAPPING)?;
-    cwd_path(root)?.ok_or(MAPPING)?;
-    Ok(root.to_owned())
+    }
+    Ok(clean_local_path_string(Path::new(existing[0])))
 }
 
 #[derive(Default, Deserialize)]
@@ -188,15 +272,14 @@ fn target_effort(home: &Path, saved: Option<&str>) -> Outcome<Option<String>> {
         None => config.base.model_reasoning_effort.as_deref(),
     }
     .or(saved);
-    if effort.is_some_and(|value| {
-        !matches!(
-            value,
-            "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
-        )
-    }) {
+    let normalized = effort.map(|value| value.trim().to_ascii_lowercase());
+    if normalized
+        .as_deref()
+        .is_some_and(|value| !crate::reasoning::is_reasoning_level(value))
+    {
         return Err(SETTINGS.into());
     }
-    Ok(effort.map(str::to_owned))
+    Ok(normalized)
 }
 
 fn optional_text(value: &Value) -> Outcome<Option<&str>> {
@@ -292,14 +375,20 @@ fn target_settings(
             .get_mut("runtime_workspace_roots")
             .filter(|roots| !roots.is_null())
         {
-            for root in roots.as_array_mut().ok_or(SETTINGS)? {
+            let arr = roots.as_array_mut().ok_or(SETTINGS)?;
+            let mut next_roots = Vec::with_capacity(arr.len());
+            for root in std::mem::take(arr) {
                 let old = root.as_str().ok_or(SETTINGS)?;
                 if same_local_directory(old, &old_cwd) {
-                    *root = json!(cwd);
-                } else if cwd_path(old)?.is_none() {
-                    return Err(SETTINGS.into());
+                    next_roots.push(json!(cwd));
+                } else if cwd_path(old)?.is_some() {
+                    next_roots.push(root);
                 }
             }
+            if !next_roots.iter().any(|r| r.as_str() == Some(cwd.as_str())) {
+                next_roots.insert(0, json!(cwd));
+            }
+            *arr = next_roots;
         }
         // 拒绝隐含在权限或环境描述里的旧路径，避免猜测权限映射。
         if cwd_path(&old_cwd)?.is_none()
@@ -711,7 +800,7 @@ fn scan_fast_repair_plan(path: &Path, id: &str, baseline: &Row) -> Result<FastPl
     let mut line = Vec::new();
     let mut digest = Sha256::new();
     let mut total = 0u64;
-    let mut last_ordinal: Option<u64> = None;
+    let mut max_ordinal: Option<u64> = None;
     let mut ends_with_newline = false;
     let mut matched_meta = false;
     let mut guardian_review = false;
@@ -750,10 +839,7 @@ fn scan_fast_repair_plan(path: &Path, id: &str, baseline: &Row) -> Result<FastPl
             matched_meta = true;
         }
         if let Some(ord) = record.get("ordinal").and_then(Value::as_u64) {
-            if last_ordinal.is_some_and(|prev| ord < prev) {
-                return Err("活动分片 ordinal 不单调".into());
-            }
-            last_ordinal = Some(ord);
+            max_ordinal = Some(max_ordinal.map_or(ord, |last| last.max(ord)));
         }
         if record["type"] == "event_msg" && record["payload"]["type"] == "thread_settings_applied" {
             let ts_ok = record
@@ -777,9 +863,9 @@ fn scan_fast_repair_plan(path: &Path, id: &str, baseline: &Row) -> Result<FastPl
     if !ends_with_newline {
         return Err("活动分片末尾缺少换行符".into());
     }
-    let next_ordinal = last_ordinal
+    let next_ordinal = max_ordinal
         .and_then(|o| o.checked_add(1))
-        .ok_or("活动分片缺少连续 ordinal")?;
+        .ok_or("活动分片缺少有效 ordinal")?;
     let settings = settings.ok_or("缺少受支持的 thread_settings_applied 模板")?;
     if settings["model_provider_id"] != baseline.provider
         || settings["model"] != baseline.model
@@ -817,21 +903,76 @@ pub fn fast_repair_model(
     guard: &dyn Fn() -> bool,
     shared_snapshot: Option<&BatchSnapshot>,
 ) -> Outcome<FastRepairOutcome> {
-    fast_repair_model_inner(home, thread_id, info, guard, shared_snapshot, &|_| Ok(()))
+    fast_repair_model_inner(
+        home,
+        thread_id,
+        Some(info),
+        None,
+        guard,
+        shared_snapshot,
+        &|_| Ok(()),
+    )
+}
+
+/// 独立工作目录修复：保留任务当前的 provider/model，只更新 cwd。
+pub fn fast_repair_cwd(
+    home: &Path,
+    thread_id: &str,
+    target_cwd: &Path,
+    guard: &dyn Fn() -> bool,
+    shared_snapshot: Option<&BatchSnapshot>,
+) -> Outcome<FastRepairOutcome> {
+    let sessions_root = crate::codex_paths::sessions_dir(home);
+    let (conn, _) = crate::model_repair::open_state_db(&sessions_root)
+        .ok_or_else(|| "无法只读打开任务索引".to_string())?;
+    let (provider, model) = conn
+        .query_row(
+            "SELECT model_provider, model FROM threads WHERE id = ?1",
+            [thread_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .map_err(|_| "索引中未找到任务记录".to_string())?;
+    let info = ModelInfo {
+        default_provider: provider,
+        default_model: model.clone(),
+        available_models: [model].into_iter().collect(),
+    };
+    fast_repair_model_inner(
+        home,
+        thread_id,
+        Some(&info),
+        Some(target_cwd),
+        guard,
+        shared_snapshot,
+        &|_| Ok(()),
+    )
 }
 
 fn fast_repair_model_inner(
     home: &Path,
     thread_id: &str,
-    info: &ModelInfo,
+    info: Option<&ModelInfo>,
+    target_cwd: Option<&Path>,
     guard: &dyn Fn() -> bool,
     shared_snapshot: Option<&BatchSnapshot>,
     inject: &dyn Fn(Step) -> Outcome<()>,
 ) -> Outcome<FastRepairOutcome> {
     let _serial = MIGRATION.try_lock().map_err(|_| "已有任务迁移正在执行")?;
     allow(guard)?;
-    if info.default_model.trim().is_empty() || info.default_provider.trim().is_empty() {
+    if info.is_some_and(|info| {
+        info.default_model.trim().is_empty() || info.default_provider.trim().is_empty()
+    }) {
         return Ok(FastRepairOutcome::Fallback("目标模型配置为空".into()));
+    }
+    if info.is_none() && target_cwd.is_none() {
+        return Ok(FastRepairOutcome::Fallback("修复目标为空".into()));
+    }
+    if let Some(target) = target_cwd {
+        if !target.is_absolute() || is_network_path(target) || !target.is_dir() {
+            return Ok(FastRepairOutcome::Fallback(
+                "目标工作目录不存在或不可用".into(),
+            ));
+        }
     }
     let Ok(id) = uuid::Uuid::parse_str(thread_id).map(|u| u.to_string()) else {
         return Ok(FastRepairOutcome::Fallback("非 UUID 任务标识".into()));
@@ -861,6 +1002,18 @@ fn fast_repair_model_inner(
         return Ok(FastRepairOutcome::Fallback("索引中未找到任务记录".into()));
     };
     drop(read_only);
+    let derived_info;
+    let info = match info {
+        Some(info) => info,
+        None => {
+            derived_info = ModelInfo {
+                default_provider: baseline.provider.clone(),
+                default_model: baseline.model.clone(),
+                available_models: [baseline.model.clone()].into_iter().collect(),
+            };
+            &derived_info
+        }
+    };
     if baseline.archived || baseline.source.as_deref() == Some(GUARDIAN_REVIEW_SOURCE) {
         return Ok(FastRepairOutcome::Skipped(
             "归档或自动审查任务跳过修复".into(),
@@ -871,7 +1024,7 @@ fn fast_repair_model_inner(
             "提供商不一致，需要单独迁移。未切换模型".into(),
         ));
     }
-    if baseline.model == info.default_model {
+    if baseline.model == info.default_model && target_cwd.is_none() {
         return Ok(FastRepairOutcome::Done(vec![format!(
             "模型：已是目标模型 {}（路径：fast）",
             info.default_model
@@ -915,6 +1068,27 @@ fn fast_repair_model_inner(
     }
 
     plan.settings["model"] = json!(info.default_model);
+    let target_cwd_string = target_cwd.map(clean_local_path_string);
+    if let Some(cwd) = target_cwd_string.as_deref() {
+        if same_local_directory(&baseline.cwd, cwd) {
+            return Ok(FastRepairOutcome::Skipped("工作目录已是目标目录".into()));
+        }
+        plan.settings["cwd"] = json!(cwd);
+        if let Some(roots) = plan
+            .settings
+            .get_mut("runtime_workspace_roots")
+            .and_then(Value::as_array_mut)
+        {
+            for root in roots.iter_mut() {
+                if root
+                    .as_str()
+                    .is_some_and(|old| same_local_directory(old, &baseline.cwd))
+                {
+                    *root = json!(cwd);
+                }
+            }
+        }
+    }
     if let Some(collab) = plan
         .settings
         .pointer_mut("/collaboration_mode/settings")
@@ -1022,7 +1196,7 @@ fn fast_repair_model_inner(
         &mut journal,
         &json!({
             "version": 1,
-            "kind": "fast_model_repair",
+            "kind": if target_cwd.is_some() { "cwd_repair" } else { "fast_model_repair" },
             "state": "pending",
             "backup_batch": nonce,
             "index_backup_batch": snapshot_label,
@@ -1055,16 +1229,21 @@ fn fast_repair_model_inner(
         verify_append(&mut file, &path, stamp_before.0, &append_bytes)?;
         let changed = tx
             .execute(
-                "UPDATE threads SET model = ?1 WHERE id = ?2",
-                params![info.default_model, id],
+                "UPDATE threads SET model = ?1, cwd = ?2 WHERE id = ?3",
+                params![
+                    info.default_model,
+                    target_cwd_string.as_deref().unwrap_or(&baseline.cwd),
+                    id
+                ],
             )
             .map_err(|_| DB_ERROR)?;
         let updated = read_row(&tx, &id)?;
+        let expected_cwd = target_cwd_string.unwrap_or_else(|| baseline.cwd.clone());
         if changed != 1
             || updated.model != info.default_model
             || updated.provider != baseline.provider
             || updated.path != baseline.path
-            || updated.cwd != baseline.cwd
+            || updated.cwd != expected_cwd
             || updated.effort != baseline.effort
             || updated.archived != baseline.archived
         {
@@ -1105,10 +1284,12 @@ fn fast_repair_model_inner(
         return Err(error);
     }
     clear_marker(&marker)?;
-    Ok(FastRepairOutcome::Done(vec![format!(
-        "模型：已切换为 {}（路径：fast）",
-        info.default_model
-    )]))
+    let message = if let Some(cwd) = target_cwd {
+        format!("工作目录：已更新为 {}（路径：fast）", cwd.display())
+    } else {
+        format!("模型：已切换为 {}（路径：fast）", info.default_model)
+    };
+    Ok(FastRepairOutcome::Done(vec![message]))
 }
 
 struct Prepared {
@@ -1445,6 +1626,8 @@ fn verify_append(file: &mut File, path: &Path, len: u64, tail: &[u8]) -> Outcome
 
 #[cfg(test)]
 mod tests {
+    use crate::MIGRATION_TEST_MUTEX as TEST_MIGRATION_SERIAL;
+
     use super::*;
     use std::cell::Cell;
 
@@ -1673,6 +1856,9 @@ mod tests {
     #[test]
     #[ignore = "单独运行大分片队列性能验收"]
     fn benchmark_offline_queue_migration() {
+        let _serial = TEST_MIGRATION_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut sample = fixture("halcyon", "openai");
         let padding = "x".repeat(64 * 1024);
         for n in 7..1159 {
@@ -1687,6 +1873,9 @@ mod tests {
 
     #[test]
     fn migration_writes_append_only_and_is_idempotent_in_both_directions() {
+        let _serial = TEST_MIGRATION_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         exercise_queue(&fixture("halcyon", "openai"));
         exercise_compressed_active_shard();
         exercise_fast_repair_and_batch_snapshot();
@@ -1964,6 +2153,9 @@ mod tests {
 
     #[test]
     fn rollback_only_truncates_verified_prefix_of_its_own_append() {
+        let _serial = TEST_MIGRATION_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sample");
         let original = b"original JSONL bytes\n";
@@ -2165,7 +2357,8 @@ mod tests {
         let err = fast_repair_model_inner(
             home,
             &plain.id,
-            &plain.info,
+            Some(&plain.info),
+            None,
             &|| true,
             Some(&snap),
             &|step| {
@@ -2522,5 +2715,260 @@ mod tests {
         let row = read_row(&sample.db(), &sample.id).unwrap();
         assert_eq!(row.provider, "openai");
         assert_eq!(row.model, "target-model");
+    }
+    #[test]
+    fn fast_cwd_repair_preserves_provider_model_effort_prefix_and_rolls_back() {
+        let _serial = TEST_MIGRATION_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sample = fixture("custom", "custom");
+        let home = sample.home.path();
+        let target_dir = home.join("new-existing-cwd");
+        fs::create_dir(&target_dir).unwrap();
+        let missing_cwd = home.join("missing-old-cwd");
+        sample
+            .db()
+            .execute(
+                "UPDATE threads SET cwd = ?1",
+                params![missing_cwd.to_str().unwrap()],
+            )
+            .unwrap();
+        let raw_text = String::from_utf8(sample.original.clone()).unwrap();
+        let orig_cwd_json = serde_json::to_string(home.join("project").to_str().unwrap()).unwrap();
+        let miss_cwd_json = serde_json::to_string(missing_cwd.to_str().unwrap()).unwrap();
+        let new_content = raw_text.replace(&orig_cwd_json, &miss_cwd_json);
+        fs::write(&sample.path, &new_content).unwrap();
+        let original_bytes = new_content.as_bytes().to_vec();
+
+        // 1) 快路径成功：只改 cwd，保留 provider/model/effort 与历史前缀逐字节不变。
+        let res = fast_repair_cwd(home, &sample.id, &target_dir, &|| true, None).unwrap();
+        assert!(matches!(res, FastRepairOutcome::Done(_)), "{res:?}");
+        let after = fs::read(&sample.path).unwrap();
+        assert!(after.starts_with(&original_bytes), "历史前缀必须逐字节不变");
+        assert!(!has_pending_migration(home));
+        let row = read_row(&sample.db(), &sample.id).unwrap();
+        assert_eq!(row.cwd, target_dir.to_str().unwrap());
+        assert_eq!(row.provider, "custom");
+        assert_eq!(row.model, "source-model");
+        assert_eq!(row.effort.as_deref(), Some("low"));
+        assert_eq!(row.project.as_deref(), Some("project"));
+        let last_line = after
+            .split(|b| *b == b'\n')
+            .rfind(|l| !l.is_empty())
+            .unwrap();
+        let rec: Value = serde_json::from_slice(last_line).unwrap();
+        assert_eq!(rec["type"], "event_msg");
+        assert_eq!(rec["payload"]["type"], "thread_settings_applied");
+        assert_eq!(
+            rec["payload"]["thread_settings"]["cwd"],
+            target_dir.to_str().unwrap()
+        );
+        assert_eq!(rec["payload"]["thread_settings"]["model"], "source-model");
+        assert_eq!(
+            rec["payload"]["thread_settings"]["model_provider_id"],
+            "custom"
+        );
+        assert_eq!(rec["payload"]["thread_settings"]["reasoning_effort"], "low");
+
+        // 2) 幂等：再次调用为 Skipped，文件不再增长。
+        let size_after = after.len();
+        let res2 = fast_repair_cwd(home, &sample.id, &target_dir, &|| true, None).unwrap();
+        assert!(matches!(res2, FastRepairOutcome::Skipped(_)));
+        assert_eq!(fs::read(&sample.path).unwrap().len(), size_after);
+
+        // 3) 注入 AfterAppend 失败：回滚追加内容，DB 行不变，无 pending 标记残留。
+        sample
+            .db()
+            .execute(
+                "UPDATE threads SET cwd = ?1",
+                params![missing_cwd.to_str().unwrap()],
+            )
+            .unwrap();
+        let before_rb = fs::read(&sample.path).unwrap();
+        let rb_res = fast_repair_model_inner(
+            home,
+            &sample.id,
+            None,
+            Some(&target_dir),
+            &|| true,
+            None,
+            &|step| {
+                if step == Step::AfterAppend {
+                    Err("合成失败".into())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(rb_res.is_err());
+        assert_eq!(fs::read(&sample.path).unwrap(), before_rb);
+        let rb_row = read_row(&sample.db(), &sample.id).unwrap();
+        assert_eq!(rb_row.cwd, missing_cwd.to_str().unwrap());
+        assert_eq!(rb_row.provider, "custom");
+        assert_eq!(rb_row.model, "source-model");
+        assert_eq!(rb_row.effort.as_deref(), Some("low"));
+        assert!(!has_pending_migration(home));
+
+        // 4) 不存在目标目录拒绝且不改文件。
+        let bad_target = home.join("does-not-exist-target");
+        let res4 = fast_repair_cwd(home, &sample.id, &bad_target, &|| true, None).unwrap();
+        assert!(matches!(res4, FastRepairOutcome::Fallback(_)));
+        assert_eq!(fs::read(&sample.path).unwrap(), before_rb);
+    }
+
+    #[test]
+    fn subagent_missing_cwd_maps_parent_project_root_via_global_state_sqlite() {
+        let _serial = TEST_MIGRATION_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sample = fixture("custom", "custom");
+        let home = sample.home.path();
+        let parent_root = home.join("parent-project-root");
+        fs::create_dir_all(&parent_root).unwrap();
+        let gs = Connection::open(home.join(".codex-global-state.sqlite")).unwrap();
+        gs.execute_batch(
+            "CREATE TABLE settings (scope TEXT, key TEXT, value TEXT, PRIMARY KEY(scope, key));",
+        )
+        .unwrap();
+        gs.execute(
+            "INSERT INTO settings VALUES ('global', 'local-projects', ?1)",
+            [serde_json::to_string(
+                &json!([{"id":"parent-proj","name":"ParentProj","rootPaths":[parent_root]}]),
+            )
+            .unwrap()],
+        )
+        .unwrap();
+        let parent_id = uuid::Uuid::new_v4().to_string();
+        gs.execute(
+            "INSERT INTO settings VALUES ('global', 'thread-project-assignments', ?1)",
+            [
+                serde_json::to_string(&json!({ parent_id.clone(): {"projectId":"parent-proj"} }))
+                    .unwrap(),
+            ],
+        )
+        .unwrap();
+        drop(gs);
+        sample
+            .db()
+            .execute("ALTER TABLE threads ADD COLUMN source TEXT", [])
+            .unwrap();
+        sample
+            .db()
+            .execute(
+                "UPDATE threads SET project_id = NULL, source = ?1",
+                params![
+                    json!({"subagent":{"thread_spawn":{"parent_thread_id":parent_id}}}).to_string()
+                ],
+            )
+            .unwrap();
+        let missing = home.join("gone-child-cwd");
+        sample
+            .db()
+            .execute("UPDATE threads SET cwd = ?1", [missing.to_str().unwrap()])
+            .unwrap();
+        let clean_root = clean_local_path_string(&parent_root);
+        assert_eq!(
+            mapped_cwd(
+                home,
+                &sample.id,
+                &read_row(&sample.db(), &sample.id).unwrap()
+            )
+            .unwrap(),
+            clean_root
+        );
+    }
+
+    #[test]
+    fn subagent_unapproved_item_stays_pending_and_executes_after_approval() {
+        let _serial = TEST_MIGRATION_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use crate::auto_repair::{AutoRepair, QueueStatus};
+        let sample = fixture("custom", "openai");
+        let home = sample.home.path();
+        let data_dir = home.join("app-data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let tid = sample.id.clone();
+        // 同提供商模型切换（openai -> openai，不同模型）走官方 resume/快路径模型修复。
+        sample
+            .db()
+            .execute(
+                "UPDATE threads SET model_provider = 'openai' WHERE id = ?1",
+                params![tid],
+            )
+            .unwrap();
+        sample
+            .db()
+            .execute(
+                "UPDATE threads SET thread_source = 'subagent' WHERE id = ?1",
+                params![tid],
+            )
+            .unwrap();
+        sample
+            .db()
+            .execute(
+                "UPDATE threads SET model = 'source-model' WHERE id = ?1",
+                params![tid],
+            )
+            .unwrap();
+        // 用完整一致的 settings 构造分片，保证 scan_fast_repair_plan 校验通过。
+        let settings = json!({
+            "model":"source-model", "model_provider_id":"openai",
+            "cwd": home.join("project"),
+            "reasoning_effort":"low", "approval_policy":"never", "approvals_reviewer":"user",
+            "permission_profile":{"type":"disabled"},
+            "collaboration_mode":{"mode":"default","settings":{"model":"source-model"}}
+        });
+        let rec1 = json!({"type":"session_meta","ordinal":0,"timestamp":"2026-01-01T00:00:00Z","payload":{"id":tid,"model_provider":"openai","cwd":home.join("project")}});
+        let rec2 = json!({"type":"event_msg","ordinal":1,"timestamp":"2026-01-01T00:00:01Z","payload":{"type":"thread_settings_applied","thread_id":tid,"thread_settings":settings}});
+        let before_bytes = format!("{rec1}\n{rec2}\n");
+        fs::write(&sample.path, &before_bytes).unwrap();
+
+        let mut ar = AutoRepair::load(&data_dir);
+        let r = ar
+            .enqueue_provider_change(home, std::slice::from_ref(&tid), "openai", "target-model")
+            .unwrap();
+        assert_eq!(r.enqueued, 1, "{:?}", r.skipped);
+        assert!(ar.queue.items[0].requires_validation);
+        ar.save();
+        let mut ar = AutoRepair::load(&data_dir);
+        assert_eq!(ar.queue.ready_count(u64::MAX / 2), 0);
+
+        let counts = ar.execute_with_probe(
+            None,
+            data_dir.as_path(),
+            home,
+            &mut |_, _, _, _, _| {},
+            |_| false,
+        );
+        assert_eq!(counts.done, 0);
+        assert_eq!(ar.queue.items[0].status, QueueStatus::Pending);
+        assert!(ar.queue.items[0].requires_validation);
+        assert_eq!(fs::read(&sample.path).unwrap(), before_bytes.as_bytes());
+        assert!(AutoRepair::load_history(&data_dir).is_empty());
+
+        assert_eq!(ar.approve_subagent_migration(std::slice::from_ref(&tid)), 1);
+        let after_approve = AutoRepair::load(&data_dir);
+        assert!(!after_approve.queue.items[0].requires_validation);
+        let mut ar = after_approve;
+        let counts = ar.execute_with_probe(
+            None,
+            data_dir.as_path(),
+            home,
+            &mut |_, _, _, _, _| {},
+            |_| false,
+        );
+        assert_eq!(counts.done, 1, "放行后应执行完成");
+        assert_eq!(ar.queue.pending_count(), 0);
+        assert_eq!(
+            read_row(&sample.db(), &sample.id).unwrap().model,
+            "target-model"
+        );
+        let after = fs::read(&sample.path).unwrap();
+        assert!(
+            after.starts_with(before_bytes.as_bytes()),
+            "原始历史前缀逐字节不变"
+        );
+        assert!(!has_pending_migration(home));
     }
 }

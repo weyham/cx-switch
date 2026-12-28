@@ -1,4 +1,8 @@
-import type { RepairRecord } from "../types";
+import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import ProjectGroup from "../components/ProjectGroups";
+import { groupByProject, resolveHistoryAttribution } from "../projectGrouping";
+import type { RepairRecord, TaskSummary } from "../types";
 
 export function shortThreadId(id: string): string {
   return id.length > 16 ? `${id.slice(0, 16)}…` : id;
@@ -16,6 +20,7 @@ function repairKindLabel(r: RepairRecord) {
   const parts: string[] = [];
   if (r.kinds.migration) parts.push("提供商迁移");
   if (r.kinds.model) parts.push("模型");
+  if (r.kinds.cwd) parts.push("工作目录修复");
   if (r.kinds.roots) parts.push("目录失效");
   if (r.kinds.lineage) parts.push("血缘断链");
   if (r.kinds.images) parts.push("图片瘦身");
@@ -35,16 +40,43 @@ export default function RepairLogPage({
   onDelete: (displayIndex: number) => void;
   onClear: () => void;
 }) {
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [currentTasks, setCurrentTasks] = useState<TaskSummary[] | null>(null);
+
+  // 历史文件保持原样；项目归属每次展示时按当前任务索引重新解析。
+  useEffect(() => {
+    let cancelled = false;
+    invoke<{ tasks: TaskSummary[] }>("list_codex_tasks", {
+      filter: { includeArchived: true, includeGuardianReview: true },
+    })
+      .then((res) => {
+        if (!cancelled) setCurrentTasks(res.tasks ?? []);
+      })
+      .catch(() => {
+        if (!cancelled) setCurrentTasks(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [records]);
+
   const q = query.trim().toLowerCase();
-  const filtered = (records ?? [])
-    .map((r, i) => ({ r, i, outcome: repairOutcome(r), kind: repairKindLabel(r) }))
-    .filter(({ r, outcome, kind }) => {
+  const attributed = resolveHistoryAttribution(records, currentTasks)
+    .map((item) => ({ ...item, outcome: repairOutcome(item.record), kind: repairKindLabel(item.record) }))
+    .filter(({ record: r, project, outcome, kind }) => {
       if (!q) return true;
-      return [r.title ?? "", r.project ?? "", r.threadId, r.outcome, outcome.label, kind, ...r.details]
+      return [r.title ?? "", project ?? "", r.threadId, r.outcome, outcome.label, kind, ...r.details]
         .join("\n")
         .toLowerCase()
         .includes(q);
     });
+
+  const orderedGroups = groupByProject(
+    attributed,
+    (item) => item.project,
+    (item) => item.activity,
+  );
+
   return (
     <div className="page-body">
       <div className="page-head">
@@ -64,37 +96,57 @@ export default function RepairLogPage({
         )}
       </div>
       {records === null && <p className="hint">读取中…</p>}
-      {records !== null && filtered.length === 0 && (
+      {records !== null && attributed.length === 0 && (
         <p className="hint">{records.length === 0 ? "还没有修复记录。" : "没有匹配的记录。"}</p>
       )}
-      {filtered.map(({ r, i, outcome, kind }) => (
-        <div className="card" key={`${r.threadId}-${i}`}>
-          <div className="repair-row">
-            <div className="grow">
-              <div className="repair-task-name">
-                {r.project ? `${r.project} › ` : ""}
-                {r.title ?? shortThreadId(r.threadId)}
-              </div>
-              <div className="hint">
-                {r.executedAt} · {kind} · thread {shortThreadId(r.threadId)}
-                {r.elapsedMs != null && ` · 耗时 ${r.elapsedMs} ms`}
-              </div>
-            </div>
-            <span className={`repair-status ${outcome.style}`}>{outcome.label}</span>
-            <button className="link-btn" title="删除这条记录" onClick={() => onDelete(i)}>
-              删除
-            </button>
-          </div>
-          {r.kinds.migration && r.outcome === "done" && (
-            <div className="hint">目标提供商的真实请求需在 Codex 中继续对话验证。</div>
-          )}
-          {r.details.map((d, j) => (
-            <div className="repair-log" key={j}>
-              {d}
-            </div>
-          ))}
-        </div>
-      ))}
+      <div className="project-log-groups">
+        {orderedGroups.map((group) => (
+          <ProjectGroup
+            key={group.name}
+            name={group.name}
+            rows={group.rows}
+            getRowId={(item) => String(item.originalIndex)}
+            collapsed={Boolean(collapsedGroups[group.name])}
+            onToggleCollapsed={() =>
+              setCollapsedGroups((prev) => ({ ...prev, [group.name]: !prev[group.name] }))
+            }
+            showCheckboxes={false}
+            renderRow={(item) => {
+              const { record: r, originalIndex: i, outcome, kind, projectSource } = item;
+              return (
+                <div className="card project-record-card" key={`${r.threadId}-${i}`}>
+                  <div className="repair-row">
+                    <div className="grow">
+                      <div className="repair-task-name">
+                        {r.title ?? shortThreadId(r.threadId)}
+                        {projectSource === "parent" && (
+                          <span className="project-inheritance-pill">继承自父任务</span>
+                        )}
+                      </div>
+                      <div className="hint">
+                        {r.executedAt} · {kind} · thread {shortThreadId(r.threadId)}
+                        {r.elapsedMs != null && ` · 耗时 ${r.elapsedMs} ms`}
+                      </div>
+                    </div>
+                    <span className={`repair-status ${outcome.style}`}>{outcome.label}</span>
+                    <button className="link-btn" title="删除这条记录" onClick={() => onDelete(i)}>
+                      删除
+                    </button>
+                  </div>
+                  {r.kinds.migration && r.outcome === "done" && (
+                    <div className="hint">目标提供商的真实请求需在 Codex 中继续对话验证。</div>
+                  )}
+                  {r.details.map((d, j) => (
+                    <div className="repair-log" key={j}>
+                      {d}
+                    </div>
+                  ))}
+                </div>
+              );
+            }}
+          />
+        ))}
+      </div>
     </div>
   );
 }

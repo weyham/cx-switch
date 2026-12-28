@@ -15,6 +15,8 @@ fn route(upstream: &str) -> Route {
         web_search_note_max: 20,
         balance: None,
         compat: crate::config::EffectiveCompat::default(),
+        keys: Vec::new(),
+        keys_explicit: false,
     }
 }
 
@@ -166,27 +168,22 @@ fn regression_kimi_production_shape() {
     let rows = parse(Provider::Kimi, &body).unwrap();
     assert_eq!(
         rows,
-        vec![
-            QuotaRow {
-                label: "5h 额度".to_string(),
-                pct: Some(21),
-                reset: Some("2026-09-20 22:11".to_string()),
-                reset_at_ms: Some(1789942313000),
-                window_secs: Some(18_000),
-                detail: Some("21/100".to_string()),
-            },
-            QuotaRow {
-                label: "周额度".to_string(),
-                pct: Some(35),
-                reset: Some("2026-09-26 15:11".to_string()),
-                reset_at_ms: Some(1790435513000),
-                window_secs: Some(604_800),
-                detail: Some("35/100".to_string()),
-            },
-        ]
+        vec![QuotaRow {
+            label: "5h 额度".to_string(),
+            pct: Some(21),
+            reset: Some("2026-09-20 22:11".to_string()),
+            reset_at_ms: Some(1789942313000),
+            window_secs: Some(18_000),
+            detail: Some("21/100".to_string()),
+        },]
+    );
+    assert!(
+        rows.iter()
+            .all(|r| r.label != "周额度" && r.window_secs != Some(604_800)),
+        "历史响应含根级 usage 与 limit_7d 时也不得生成周行"
     );
     let s = summary_row(&rows).unwrap();
-    assert_eq!(s.label, "周额度", "摘要取用量最高档");
+    assert_eq!(s.label, "5h 额度", "周档移除后摘要取剩余最高档");
 }
 
 #[test]
@@ -452,6 +449,7 @@ fn row_filter_and_overrides() {
             row_filter: Some(RowFilter {
                 path: "type".to_string(),
                 one_of: vec!["A".to_string()],
+                none_of: Vec::new(),
             }),
             ..Default::default()
         }],
@@ -568,7 +566,7 @@ fn tray_label_compacts_week_and_month_only() {
 }
 
 #[test]
-fn kimi_four_tier_order_and_window_secs() {
+fn kimi_windows_order_and_window_secs_without_weekly() {
     let body = json!({
         "usages": {
             "limit_month_code": {"reset_time": "2026-10-01T00:00:00Z", "used_ratio": 0.42},
@@ -579,22 +577,18 @@ fn kimi_four_tier_order_and_window_secs() {
     });
     let rows = parse(Provider::Kimi, &body).unwrap();
     let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
-    assert_eq!(labels, vec!["5h 额度", "周额度", "月总额度", "月编程额度"]);
+    assert_eq!(labels, vec!["5h 额度", "月总额度", "月编程额度"]);
     let windows: Vec<Option<u64>> = rows.iter().map(|r| r.window_secs).collect();
     assert_eq!(
         windows,
-        vec![
-            Some(18_000),
-            Some(604_800),
-            Some(2_592_000),
-            Some(2_592_000)
-        ]
+        vec![Some(18_000), Some(2_592_000), Some(2_592_000)]
     );
+    assert!(rows.iter().all(|r| r.reset.is_some()), "保留各窗口重置时间");
 }
 
 #[test]
-fn kimi_root_only_and_mixed_shapes_preserve_real_weekly_without_duplicates() {
-    // 形态 1：仅根级 limits + usage（无 usages）
+fn kimi_root_only_and_mixed_shapes_drop_weekly_and_dedupe_5h() {
+    // 形态 1：仅根级 limits + usage（无 usages）——根级 usage 周兜底已移除，只出 5h
     let root_only = json!({
         "limits": [
             {"detail": {"limit": "100", "remaining": "75", "resetTime": "2026-09-20T22:11:53Z"}}
@@ -602,17 +596,13 @@ fn kimi_root_only_and_mixed_shapes_preserve_real_weekly_without_duplicates() {
         "usage": {"limit": "200", "remaining": "140", "resetTime": "2026-09-26T15:11:53Z"}
     });
     let rows1 = parse(Provider::Kimi, &root_only).unwrap();
-    assert_eq!(rows1.len(), 2, "{rows1:?}");
+    assert_eq!(rows1.len(), 1, "{rows1:?}");
     assert_eq!(rows1[0].label, "5h 额度");
     assert_eq!(rows1[0].pct, Some(25));
     assert_eq!(rows1[0].detail.as_deref(), Some("25/100"));
     assert_eq!(rows1[0].window_secs, Some(18_000));
-    assert_eq!(rows1[1].label, "周额度");
-    assert_eq!(rows1[1].pct, Some(30));
-    assert_eq!(rows1[1].detail.as_deref(), Some("60/200"));
-    assert_eq!(rows1[1].window_secs, Some(604_800));
 
-    // 形态 3：混合返回（根级 usage 真实 42% + usages.limit_7d=0 + usages.limit_month_*）
+    // 形态 2：混合返回（双形态 5h 去重仍生效，周字段忽略）
     let mixed = json!({
         "limits": [
             {"detail": {"limit": "100", "remaining": "80", "resetTime": "2026-09-20T22:11:53Z"}}
@@ -627,15 +617,121 @@ fn kimi_root_only_and_mixed_shapes_preserve_real_weekly_without_duplicates() {
     });
     let rows3 = parse(Provider::Kimi, &mixed).unwrap();
     let labels: Vec<&str> = rows3.iter().map(|r| r.label.as_str()).collect();
-    assert_eq!(labels, vec!["5h 额度", "周额度", "月总额度", "月编程额度"]);
+    assert_eq!(labels, vec!["5h 额度", "月总额度", "月编程额度"]);
     assert_eq!(rows3[0].pct, Some(20), "应保留根级 5h 真实计数");
+    assert_eq!(rows3[0].detail.as_deref(), Some("20/100"));
+    assert_eq!(rows3[1].pct, Some(55));
+    assert_eq!(rows3[2].pct, Some(33));
+}
+
+#[test]
+fn kimi_weekly_absent_across_entries_and_no_blank_or_zero_placeholders() {
+    let mixed = json!({
+        "limits": [
+            {"detail": {"limit": "100", "remaining": "80", "resetTime": "2026-09-20T22:11:53Z"}}
+        ],
+        "usage": {"limit": "100", "remaining": "58", "resetTime": "2026-09-26T15:11:53Z"},
+        "usages": {
+            "limit_5h": {"reset_time": "2026-09-20T22:11:53Z", "used_ratio": 0.2},
+            "limit_7d": {"reset_time": "2026-09-26T15:11:53Z", "used_ratio": 0.42},
+            "limit_month_total": {"reset_time": "2026-10-01T00:00:00Z", "used_ratio": 0.55},
+            "limit_month_code": {"reset_time": "2026-10-01T00:00:00Z", "used_ratio": 0.33}
+        }
+    });
+
+    // 声明式内置模板本身也不产出 limit_7d / 周行。
+    let direct_custom = parse_custom(&builtin_spec(Provider::Kimi), &mixed).unwrap();
     assert_eq!(
-        rows3[1].pct,
-        Some(42),
-        "应保留根级周真实计数，不被 ratio=0 覆盖"
+        direct_custom
+            .iter()
+            .map(|r| r.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["5h 额度", "月总额度", "月编程额度"]
     );
-    assert_eq!(rows3[2].pct, Some(55));
-    assert_eq!(rows3[3].pct, Some(33));
+    assert!(direct_custom.iter().all(|r| r.window_secs != Some(604_800)));
+
+    // 各入口路径（auto 按 host、moonshot host、Preset::Kimi 中转、template="kimi"）统一走同一逻辑。
+    let mut routes = Vec::new();
+    routes.push(route("https://api.kimi.com/coding/v1"));
+    routes.push(route("https://api.moonshot.cn/coding/v1"));
+    let mut preset_r = route("https://relay.example.invalid/coding/v1");
+    preset_r.preset = crate::config::Preset::Kimi;
+    routes.push(preset_r);
+    let mut tpl_r = route("https://proxy.example.com/anything");
+    tpl_r.balance = Some(BalanceCfg {
+        url: None,
+        template: Some("kimi".to_string()),
+        ..Default::default()
+    });
+    routes.push(tpl_r);
+    for r in &routes {
+        let q = resolve_query(r).unwrap();
+        assert_eq!(q.provider, Provider::Kimi);
+        let rows = parse_resolved(&q, &mixed).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["5h 额度", "月总额度", "月编程额度"],
+            "各 Kimi 入口路径应一致不产周行"
+        );
+        assert_eq!(rows[0].reset_at_ms, Some(1_789_942_313_000));
+        assert!(rows[1].reset_at_ms.is_some() && rows[2].reset_at_ms.is_some());
+    }
+
+    // 只有周字段时解析失败，不生成空白行或 0% 假行。
+    let weekly_only = json!({
+        "usage": {"limit": "100", "used": "30"},
+        "usages": {"limit_7d": {"used_ratio": 0.3, "reset_time": "2026-09-26T15:11:53Z"}}
+    });
+    assert!(parse(Provider::Kimi, &weekly_only).is_err());
+    assert!(parse_custom(&builtin_spec(Provider::Kimi), &weekly_only).is_err());
+
+    // 部分窗口缺失时只出存在的窗口（不补空行、不补 0%）。
+    let month_only = json!({
+        "usages": {"limit_month_total": {"used_ratio": 0.58, "reset_time": "2026-10-01T00:00:00Z"}}
+    });
+    let mrows = parse(Provider::Kimi, &month_only).unwrap();
+    assert_eq!(mrows.len(), 1);
+    assert_eq!(mrows[0].label, "月总额度");
+    assert_eq!(mrows[0].pct, Some(58));
+}
+
+#[test]
+fn declarative_row_filter_none_of_and_key_path_work() {
+    let f: RowFilter =
+        serde_json::from_value(json!({"path": "@key", "none_of": ["limit_7d"]})).unwrap();
+    assert!(f.one_of.is_empty());
+    assert_eq!(f.none_of, vec!["limit_7d".to_string()]);
+    // 空 none_of 序列化时不新增字段，保持旧配置字节兼容。
+    let plain: RowFilter =
+        serde_json::from_value(json!({"path": "unit", "one_of": ["3"]})).unwrap();
+    assert_eq!(
+        serde_json::to_value(&plain).unwrap(),
+        json!({"path": "unit", "one_of": ["3"]})
+    );
+
+    let spec = CustomSpec {
+        sources: vec![RowSource {
+            rows_path: Some("usages".to_string()),
+            rows_as: Some("map".to_string()),
+            row_filter: Some(f),
+            row: RowSpec {
+                label: Some("@key".to_string()),
+                pct: Some("used_ratio".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+        scale: Some(100.0),
+        ..Default::default()
+    };
+    let body =
+        json!({"usages": {"limit_7d": {"used_ratio": 0.4}, "limit_5h": {"used_ratio": 0.2}}});
+    let rows = parse_custom(&spec, &body).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].label, "limit_5h");
+    assert_eq!(rows[0].pct, Some(20));
 }
 
 #[test]

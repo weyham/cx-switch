@@ -1,0 +1,1365 @@
+//! 单入口多 API Key 池：共享额度快照、结构化窗口状态、资格/排序、粘性映射与按窗口冷却。
+//!
+//! 纪律：
+//! - 路由只读取共享快照，绝不自行发起额度查询请求；
+//! - `stableId` 只取自请求体真实稳定字段（`prompt_cache_key` / `conversation_id`），
+//!   绝不哈希正文、绝不使用 `previous_response_id`；
+//! - 不在本模块打印任何密钥或请求正文。
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::balance::{Provider, QuotaRow};
+use crate::config::{EntryKeyMeta, Route};
+
+/// 空闲重选阈值：1800 秒（30 分钟）。
+pub const IDLE_RESELECT_MS: i64 = 1800 * 1000;
+/// 内存粘性映射上限（超出按最久未使用淘汰）。
+pub const MAX_STICKY_MAPPINGS: usize = 4096;
+/// 冷却记录上限（防异常流量导致无界增长）。
+pub const MAX_COOLDOWN_ENTRIES: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum WindowKind {
+    #[serde(rename = "5h")]
+    FiveHour,
+    #[serde(rename = "week")]
+    Week,
+    #[serde(rename = "month")]
+    Month,
+    #[serde(rename = "month-code")]
+    MonthCode,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaWindowState {
+    pub kind: WindowKind,
+    pub remaining_ratio: Option<f64>,
+    pub reset_at_ms: Option<i64>,
+    pub exhausted: bool,
+    pub fetched_at_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct KeyUsageSnapshot {
+    pub rows: Vec<QuotaRow>,
+    pub windows: Vec<QuotaWindowState>,
+    pub status: String,
+    pub fetched_at_ms: Option<i64>,
+    pub seq: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WindowCooldown {
+    until_ms: Option<i64>,
+    snapshot_seq_at_set: u64,
+    set_at_ms: i64,
+}
+
+#[derive(Clone, Debug)]
+struct StickyMapping {
+    key_id: String,
+    last_used_at: i64,
+}
+
+/// 运行时共享 Key 池状态（Tauri 轮询写快照、IPC 读快照、代理路由读快照与写冷却/粘性映射）。
+pub struct KeyPoolState {
+    snapshots: HashMap<String, HashMap<String, KeyUsageSnapshot>>,
+    cooldowns: HashMap<(String, String, WindowKind), WindowCooldown>,
+    mappings: HashMap<String, StickyMapping>,
+    seq_counter: u64,
+}
+
+pub type SharedKeyPool = Arc<Mutex<KeyPoolState>>;
+
+/// 旧无 `keys` 配置的入口等价于单个 `default` Key 元数据，不修改配置本身。
+pub fn effective_keys_for_route(route: &Route) -> Vec<EntryKeyMeta> {
+    if !route.keys_explicit {
+        vec![EntryKeyMeta {
+            id: "default".to_string(),
+            label: "默认 Key".to_string(),
+            enabled: true,
+            priority: 0,
+        }]
+    } else {
+        route.keys.clone()
+    }
+}
+
+fn row_kind(row: &QuotaRow, provider: Provider) -> Option<WindowKind> {
+    if row.label == "月编程额度" || row.label.contains("月编程") {
+        return Some(WindowKind::MonthCode);
+    }
+    if row.window_secs == Some(18_000) || row.label == "5h" || row.label == "5h 额度" {
+        return Some(WindowKind::FiveHour);
+    }
+    if row.window_secs == Some(604_800) || matches!(row.label.as_str(), "周" | "周额度" | "7d")
+    {
+        if provider == Provider::Kimi {
+            return None; // Kimi 不再有周窗口
+        }
+        return Some(WindowKind::Week);
+    }
+    if row.window_secs == Some(2_592_000) || matches!(row.label.as_str(), "月" | "月总额度" | "30d")
+    {
+        return Some(WindowKind::Month);
+    }
+    None
+}
+
+/// 由结构化 `QuotaRow`（`pct` / `window_secs` / `reset_at_ms`）生成窗口状态，绝不解析格式化 reset 文本。
+pub fn windows_from_rows(
+    rows: &[QuotaRow],
+    fetched_at_ms: i64,
+    provider: Provider,
+) -> Vec<QuotaWindowState> {
+    let mut out: Vec<QuotaWindowState> = Vec::new();
+    for row in rows {
+        let Some(kind) = row_kind(row, provider) else {
+            continue;
+        };
+        if out.iter().any(|w| w.kind == kind) {
+            continue;
+        }
+        let remaining_ratio = row
+            .pct
+            .map(|p| ((100.0 - p as f64) / 100.0).clamp(0.0, 1.0));
+        let exhausted =
+            row.pct.is_some_and(|p| p >= 100) || remaining_ratio.is_some_and(|r| r <= 0.0);
+        out.push(QuotaWindowState {
+            kind,
+            remaining_ratio,
+            reset_at_ms: row.reset_at_ms,
+            exhausted,
+            fetched_at_ms,
+        });
+    }
+    out
+}
+
+/// 把窗口快照按 `now_ms` 归一：resetAtMs 已过时解除耗尽并视为未知，等待下轮快照确认。
+pub fn effective_windows(snap: &KeyUsageSnapshot, now_ms: i64) -> Vec<QuotaWindowState> {
+    snap.windows
+        .iter()
+        .map(|w| {
+            let reset_passed = w.reset_at_ms.is_some_and(|r| r <= now_ms);
+            QuotaWindowState {
+                kind: w.kind,
+                remaining_ratio: if reset_passed {
+                    None
+                } else {
+                    w.remaining_ratio
+                },
+                reset_at_ms: w.reset_at_ms,
+                exhausted: if reset_passed { false } else { w.exhausted },
+                fetched_at_ms: w.fetched_at_ms,
+            }
+        })
+        .collect()
+}
+
+impl Default for KeyPoolState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KeyPoolState {
+    pub fn new() -> Self {
+        Self {
+            snapshots: HashMap::new(),
+            cooldowns: HashMap::new(),
+            mappings: HashMap::new(),
+            seq_counter: 0,
+        }
+    }
+
+    pub fn shared() -> SharedKeyPool {
+        Arc::new(Mutex::new(Self::new()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_snapshot(
+        &mut self,
+        entry_key: &str,
+        key_id: &str,
+        rows: Vec<QuotaRow>,
+        status: String,
+        fetched_at_ms: Option<i64>,
+        provider: Provider,
+        observed_at_ms: i64,
+    ) {
+        let windows = windows_from_rows(&rows, observed_at_ms, provider);
+        self.seq_counter = self.seq_counter.wrapping_add(1).max(1);
+        let seq = self.seq_counter;
+        self.snapshots
+            .entry(entry_key.to_string())
+            .or_default()
+            .insert(
+                key_id.to_string(),
+                KeyUsageSnapshot {
+                    rows,
+                    windows,
+                    status,
+                    fetched_at_ms,
+                    seq,
+                },
+            );
+    }
+
+    pub fn snapshot(&self, entry_key: &str, key_id: &str) -> Option<&KeyUsageSnapshot> {
+        self.snapshots.get(entry_key)?.get(key_id)
+    }
+
+    pub fn route_snapshots(&self, entry_key: &str) -> HashMap<String, KeyUsageSnapshot> {
+        self.snapshots.get(entry_key).cloned().unwrap_or_default()
+    }
+
+    fn snap_seq(&self, entry_key: &str, key_id: &str) -> Option<u64> {
+        self.snapshot(entry_key, key_id).map(|s| s.seq)
+    }
+
+    fn cooldown_active(
+        &self,
+        entry_key: &str,
+        key_id: &str,
+        kind: WindowKind,
+        now_ms: i64,
+    ) -> bool {
+        let Some(cd) = self
+            .cooldowns
+            .get(&(entry_key.to_string(), key_id.to_string(), kind))
+        else {
+            return false;
+        };
+        match cd.until_ms {
+            Some(until) => until > now_ms,
+            None => self
+                .snap_seq(entry_key, key_id)
+                .is_none_or(|s| s <= cd.snapshot_seq_at_set),
+        }
+    }
+
+    /// 配额错误冷却：有未来 reset 冷却到 reset；无 reset 冷却到下一次快照更新（seq 前进），不猜周期。
+    pub fn record_quota_cooldown(
+        &mut self,
+        entry_key: &str,
+        key_id: &str,
+        kind: WindowKind,
+        now_ms: i64,
+    ) {
+        let reset_until = self
+            .snapshot(entry_key, key_id)
+            .and_then(|s| s.windows.iter().find(|w| w.kind == kind))
+            .and_then(|w| w.reset_at_ms)
+            .filter(|r| *r > now_ms);
+        let seq_now = self.snap_seq(entry_key, key_id).unwrap_or(0);
+        self.cooldowns.insert(
+            (entry_key.to_string(), key_id.to_string(), kind),
+            WindowCooldown {
+                until_ms: reset_until,
+                snapshot_seq_at_set: seq_now,
+                set_at_ms: now_ms,
+            },
+        );
+        while self.cooldowns.len() > MAX_COOLDOWN_ENTRIES {
+            let oldest = self
+                .cooldowns
+                .iter()
+                .min_by_key(|(_, c)| c.set_at_ms)
+                .map(|(k, _)| k.clone());
+            let Some(k) = oldest else { break };
+            self.cooldowns.remove(&k);
+        }
+    }
+
+    pub fn key_has_active_cooldown(&self, entry_key: &str, key_id: &str, now_ms: i64) -> bool {
+        [
+            WindowKind::FiveHour,
+            WindowKind::Week,
+            WindowKind::Month,
+            WindowKind::MonthCode,
+        ]
+        .iter()
+        .any(|k| self.cooldown_active(entry_key, key_id, *k, now_ms))
+    }
+
+    pub fn active_cooldown_until(&self, entry_key: &str, key_id: &str, now_ms: i64) -> Option<i64> {
+        [
+            WindowKind::FiveHour,
+            WindowKind::Week,
+            WindowKind::Month,
+            WindowKind::MonthCode,
+        ]
+        .into_iter()
+        .filter(|k| self.cooldown_active(entry_key, key_id, *k, now_ms))
+        .filter_map(|k| {
+            self.cooldowns
+                .get(&(entry_key.to_string(), key_id.to_string(), k))
+                .and_then(|c| c.until_ms)
+        })
+        .max()
+    }
+
+    pub fn clear_mappings_for_entry(&mut self, entry_key: &str) {
+        let prefix = format!("{entry_key}\u{1f}");
+        self.mappings.retain(|k, _| !k.starts_with(&prefix));
+    }
+}
+
+pub struct SelectParams<'a> {
+    pub entry_key: &'a str,
+    pub real_model: &'a str,
+    pub provider: Provider,
+    pub keys_meta: &'a [EntryKeyMeta],
+    pub configured_key_ids: &'a HashSet<String>,
+    pub body: &'a Value,
+    pub now_ms: i64,
+}
+
+/// 只从真实稳定字段提取 stableId，绝不读取 previous_response_id 或哈希正文。
+pub fn stable_id_from_body(body: &Value) -> Option<String> {
+    if let Some(s) = body
+        .get("prompt_cache_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(format!("pk:{s}"));
+    }
+    if let Some(s) = body
+        .get("conversation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(format!("conv:{s}"));
+    }
+    None
+}
+
+fn scope_key_for(body: &Value, real_model: &str) -> String {
+    match stable_id_from_body(body) {
+        Some(sid) => format!("sid:{sid}"),
+        None => format!("model:{}", real_model.trim()),
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct WEval {
+    known: bool,
+    exhausted_now: bool,
+    reset_for_sort: Option<i64>,
+    remaining_ratio: Option<f64>,
+}
+
+struct CandEval {
+    meta: EntryKeyMeta,
+    month: WEval,
+    week: WEval,
+    five_h: WEval,
+}
+
+impl CandEval {
+    fn sort_key(&self, has_week: bool, priority: i64) -> [i64; 7] {
+        let any_known = self.month.known || self.five_h.known || (has_week && self.week.known);
+        let unknown_group = if any_known { 0 } else { 1 };
+        let reset_key = |w: &WEval| w.reset_for_sort.unwrap_or(i64::MAX);
+        let ratio_key = |w: &WEval| {
+            w.remaining_ratio
+                .filter(|_| w.known)
+                .map(|r| -((r * 1_000_000.0).round() as i64))
+                .unwrap_or(i64::MAX)
+        };
+        [
+            unknown_group,
+            reset_key(&self.month),
+            if has_week { reset_key(&self.week) } else { 0 },
+            reset_key(&self.five_h),
+            ratio_key(&self.month),
+            ratio_key(&self.five_h),
+            priority,
+        ]
+    }
+}
+
+fn weval_of(windows: &[QuotaWindowState], kind: WindowKind) -> WEval {
+    match windows.iter().find(|w| w.kind == kind) {
+        Some(w) => {
+            let known = w.remaining_ratio.is_some();
+            WEval {
+                known,
+                exhausted_now: w.exhausted,
+                reset_for_sort: if known { w.reset_at_ms } else { None },
+                remaining_ratio: if known { w.remaining_ratio } else { None },
+            }
+        }
+        None => WEval::default(),
+    }
+}
+
+impl KeyPoolState {
+    fn eval_candidates(&self, params: &SelectParams, exclude: &HashSet<String>) -> Vec<CandEval> {
+        let has_week = params.provider != Provider::Kimi;
+        let mut out = Vec::new();
+        for km in params.keys_meta {
+            if !km.enabled
+                || !params.configured_key_ids.contains(&km.id)
+                || exclude.contains(&km.id)
+            {
+                continue;
+            }
+            if self.key_has_active_cooldown(params.entry_key, &km.id, params.now_ms) {
+                continue;
+            }
+            let eff_windows: Vec<QuotaWindowState> = match self.snapshot(params.entry_key, &km.id) {
+                Some(snap) => effective_windows(snap, params.now_ms),
+                None => Vec::new(),
+            };
+            let month_kind = if params.provider == Provider::Kimi {
+                if eff_windows.iter().any(|w| w.kind == WindowKind::MonthCode) {
+                    WindowKind::MonthCode
+                } else {
+                    WindowKind::Month
+                }
+            } else if eff_windows.iter().any(|w| w.kind == WindowKind::Month) {
+                WindowKind::Month
+            } else {
+                WindowKind::MonthCode
+            };
+            let month = weval_of(&eff_windows, month_kind);
+            let five_h = weval_of(&eff_windows, WindowKind::FiveHour);
+            let week = if has_week {
+                weval_of(&eff_windows, WindowKind::Week)
+            } else {
+                WEval::default()
+            };
+            // 明确耗尽且 reset 未到的窗口直接排除（Kimi month-code 耗尽排除优先于 month 余额）。
+            let any_exhausted =
+                month.exhausted_now || five_h.exhausted_now || (has_week && week.exhausted_now);
+            if any_exhausted {
+                continue;
+            }
+            out.push(CandEval {
+                meta: km.clone(),
+                month,
+                week,
+                five_h,
+            });
+        }
+        out
+    }
+
+    fn ranked_ids(&self, params: &SelectParams, exclude: &HashSet<String>) -> Vec<String> {
+        let has_week = params.provider != Provider::Kimi;
+        let mut cands = self.eval_candidates(params, exclude);
+        cands.sort_by(|a, b| {
+            a.sort_key(has_week, a.meta.priority)
+                .cmp(&b.sort_key(has_week, b.meta.priority))
+                .then_with(|| a.meta.id.cmp(&b.meta.id))
+        });
+        cands.into_iter().map(|c| c.meta.id).collect()
+    }
+
+    /// 仅在新会话、空闲超时重选或显式重选时计算；活跃映射不受后台快照变化影响。
+    pub fn select_key(&mut self, params: &SelectParams) -> Option<String> {
+        let scope = scope_key_for(params.body, params.real_model);
+        let map_key = format!("{}\u{1f}{}", params.entry_key, scope);
+        if let Some(existing) = self.mappings.get(&map_key).cloned() {
+            let idle = params.now_ms.saturating_sub(existing.last_used_at) >= IDLE_RESELECT_MS;
+            let mapped_usable = params
+                .keys_meta
+                .iter()
+                .any(|km| km.id == existing.key_id && km.enabled)
+                && params.configured_key_ids.contains(&existing.key_id)
+                && !self.key_has_active_cooldown(params.entry_key, &existing.key_id, params.now_ms);
+            if !idle && mapped_usable {
+                if let Some(m) = self.mappings.get_mut(&map_key) {
+                    m.last_used_at = params.now_ms;
+                }
+                return Some(existing.key_id);
+            }
+        }
+        let best = self
+            .ranked_ids(params, &HashSet::new())
+            .into_iter()
+            .next()?;
+        self.mappings.insert(
+            map_key,
+            StickyMapping {
+                key_id: best.clone(),
+                last_used_at: params.now_ms,
+            },
+        );
+        self.prune_mappings();
+        Some(best)
+    }
+
+    /// 配额错误重选备用 Key：按资格与排序计算但不预先改粘性映射（备用成功后才提交映射）。
+    pub fn select_backup(
+        &self,
+        params: &SelectParams,
+        exclude: &HashSet<String>,
+    ) -> Option<String> {
+        self.ranked_ids(params, exclude).into_iter().next()
+    }
+
+    /// 备用成功后提交新的粘性映射。
+    pub fn commit_mapping(
+        &mut self,
+        entry_key: &str,
+        real_model: &str,
+        body: &Value,
+        key_id: &str,
+        now_ms: i64,
+    ) {
+        let scope = scope_key_for(body, real_model);
+        let map_key = format!("{entry_key}\u{1f}{scope}");
+        self.mappings.insert(
+            map_key,
+            StickyMapping {
+                key_id: key_id.to_string(),
+                last_used_at: now_ms,
+            },
+        );
+        self.prune_mappings();
+    }
+
+    /// 测试/诊断用只读接口：查看某作用域当前映射的 keyId。
+    pub fn current_mapping(
+        &self,
+        entry_key: &str,
+        body: &Value,
+        real_model: &str,
+    ) -> Option<String> {
+        let map_key = format!("{entry_key}\u{1f}{}", scope_key_for(body, real_model));
+        self.mappings.get(&map_key).map(|m| m.key_id.clone())
+    }
+
+    pub fn mapping_count(&self) -> usize {
+        self.mappings.len()
+    }
+
+    fn prune_mappings(&mut self) {
+        while self.mappings.len() > MAX_STICKY_MAPPINGS {
+            let oldest = self
+                .mappings
+                .iter()
+                .min_by(|(ka, a), (kb, b)| {
+                    a.last_used_at.cmp(&b.last_used_at).then_with(|| ka.cmp(kb))
+                })
+                .map(|(k, _)| k.clone());
+            let Some(k) = oldest else { break };
+            self.mappings.remove(&k);
+        }
+    }
+}
+
+/// 供 `get_balances` 输出的有效窗口状态数组（已过 reset 的旧耗尽转为未耗尽且 remainingRatio=null）。
+pub fn effective_windows_json(snap: &KeyUsageSnapshot, now_ms: i64) -> Vec<Value> {
+    effective_windows(snap, now_ms)
+        .into_iter()
+        .map(|w| {
+            json!({
+                "kind": w.kind,
+                "remainingRatio": w.remaining_ratio,
+                "resetAtMs": w.reset_at_ms,
+                "exhausted": w.exhausted,
+                "fetchedAtMs": w.fetched_at_ms,
+            })
+        })
+        .collect()
+}
+
+/// 明确配额耗尽错误判定（仅 429 且带配额语义；非配额限流 429 / 401 / 403 / 413 / 5xx 一律 false）。
+pub fn is_quota_exhausted_error(status: u16, body: &[u8]) -> bool {
+    if status != 429 {
+        return false;
+    }
+    let lower_text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    if let Ok(v) = serde_json::from_slice::<Value>(body) {
+        let e = v.get("error").unwrap_or(&v);
+        let t = e
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let c = e
+            .get("code")
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| v.to_string())
+            })
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if matches!(
+            t.as_str(),
+            "insufficient_quota" | "billing_hard_limit_reached" | "usage_limit_reached"
+        ) || matches!(
+            c.as_str(),
+            "insufficient_quota"
+                | "quota_exceeded"
+                | "usage_limit_reached"
+                | "billing_hard_limit_reached"
+                | "quota_exhausted"
+        ) {
+            return true;
+        }
+    }
+    [
+        "insufficient_quota",
+        "exceeded your current quota",
+        "quota exceeded",
+        "quota exhausted",
+        "usage limit reached",
+        "额度已用尽",
+        "额度不足",
+        "额度耗尽",
+        "额度已用完",
+        "套餐额度已用完",
+    ]
+    .iter()
+    .any(|pat| lower_text.contains(pat))
+}
+
+/// 配额错误对应的窗口：优先看错误文案明确指出的窗口，否则用当前最低剩余窗口，最后回退主窗口。
+pub fn infer_quota_window_kind(
+    body: &[u8],
+    provider: Provider,
+    snapshot: Option<&KeyUsageSnapshot>,
+    now_ms: i64,
+) -> WindowKind {
+    let msg = String::from_utf8_lossy(body).to_ascii_lowercase();
+    if msg.contains("5h")
+        || msg.contains("5-hour")
+        || msg.contains("5 hour")
+        || msg.contains("5 小时")
+    {
+        return WindowKind::FiveHour;
+    }
+    if msg.contains("month-code") || msg.contains("月编程") {
+        return WindowKind::MonthCode;
+    }
+    if (msg.contains("week") || msg.contains("weekly") || msg.contains("周"))
+        && provider != Provider::Kimi
+    {
+        return WindowKind::Week;
+    }
+    if msg.contains("month") || msg.contains("monthly") || msg.contains("月") {
+        if provider == Provider::Kimi {
+            return WindowKind::MonthCode;
+        }
+        return WindowKind::Month;
+    }
+    if let Some(snap) = snapshot {
+        let eff = effective_windows(snap, now_ms);
+        if let Some(best) = eff
+            .iter()
+            .filter(|w| w.remaining_ratio.is_some() || w.exhausted)
+            .min_by(|a, b| {
+                a.remaining_ratio
+                    .unwrap_or(0.0)
+                    .partial_cmp(&b.remaining_ratio.unwrap_or(0.0))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        {
+            return best.kind;
+        }
+    }
+    match provider {
+        Provider::Kimi => WindowKind::MonthCode,
+        _ => WindowKind::Month,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const T0: i64 = 1_800_000_000_000;
+
+    fn row(label: &str, win: Option<u64>, pct: Option<i64>, reset_at: Option<i64>) -> QuotaRow {
+        QuotaRow {
+            label: label.to_string(),
+            pct,
+            // 故意放入不可解析的格式化文本：若反推文本会出错，测试即失败。
+            reset: reset_at.map(|_| "NOT-A-DATE-TEXT".to_string()),
+            reset_at_ms: reset_at,
+            window_secs: win,
+            detail: None,
+        }
+    }
+
+    fn m_code(pct: Option<i64>, reset: Option<i64>) -> QuotaRow {
+        row("月编程额度", Some(2_592_000), pct, reset)
+    }
+    fn m_total(pct: Option<i64>, reset: Option<i64>) -> QuotaRow {
+        row("月总额度", Some(2_592_000), pct, reset)
+    }
+    fn h5(pct: Option<i64>, reset: Option<i64>) -> QuotaRow {
+        row("5h 额度", Some(18_000), pct, reset)
+    }
+    fn wk(pct: Option<i64>, reset: Option<i64>) -> QuotaRow {
+        row("周额度", Some(604_800), pct, reset)
+    }
+
+    fn km(id: &str, priority: i64, enabled: bool) -> EntryKeyMeta {
+        EntryKeyMeta {
+            id: id.to_string(),
+            label: id.to_string(),
+            enabled,
+            priority,
+        }
+    }
+
+    fn put(pool: &mut KeyPoolState, kid: &str, rows: Vec<QuotaRow>, provider: Provider, now: i64) {
+        pool.put_snapshot("e", kid, rows, "ok".to_string(), Some(now), provider, now);
+    }
+
+    fn sp<'a>(
+        provider: Provider,
+        keys: &'a [EntryKeyMeta],
+        configured: &'a HashSet<String>,
+        body: &'a Value,
+        now: i64,
+    ) -> SelectParams<'a> {
+        SelectParams {
+            entry_key: "e",
+            real_model: "m",
+            provider,
+            keys_meta: keys,
+            configured_key_ids: configured,
+            body,
+            now_ms: now,
+        }
+    }
+
+    fn cfg_all(ids: &[&str]) -> HashSet<String> {
+        ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn structured_windows_ignore_reset_text_and_reset_passed_unknown() {
+        let r = windows_from_rows(&[h5(Some(100), Some(T0 + 100_000))], T0, Provider::Glm);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].kind, WindowKind::FiveHour);
+        assert_eq!(r[0].reset_at_ms, Some(T0 + 100_000));
+        assert!(r[0].exhausted);
+        assert_eq!(r[0].remaining_ratio, Some(0.0));
+
+        // 缺失 pct -> unknown（remainingRatio None、exhausted false），不当 0。
+        let unk = windows_from_rows(&[h5(None, Some(T0 + 100_000))], T0, Provider::Glm);
+        assert_eq!(unk[0].remaining_ratio, None);
+        assert!(!unk[0].exhausted);
+
+        // Kimi 过滤 week，GLM 保留 week。
+        let kr = windows_from_rows(
+            &[wk(Some(30), None), m_code(Some(20), None)],
+            T0,
+            Provider::Kimi,
+        );
+        assert!(kr.iter().all(|w| w.kind != WindowKind::Week));
+        let gr = windows_from_rows(&[wk(Some(30), None)], T0, Provider::Glm);
+        assert_eq!(gr[0].kind, WindowKind::Week);
+
+        // resetAtMs 已过：解除 exhaustion 且视为 unknown（remainingRatio None）。
+        let mut pool = KeyPoolState::new();
+        put(
+            &mut pool,
+            "old",
+            vec![h5(Some(100), Some(T0 - 1000))],
+            Provider::Glm,
+            T0 - 10_000,
+        );
+        let snap = pool.snapshot("e", "old").unwrap();
+        let eff = effective_windows(snap, T0);
+        assert!(!eff[0].exhausted);
+        assert_eq!(eff[0].remaining_ratio, None);
+        let j = effective_windows_json(snap, T0);
+        assert_eq!(j[0]["kind"], "5h");
+        assert_eq!(j[0]["exhausted"], false);
+        assert!(j[0]["remainingRatio"].is_null());
+    }
+
+    #[test]
+    fn ranking_order_month_week_5h_ratio_priority_and_kimi_monthcode() {
+        let body = json!({"prompt_cache_key": "x"});
+        let keys = [km("kA", 1, true), km("kB", 1, true)];
+        let cfg = cfg_all(&["kA", "kB"]);
+
+        // GLM：月 reset 近者优先。
+        let mut p = KeyPoolState::new();
+        put(
+            &mut p,
+            "kA",
+            vec![
+                m_total(Some(50), Some(T0 + 900_000)),
+                wk(Some(10), Some(T0 + 10_000)),
+                h5(Some(10), Some(T0 + 10_000)),
+            ],
+            Provider::Glm,
+            T0,
+        );
+        put(
+            &mut p,
+            "kB",
+            vec![
+                m_total(Some(50), Some(T0 + 500_000)),
+                wk(Some(90), Some(T0 + 900_000)),
+                h5(Some(90), Some(T0 + 900_000)),
+            ],
+            Provider::Glm,
+            T0,
+        );
+        assert_eq!(
+            p.select_key(&sp(Provider::Glm, &keys, &cfg, &body, T0))
+                .as_deref(),
+            Some("kB")
+        );
+
+        // 月 reset 相同 -> week reset 近者优先。
+        let mut p = KeyPoolState::new();
+        put(
+            &mut p,
+            "kA",
+            vec![
+                m_total(Some(50), Some(T0 + 500_000)),
+                wk(Some(50), Some(T0 + 900_000)),
+            ],
+            Provider::Glm,
+            T0,
+        );
+        put(
+            &mut p,
+            "kB",
+            vec![
+                m_total(Some(50), Some(T0 + 500_000)),
+                wk(Some(50), Some(T0 + 200_000)),
+            ],
+            Provider::Glm,
+            T0,
+        );
+        assert_eq!(
+            p.select_key(&sp(Provider::Glm, &keys, &cfg, &body, T0))
+                .as_deref(),
+            Some("kB")
+        );
+
+        // 月、周 reset 相同 -> 5h reset 近者优先。
+        let mut p = KeyPoolState::new();
+        put(
+            &mut p,
+            "kA",
+            vec![
+                m_total(Some(50), Some(T0 + 500_000)),
+                wk(Some(50), Some(T0 + 200_000)),
+                h5(Some(50), Some(T0 + 800_000)),
+            ],
+            Provider::Glm,
+            T0,
+        );
+        put(
+            &mut p,
+            "kB",
+            vec![
+                m_total(Some(50), Some(T0 + 500_000)),
+                wk(Some(50), Some(T0 + 200_000)),
+                h5(Some(50), Some(T0 + 100_000)),
+            ],
+            Provider::Glm,
+            T0,
+        );
+        assert_eq!(
+            p.select_key(&sp(Provider::Glm, &keys, &cfg, &body, T0))
+                .as_deref(),
+            Some("kB")
+        );
+
+        // reset 都相同 -> 剩余比例高者优先。
+        let mut p = KeyPoolState::new();
+        put(
+            &mut p,
+            "kA",
+            vec![m_total(Some(60), Some(T0 + 500_000))],
+            Provider::Glm,
+            T0,
+        );
+        put(
+            &mut p,
+            "kB",
+            vec![m_total(Some(10), Some(T0 + 500_000))],
+            Provider::Glm,
+            T0,
+        );
+        assert_eq!(
+            p.select_key(&sp(Provider::Glm, &keys, &cfg, &body, T0))
+                .as_deref(),
+            Some("kB")
+        );
+
+        // 全相同 -> priority 升序、再 keyId 字典序。
+        let keys_p = [
+            km("z-id", 2, true),
+            km("b-id", 1, true),
+            km("a-id", 1, true),
+        ];
+        let cfg_p = cfg_all(&["z-id", "b-id", "a-id"]);
+        let mut p = KeyPoolState::new();
+        for kid in ["z-id", "b-id", "a-id"] {
+            put(
+                &mut p,
+                kid,
+                vec![m_total(Some(10), Some(T0 + 500_000))],
+                Provider::Glm,
+                T0,
+            );
+        }
+        assert_eq!(
+            p.select_key(&sp(Provider::Glm, &keys_p, &cfg_p, &body, T0))
+                .as_deref(),
+            Some("a-id")
+        );
+
+        // Kimi：month-code=0 即使 month 有余也排除；month-code 缺失才回退 month。
+        let kkeys = [km("k1", 0, true), km("k2", 5, true)];
+        let kcfg = cfg_all(&["k1", "k2"]);
+        let mut kp = KeyPoolState::new();
+        put(
+            &mut kp,
+            "k1",
+            vec![
+                m_total(Some(10), Some(T0 + 500_000)),
+                m_code(Some(100), Some(T0 + 500_000)),
+            ],
+            Provider::Kimi,
+            T0,
+        );
+        put(
+            &mut kp,
+            "k2",
+            vec![
+                m_total(Some(80), Some(T0 + 500_000)),
+                m_code(Some(50), Some(T0 + 500_000)),
+            ],
+            Provider::Kimi,
+            T0,
+        );
+        assert_eq!(
+            kp.select_key(&sp(Provider::Kimi, &kkeys, &kcfg, &body, T0))
+                .as_deref(),
+            Some("k2")
+        );
+
+        // 全部 month-code 耗尽 -> 无候选（返回 None，不放行耗尽 Key）。
+        put(
+            &mut kp,
+            "k2",
+            vec![m_code(Some(100), Some(T0 + 500_000))],
+            Provider::Kimi,
+            T0,
+        );
+        let body_new_scope = json!({"prompt_cache_key": "fresh-scope"});
+        assert!(kp
+            .select_key(&sp(Provider::Kimi, &kkeys, &kcfg, &body_new_scope, T0))
+            .is_none());
+
+        // month-code 缺失 -> 回退 month。
+        let mut kp2 = KeyPoolState::new();
+        put(
+            &mut kp2,
+            "k1",
+            vec![m_total(Some(40), Some(T0 + 500_000))],
+            Provider::Kimi,
+            T0,
+        );
+        put(
+            &mut kp2,
+            "k2",
+            vec![m_total(Some(100), Some(T0 + 500_000))],
+            Provider::Kimi,
+            T0,
+        );
+        assert_eq!(
+            kp2.select_key(&sp(Provider::Kimi, &kkeys, &kcfg, &body, T0))
+                .as_deref(),
+            Some("k1")
+        );
+
+        // 未知排在已知可用后（不视为充足）；全未知按 priority/keyId；停用/未配置排除。
+        let ukeys = [
+            km("unknown", 0, true),
+            km("known", 9, true),
+            km("disabled", -10, false),
+            km("unconfig", -20, true),
+        ];
+        let ucfg = cfg_all(&["unknown", "known", "disabled"]); // unconfig 不在 configured 集
+        let mut up = KeyPoolState::new();
+        put(
+            &mut up,
+            "known",
+            vec![m_total(Some(99), Some(T0 + 500_000))],
+            Provider::Kimi,
+            T0,
+        );
+        put(
+            &mut up,
+            "disabled",
+            vec![m_total(Some(0), Some(T0 + 500_000))],
+            Provider::Kimi,
+            T0,
+        );
+        put(
+            &mut up,
+            "unconfig",
+            vec![m_total(Some(0), Some(T0 + 500_000))],
+            Provider::Kimi,
+            T0,
+        );
+        assert_eq!(
+            up.select_key(&sp(Provider::Kimi, &ukeys, &ucfg, &body, T0))
+                .as_deref(),
+            Some("known")
+        );
+
+        let all_unk_keys = [km("u-b", 0, true), km("u-a", 0, true)];
+        let uu_cfg = cfg_all(&["u-b", "u-a"]);
+        let mut up2 = KeyPoolState::new();
+        assert_eq!(
+            up2.select_key(&sp(Provider::Kimi, &all_unk_keys, &uu_cfg, &body, T0))
+                .as_deref(),
+            Some("u-a")
+        );
+    }
+
+    #[test]
+    fn cooldowns_window_reset_and_next_snapshot_semantics() {
+        let body = json!({"prompt_cache_key": "cool"});
+        let keys = [km("k1", 0, true), km("k2", 1, true)];
+        let cfg = cfg_all(&["k1", "k2"]);
+        let mut p = KeyPoolState::new();
+        put(
+            &mut p,
+            "k1",
+            vec![
+                h5(Some(50), Some(T0 + 60_000)),
+                m_code(Some(10), Some(T0 + 900_000)),
+            ],
+            Provider::Kimi,
+            T0,
+        );
+        put(
+            &mut p,
+            "k2",
+            vec![h5(Some(50), Some(T0 + 60_000)), m_code(Some(10), None)],
+            Provider::Kimi,
+            T0,
+        );
+
+        // 5h 冷却：按窗口 reset 到期，cooldown 与 month 独立记录。
+        p.record_quota_cooldown("e", "k1", WindowKind::FiveHour, T0);
+        assert!(p.key_has_active_cooldown("e", "k1", T0 + 1_000));
+        assert_eq!(
+            p.active_cooldown_until("e", "k1", T0 + 1_000),
+            Some(T0 + 60_000)
+        );
+        assert!(!p.cooldown_active("e", "k1", WindowKind::MonthCode, T0 + 1_000));
+        assert_eq!(
+            p.select_key(&sp(Provider::Kimi, &keys, &cfg, &body, T0 + 1_000))
+                .as_deref(),
+            Some("k2")
+        );
+        // reset 过后冷却解除且 k1 的 exhaustion 视为 unknown，不误判永久耗尽。
+        assert!(!p.key_has_active_cooldown("e", "k1", T0 + 61_000));
+
+        // 无 reset 冷却：时间流逝不解除，直到下一次快照更新（seq 前进）。
+        p.record_quota_cooldown("e", "k2", WindowKind::MonthCode, T0);
+        assert!(
+            p.key_has_active_cooldown("e", "k2", T0 + 86_400_000),
+            "无 reset 不得猜周期提前解除"
+        );
+        // 新快照到达但快照显示仍耗尽 -> 快照耗尽仍排除。
+        put(
+            &mut p,
+            "k2",
+            vec![m_code(Some(100), None)],
+            Provider::Kimi,
+            T0 + 90_000_000,
+        );
+        assert!(!p.key_has_active_cooldown("e", "k2", T0 + 90_000_001));
+        assert!(
+            p.select_key(&sp(Provider::Kimi, &keys, &cfg, &body, T0 + 90_000_001))
+                .as_deref()
+                != Some("k2")
+        );
+        // 下一次快照恢复非耗尽 -> 可选。
+        put(
+            &mut p,
+            "k2",
+            vec![m_code(Some(30), None)],
+            Provider::Kimi,
+            T0 + 95_000_000,
+        );
+        assert_eq!(
+            p.select_key(&sp(Provider::Kimi, &keys, &cfg, &body, T0 + 95_000_001))
+                .as_deref(),
+            Some("k2")
+        );
+    }
+
+    #[test]
+    fn sticky_active_vs_idle_30min_stable_id_and_bounded_memory() {
+        let keys = [km("k1", 0, true), km("k2", 1, true)];
+        let cfg = cfg_all(&["k1", "k2"]);
+        let mut p = KeyPoolState::new();
+        put(
+            &mut p,
+            "k1",
+            vec![m_code(Some(10), Some(T0 + 100_000_000))],
+            Provider::Kimi,
+            T0,
+        );
+        put(
+            &mut p,
+            "k2",
+            vec![m_code(Some(80), Some(T0 + 100_000_000))],
+            Provider::Kimi,
+            T0,
+        );
+
+        let b1 = json!({"prompt_cache_key": "s1", "messages": [{"role":"user","content":"alpha"}]});
+        assert_eq!(
+            p.select_key(&sp(Provider::Kimi, &keys, &cfg, &b1, T0))
+                .as_deref(),
+            Some("k1")
+        );
+        // 改变正文与 previous_response_id 不改变作用域映射。
+        let b1_diff = json!({"prompt_cache_key": "s1", "previous_response_id": "resp-other", "messages": [{"role":"user","content":"completely different body"}]});
+        assert_eq!(
+            p.current_mapping("e", &b1_diff, "m"),
+            p.current_mapping("e", &b1, "m")
+        );
+        assert_eq!(p.mapping_count(), 1);
+
+        // 后台用量快照变化（甚至显示 k1 耗尽）在活跃期不改映射。
+        put(
+            &mut p,
+            "k1",
+            vec![m_code(Some(100), Some(T0 + 100_000_000))],
+            Provider::Kimi,
+            T0 + 10_000,
+        );
+        put(
+            &mut p,
+            "k2",
+            vec![m_code(Some(5), Some(T0 + 100_000_000))],
+            Provider::Kimi,
+            T0 + 10_000,
+        );
+        let t_active = T0 + 10 * 60_000;
+        assert_eq!(
+            p.select_key(&sp(Provider::Kimi, &keys, &cfg, &b1, t_active))
+                .as_deref(),
+            Some("k1")
+        );
+        // 请求活跃刷新 last_used_at：再过 20 分钟仍算活跃。
+        assert_eq!(
+            p.select_key(&sp(
+                Provider::Kimi,
+                &keys,
+                &cfg,
+                &b1,
+                t_active + 20 * 60_000
+            ))
+            .as_deref(),
+            Some("k1")
+        );
+        let last_touch = t_active + 20 * 60_000;
+
+        // last_touch 后不足 30min 仍保持；满 30min（1_800_000ms）重选到当时最优 k2。
+        // 只读检查不刷新 last_used_at。
+        assert_eq!(p.current_mapping("e", &b1, "m").as_deref(), Some("k1"));
+        assert_eq!(
+            p.select_key(&sp(
+                Provider::Kimi,
+                &keys,
+                &cfg,
+                &b1,
+                last_touch + IDLE_RESELECT_MS
+            ))
+            .as_deref(),
+            Some("k2")
+        );
+
+        // 重算仍当前 Key 最优则不动。
+        let t2 = last_touch + IDLE_RESELECT_MS;
+        put(
+            &mut p,
+            "k2",
+            vec![m_code(Some(5), Some(T0 + 100_000_000))],
+            Provider::Kimi,
+            t2,
+        );
+        put(
+            &mut p,
+            "k1",
+            vec![m_code(Some(50), Some(T0 + 100_000_000))],
+            Provider::Kimi,
+            t2,
+        );
+        assert_eq!(
+            p.select_key(&sp(Provider::Kimi, &keys, &cfg, &b1, t2 + IDLE_RESELECT_MS))
+                .as_deref(),
+            Some("k2")
+        );
+
+        // stableId 各自独立：不同 stableId 在新会话各选各的最优；conversation_id 也是稳定字段。
+        let b_other = json!({"conversation_id": "conv-42"});
+        assert_eq!(
+            stable_id_from_body(&b_other).as_deref(),
+            Some("conv:conv-42")
+        );
+        // 当前 k2 最优 -> b_other 选 k2；把 k1 变成更优不影响 b1 活跃期映射。
+        assert_eq!(
+            p.select_key(&sp(
+                Provider::Kimi,
+                &keys,
+                &cfg,
+                &b_other,
+                t2 + IDLE_RESELECT_MS + 10
+            ))
+            .as_deref(),
+            Some("k2")
+        );
+        assert!(p.mapping_count() >= 2);
+
+        // 无 stableId -> entry+model 入口级映射（同模型共享，跨模型独立）。
+        let m_no_id_a = json!({"model": "hcy-e/m", "messages": [1]});
+        let m_no_id_b = json!({"model": "hcy-e/m", "messages": ["totally new"]});
+        let _ = p.select_key(&sp(Provider::Kimi, &keys, &cfg, &m_no_id_a, t2 + 100));
+        let map_a = p.current_mapping("e", &m_no_id_a, "m");
+        assert_eq!(map_a, p.current_mapping("e", &m_no_id_b, "m"));
+        assert!(
+            p.current_mapping("e", &m_no_id_a, "m2").is_none(),
+            "未用过的 m2 映射不存在"
+        );
+
+        // 有界内存：超上限淘汰最久未使用映射。
+        let mut bounded = KeyPoolState::new();
+        for i in 0..(MAX_STICKY_MAPPINGS + 64) {
+            let body = json!({"prompt_cache_key": format!("bulk-{i}")});
+            bounded.select_key(&sp(Provider::Kimi, &keys, &cfg, &body, T0 + i as i64));
+        }
+        assert_eq!(bounded.mapping_count(), MAX_STICKY_MAPPINGS);
+        assert_eq!(
+            bounded.current_mapping("e", &json!({"prompt_cache_key": "bulk-0"}), "m"),
+            None,
+            "最老映射应被淘汰"
+        );
+        let newest_body = json!({"prompt_cache_key": format!("bulk-{}", MAX_STICKY_MAPPINGS + 63)});
+        assert!(bounded.current_mapping("e", &newest_body, "m").is_some());
+    }
+
+    #[test]
+    fn quota_error_classifier_only_explicit_quota_429() {
+        let q1 = br#"{"error":{"type":"insufficient_quota","code":"insufficient_quota","message":"You exceeded your current quota"}}"#;
+        assert!(is_quota_exhausted_error(429, q1));
+        assert!(is_quota_exhausted_error(
+            429,
+            br#"{"error":{"code":"quota_exceeded","message":"Quota exceeded"}}"#
+        ));
+        assert!(is_quota_exhausted_error(
+            429,
+            r#"{"error":{"message":"月编程额度已用尽"}}"#.as_bytes()
+        ));
+
+        // 非配额 429、401/403/413/5xx 一律 false。
+        assert!(!is_quota_exhausted_error(429, br#"{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"Rate limit reached for requests"}}"#));
+        assert!(!is_quota_exhausted_error(
+            429,
+            br#"{"error":{"message":"Too many requests per minute"}}"#
+        ));
+        for s in [401u16, 403, 413, 500, 502, 503] {
+            assert!(
+                !is_quota_exhausted_error(s, q1),
+                "status {s} 不得判配额切换"
+            );
+        }
+    }
+
+    #[test]
+    fn week_window_cooldown_until_reset() {
+        let mut p = KeyPoolState::new();
+        let keys = [km("k1", 0, true), km("k2", 1, true)];
+        let cfg = cfg_all(&["k1", "k2"]);
+        put(
+            &mut p,
+            "k1",
+            vec![wk(Some(20), Some(T0 + 100_000))],
+            Provider::Glm,
+            T0,
+        );
+        put(
+            &mut p,
+            "k2",
+            vec![wk(Some(20), Some(T0 + 500_000))],
+            Provider::Glm,
+            T0,
+        );
+        p.record_quota_cooldown("e", "k1", WindowKind::Week, T0);
+        assert_eq!(p.active_cooldown_until("e", "k1", T0), Some(T0 + 100_000));
+        let body = json!({"prompt_cache_key": "wk-cool"});
+        assert_eq!(
+            p.select_key(&sp(Provider::Glm, &keys, &cfg, &body, T0 + 10))
+                .as_deref(),
+            Some("k2")
+        );
+        // reset 时刻到达后：按周时间冷却解除（同时旧窗口数据进入未知待下轮确认）。
+        assert!(!p.key_has_active_cooldown("e", "k1", T0 + 100_001));
+        // 下一轮快照确认恢复且给出新的未来 reset 后，新会话重新选回 k1。
+        put(
+            &mut p,
+            "k1",
+            vec![wk(Some(10), Some(T0 + 400_000))],
+            Provider::Glm,
+            T0 + 100_002,
+        );
+        let body2 = json!({"prompt_cache_key": "wk-cool-next"});
+        assert_eq!(
+            p.select_key(&sp(Provider::Glm, &keys, &cfg, &body2, T0 + 100_003))
+                .as_deref(),
+            Some("k1")
+        );
+    }
+
+    #[test]
+    fn explicit_empty_keys_differ_from_missing_keys() {
+        let base = crate::config::UpstreamEntry {
+            upstream: "https://api.kimi.com/coding/v1".to_string(),
+            ..Default::default()
+        };
+        let mut entries = std::collections::BTreeMap::new();
+        entries.insert("legacy".to_string(), base.clone());
+        entries.insert(
+            "cleared".to_string(),
+            crate::config::UpstreamEntry {
+                keys: Some(Vec::new()),
+                ..base
+            },
+        );
+        let r = crate::config::ResolvedConfig::try_from(crate::config::Config {
+            entries,
+            ..Default::default()
+        })
+        .unwrap();
+        let rl = r.route_by_name("legacy").unwrap();
+        let rc = r.route_by_name("cleared").unwrap();
+        assert!(!rl.keys_explicit && effective_keys_for_route(rl).len() == 1);
+        assert!(rc.keys_explicit && effective_keys_for_route(rc).is_empty());
+    }
+}

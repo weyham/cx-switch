@@ -1,9 +1,11 @@
 import type { BalanceCfg } from "./UsageDialog";
+import { canonicalReasoningLevels, fallbackReasoningLevel, normalizeModelReasoningLevels } from "./reasoning";
 
 // ---------- 入口与配置类型 ----------
 
 export type Preset = "kimi" | "glm" | "deepseek" | "generic";
 export type ImageMultiToolMode = "textify_all" | "keep_latest" | "passthrough";
+export type ProjectSource = "assignment" | "state_db" | "parent";
 
 export interface CompatOverrides {
   multi_image_tool_mode?: ImageMultiToolMode | null;
@@ -24,6 +26,60 @@ export interface EntryModel {
   input_modalities?: string[] | null;
 }
 
+export interface EntryKeyMeta {
+  id: string;
+  label: string;
+  enabled: boolean;
+  priority: number;
+}
+
+export interface PoolKeyStatus {
+  keyId: string;
+  configured: boolean;
+  masked: string | null;
+}
+
+export const DEFAULT_ENTRY_KEY_META: EntryKeyMeta = {
+  id: "default",
+  label: "默认 Key",
+  enabled: true,
+  priority: 0,
+};
+
+export const KEY_POOL_POLICY_TEXT =
+  "月额度重置优先，5h/周用于调控；活跃会话稳定，空闲30分钟后重选；仅明确配额错误且未输出时切换一次。";
+
+export function normalizeKeyMetaList(keys: readonly EntryKeyMeta[]): EntryKeyMeta[] {
+  const seen = new Set<string>();
+  const out: EntryKeyMeta[] = [];
+  for (const raw of keys) {
+    const id = String(raw?.id ?? "").trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id,
+      label: String(raw.label ?? "").trim() || id,
+      enabled: raw.enabled !== false,
+      priority: Number.isFinite(raw.priority) ? Math.floor(raw.priority) : 0,
+    });
+  }
+  return out;
+}
+
+/** 无 keys 元数据时视作旧单 Key 默认行；显式空数组保持空数组（允许清空池行）。 */
+export function effectiveEntryKeys(keys?: EntryKeyMeta[] | null): EntryKeyMeta[] {
+  if (keys == null) return [{ ...DEFAULT_ENTRY_KEY_META }];
+  return normalizeKeyMetaList(keys);
+}
+
+/** 生成稳定唯一 Key id（key-2 / key-3…，跳过已有及会话内曾用过的 id）。 */
+export function nextKeyPoolId(usedIds: Iterable<string>): string {
+  const used = new Set(usedIds);
+  let seq = 2;
+  while (used.has(`key-${seq}`)) seq += 1;
+  return `key-${seq}`;
+}
+
 export interface UpstreamEntry {
   display_name: string;
   enabled: boolean;
@@ -32,6 +88,7 @@ export interface UpstreamEntry {
   models: EntryModel[];
   compat: CompatOverrides;
   balance?: BalanceCfg | null;
+  keys?: EntryKeyMeta[];
 }
 
 export type UsageDisplay = "used" | "left";
@@ -78,11 +135,17 @@ export interface DesktopApplyResult {
 export interface FetchedModel {
   id: string;
   ownedBy?: string | null;
+  contextWindow?: number | null;
+  supportedReasoningLevels?: string[] | null;
+  defaultReasoningLevel?: string | null;
+  inputModalities?: string[] | null;
 }
 
 export interface FetchModelsResult {
   url_used: string;
   models: FetchedModel[];
+  metadataAvailable?: boolean;
+  metadataEnriched?: boolean;
 }
 
 export const PRESET_META: Record<
@@ -126,19 +189,54 @@ export function inferEffectivePreset(preset: Preset | "", upstream: string): Pre
 }
 
 /** 合并模型选择结果：保留既有模型的 display_name / context_window 等元数据，仅增删勾选变化项。 */
-export function mergeSelectedModels(existing: EntryModel[], selectedIds: string[]): EntryModel[] {
+export function mergeSelectedModels(existing: EntryModel[], selectedIds: string[], fetchedModels: FetchedModel[] = []): EntryModel[] {
   const existingMap = new Map<string, EntryModel>();
   for (const m of existing) {
     const id = m.id.trim();
     if (id) existingMap.set(id, { ...m, id });
   }
+  const metadataMap = new Map(fetchedModels.map((model) => [model.id, model]));
   const seen = new Set<string>();
   const out: EntryModel[] = [];
   for (const rawId of selectedIds) {
     const id = rawId.trim();
     if (!id || seen.has(id)) continue;
     seen.add(id);
-    out.push(existingMap.get(id) ?? { id, display_name: null, context_window: null });
+    const metadata = metadataMap.get(id);
+    if (existingMap.has(id)) {
+      const current = existingMap.get(id)!;
+      // 拉取元数据只补空字段，绝不覆盖用户已配置的字段。
+      const filled = { ...current };
+      if ((filled.context_window == null || filled.context_window <= 0) && metadata?.contextWindow != null) {
+        filled.context_window = metadata.contextWindow;
+      }
+      if (!filled.supported_reasoning_levels?.length && metadata?.supportedReasoningLevels?.length) {
+        filled.supported_reasoning_levels = canonicalReasoningLevels(metadata.supportedReasoningLevels);
+      }
+      if (!filled.default_reasoning_level) {
+        const nextDefault = fallbackReasoningLevel(
+          filled.supported_reasoning_levels,
+          metadata?.defaultReasoningLevel,
+        );
+        if (nextDefault) filled.default_reasoning_level = nextDefault;
+      }
+      if (!filled.input_modalities?.length && metadata?.inputModalities?.length) {
+        filled.input_modalities = [...metadata.inputModalities];
+      }
+      out.push(filled);
+      continue;
+    }
+    const supportedLevels = canonicalReasoningLevels(metadata?.supportedReasoningLevels);
+    const model: EntryModel = {
+      id,
+      display_name: null,
+      context_window: metadata?.contextWindow ?? null,
+    };
+    if (supportedLevels) model.supported_reasoning_levels = supportedLevels;
+    const defaultLevel = fallbackReasoningLevel(supportedLevels, metadata?.defaultReasoningLevel);
+    if (defaultLevel) model.default_reasoning_level = defaultLevel;
+    if (metadata?.inputModalities != null) model.input_modalities = [...metadata.inputModalities];
+    out.push(model);
   }
   return out;
 }
@@ -208,6 +306,23 @@ export interface BalanceRow {
   text: string;
 }
 
+export interface RouteKeyBalance {
+  keyId: string;
+  label: string;
+  enabled: boolean;
+  priority: number;
+  configured: boolean;
+  masked: string | null;
+  rows: BalanceRow[] | null;
+  status: string | null;
+  fetchedAtMs?: number | null;
+  cooldownUntilMs?: number | null;
+}
+
+export function hasMultiKeyPool(b: Pick<RouteBalance, "keys">): boolean {
+  return Array.isArray(b.keys) && b.keys.length > 1;
+}
+
 export interface RouteBalance {
   name: string;
   display_name?: string;
@@ -218,6 +333,7 @@ export interface RouteBalance {
   raw: string | null;
   fetched_at_ms?: number | null;
   rows: BalanceRow[] | null;
+  keys?: RouteKeyBalance[];
 }
 
 // ---------- 任务中心 ----------
@@ -234,6 +350,8 @@ export interface TaskSummary {
   threadId: string;
   title: string | null;
   project: string | null;
+  projectSource?: ProjectSource | null;
+  parentThreadId?: string | null;
   cwd: string | null;
   cwdExists: boolean | null;
   modelProvider: string | null;
@@ -249,6 +367,7 @@ export interface TaskSummary {
   totalBytes: number;
   hasComplexCheckpoint: boolean;
   providerMismatch: string | null;
+  providerIssueKind?: "missing" | "unavailable" | null;
   modelMismatch: string | null;
   canMigrate: boolean;
   migrateBlockReason: string | null;
@@ -339,10 +458,12 @@ export interface AutoQueueItem {
   threadId: string;
   title: string | null;
   project: string | null;
+  requiresValidation?: boolean;
+  targetCwd?: string | null;
   migrationFrom?: string | null;
   targetProvider?: string | null;
   targetModel?: string | null;
-  kinds?: { model?: boolean; roots?: boolean; lineage?: boolean; images?: boolean; migration?: boolean };
+  kinds?: { model?: boolean; roots?: boolean; lineage?: boolean; images?: boolean; migration?: boolean; cwd?: boolean };
   status: "pending" | "done" | { failed: string };
 }
 
@@ -391,8 +512,12 @@ export interface UnifiedTask {
   threadId: string;
   title?: string;
   project?: string;
+  projectSource?: ProjectSource | null;
+  parentThreadId?: string | null;
+  cwdExists?: boolean | null;
   modelMismatch?: string;
   providerMismatch?: string;
+  providerIssueKind?: "missing" | "unavailable" | null;
   canMigrate?: boolean;
   archived?: boolean;
   staleRoots: StaleRoot[];
@@ -458,7 +583,9 @@ export interface RepairRecord {
   threadId: string;
   title?: string | null;
   project?: string | null;
-  kinds: { model: boolean; roots: boolean; lineage?: boolean; images?: boolean; migration?: boolean };
+  projectSource?: ProjectSource | null;
+  targetCwd?: string | null;
+  kinds: { model: boolean; roots: boolean; lineage?: boolean; images?: boolean; migration?: boolean; cwd?: boolean };
   outcome: string;
   details: string[];
   executedAt: string;
@@ -512,6 +639,7 @@ export interface EntryRow {
   image_slim_keep_recent: string;
   strip_encrypted_reasoning: boolean;
   balance: BalanceCfg | null;
+  keys?: EntryKeyMeta[];
 }
 
 export function balanceSummary(b: BalanceCfg | null): string {
@@ -585,6 +713,7 @@ export function toEntryRows(config: ShimConfig): EntryRow[] {
         e.compat?.image_slim_keep_recent != null ? String(e.compat.image_slim_keep_recent) : "",
       strip_encrypted_reasoning: Boolean(e.compat?.strip_encrypted_reasoning),
       balance: e.balance ?? null,
+      keys: e.keys ? normalizeKeyMetaList(e.keys) : undefined,
     });
   }
   return rows;
@@ -628,10 +757,19 @@ export function toConfig(rows: EntryRow[], base: ShimConfig): ShimConfig {
             m.context_window != null && Number.isFinite(m.context_window) && m.context_window > 0
               ? Math.floor(m.context_window)
               : null,
+          supported_reasoning_levels: normalizeModelReasoningLevels(m.supported_reasoning_levels),
+          default_reasoning_level: fallbackReasoningLevel(
+            canonicalReasoningLevels(m.supported_reasoning_levels),
+            m.default_reasoning_level,
+          ),
         }))
         .filter((m) => m.id.length > 0),
       compat,
       balance: row.balance,
+      // 仅传 Key 元数据四字段，绝不携带 apiKey / 明文；无 keys 元数据时省略以保持旧配置兼容。
+      ...(row.keys
+        ? { keys: normalizeKeyMetaList(row.keys) }
+        : {}),
     };
   }
   return {
@@ -691,9 +829,92 @@ export function parseRoutesImport(text: string): Record<string, UpstreamEntry> {
       preset: raw.preset ?? null,
       upstream: raw.upstream.trim(),
       models: Array.isArray(raw.models) ? raw.models : [],
+      keys: Array.isArray(raw.keys)
+        ? normalizeKeyMetaList(raw.keys as EntryKeyMeta[]).map((k) => ({ ...k }))
+        : undefined,
       compat: raw.compat ?? {},
       balance: raw.balance ?? null,
     };
   }
   return out;
+}
+
+// ---------- 子代理副本验收报告 ----------
+
+export type SubagentValidationStepId =
+  | "snapshot"
+  | "preflight"
+  | "migrate"
+  | "resume"
+  | "turn"
+  | "original";
+
+export interface SubagentValidationStep {
+  id: SubagentValidationStepId;
+  label: string;
+  status: "passed" | "failed" | "skipped";
+  detail: string | null;
+}
+
+export interface SubagentValidationReport {
+  threadId: string;
+  targetProvider: string;
+  targetModel: string;
+  status: "passed" | "failed";
+  canApprove: boolean;
+  originalUnchanged: boolean;
+  startedAt: string;
+  finishedAt: string;
+  steps: SubagentValidationStep[];
+}
+
+/** 严格放行条件：四项标志全过且 threadId / targetProvider / targetModel 与队列项完全一致。 */
+export function canApproveValidationReport(
+  target: { threadId: string; targetProvider?: string | null; targetModel?: string | null },
+  report: SubagentValidationReport | null | undefined,
+): boolean {
+  return Boolean(
+    report &&
+      report.status === "passed" &&
+      report.canApprove &&
+      report.originalUnchanged &&
+      report.threadId === target.threadId &&
+      report.targetProvider === (target.targetProvider ?? null) &&
+      report.targetModel === (target.targetModel ?? null),
+  );
+}
+
+// ---------- 离线图片预览与逐图瘦身选择 ----------
+
+export type ImageSlimAction = "slim" | "keep";
+
+export interface ThreadImageItem {
+  imageId: string;
+  shardRef: string;
+  timestamp: string;
+  mime: string;
+  byteSize: number;
+  width?: number | null;
+  height?: number | null;
+  thumbnailDataUrl: string;
+  defaultAction: ImageSlimAction;
+  writable: boolean;
+}
+
+export interface ThreadImagePage {
+  threadId: string;
+  items: ThreadImageItem[];
+  nextCursor: string | null;
+  sourceFingerprint: string;
+  writable: boolean;
+}
+
+export interface ImageSlimOverride {
+  imageId: string;
+  action: ImageSlimAction;
+}
+
+export interface ImageSlimSelectionResult {
+  enqueued?: number;
+  skipped?: { threadId?: string; imageId?: string; reason?: string }[];
 }

@@ -7,7 +7,7 @@ mod images;
 mod items;
 
 pub use compat::RewriteOptions;
-pub use images::{is_image_output, slim_image_output};
+pub use images::{is_image_output, slim_image_output, slim_image_output_parts};
 pub use items::{
     agent_message_to_message, detect_tool_round_issues, is_agent_message, is_empty_reasoning,
     is_empty_text_message, is_legacy_web_search, is_orphan_injected_output, orphan_to_user_message,
@@ -166,11 +166,11 @@ impl ModelInfo {
         halcyon_routes: &[crate::config::Route],
     ) -> Option<Self> {
         let mut info = Self::load(codex_home)?;
-        if info.default_provider == "halcyon" {
-            info.merge_available_models(crate::config::enabled_aggregated_model_ids(
-                halcyon_routes,
-            ));
-        }
+        // halcyon 可用聚合模型以当前启用路由为准：剔除目录文件/默认模型中的陈旧 hcy-* 残留，
+        // 并始终合入已启用路由模型，即使全局默认 provider 已切到 openai 等其他提供商。
+        info.available_models
+            .retain(|m| !m.starts_with(crate::config::AGGREGATED_PREFIX));
+        info.merge_available_models(crate::config::enabled_aggregated_model_ids(halcyon_routes));
         Some(info)
     }
 
@@ -217,7 +217,9 @@ impl ModelInfo {
                 }
             }
         }
-        available.insert(default_model.clone());
+        if crate::config::is_provider_model_compatible(&default_provider, &default_model) {
+            available.insert(default_model.clone());
+        }
         let mut info = Self {
             default_model,
             default_provider,
@@ -826,7 +828,12 @@ model_catalog_json = "missing.json"
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("config.toml"),
-            "model_provider = \"halcyon\"\nmodel = \"hcy-kimi/k3\"\n",
+            "model_provider = \"openai\"\nmodel = \"gpt-5\"\nmodel_catalog_json = \"catalog.json\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("catalog.json"),
+            r#"{"models":[{"slug":"hcy-kimi2/stale-removed"}]}"#,
         )
         .unwrap();
         let mk_route = |name: &str, enabled: bool, model: &str| crate::config::Route {
@@ -843,17 +850,23 @@ model_catalog_json = "missing.json"
             web_search_note_max: 20,
             balance: None,
             compat: crate::config::EffectiveCompat::default(),
+            keys: Vec::new(),
+            keys_explicit: false,
         };
         let routes = vec![
             mk_route("kimi", true, "k3.2-flash"),
             mk_route("disabled_ep", false, "legacy-m"),
         ];
         let info = ModelInfo::load_with_routes(dir.path(), &routes).unwrap();
-        assert!(info.available_models.contains("hcy-kimi/k3"));
+        assert_eq!(info.default_provider, "openai");
         assert!(info.available_models.contains("hcy-kimi/k3.2-flash"));
         assert!(
             !info.available_models.contains("hcy-disabled_ep/legacy-m"),
             "停用入口模型不得并入 available_models"
+        );
+        assert!(
+            !info.available_models.contains("hcy-kimi2/stale-removed"),
+            "目录文件残留的已删除入口模型不得保留在 halcyon 可用集合中"
         );
     }
 

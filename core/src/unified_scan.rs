@@ -13,8 +13,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::model_repair::{
-    evaluate_provider_and_model_mismatch, is_guardian_review_payload, load_display_index,
-    scan_for_threads_with_options, GUARDIAN_REVIEW_SOURCE,
+    is_guardian_review_payload, load_display_index, scan_for_threads_with_options,
+    GUARDIAN_REVIEW_SOURCE,
 };
 use crate::repair::{
     is_compressed_shard, is_repairable_lineage_break, is_rollout_shard, read_history_base,
@@ -31,12 +31,24 @@ pub struct UnifiedTask {
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
-    /// 已知且不在模型目录中的当前模型。
+    /// 项目归属来源：`assignment` / `state_db` / `parent`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_source: Option<String>,
+    /// 父任务 ID（存在时由前端可展示继承来源）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_id: Option<String>,
+    /// 当前工作目录是否存在。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd_exists: Option<bool>,
+    /// 当前模型在任务 provider 下不可用或前缀不兼容（模型失效）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_mismatch: Option<String>,
-    /// 只读诊断。冲突时禁止模型修复，其他修复项仍独立保留。
+    /// 任务 provider 未登记或配置不可用时的标识（只读诊断，不单独作为离线修复项）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_mismatch: Option<String>,
+    /// `"missing"`（提供商不存在）/ `"unavailable"`（提供商失效）；合法时为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_issue_kind: Option<String>,
     pub can_migrate: bool,
     /// 是否属于已归档任务（只读诊断，禁止自动修复或提交修复）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -77,6 +89,7 @@ struct Entry {
     project: Option<String>,
     model_mismatch: Option<String>,
     provider_mismatch: Option<String>,
+    provider_issue_kind: Option<String>,
     can_migrate: bool,
     archived: bool,
     stale_roots: Vec<StaleRoot>,
@@ -149,19 +162,12 @@ pub fn scan_selected_with_options(
     let mut map: HashMap<String, Entry> = HashMap::new();
     let mut guardian_threads = HashSet::new();
 
-    // 1) 提供商与模型独立判定：仅当任务与当前活跃提供商一致时，才检查模型目录不匹配，
-    //    避免拿当前提供商目录误判其他提供商的任务。
+    // 1) 提供商与模型状态统一来自 model_repair 按任务 provider 的只读判定，不再对照全局默认 provider。
     for task in scan_for_threads_with_options(sessions_root, info, selected, include_archived) {
         let entry = map.entry(task.thread_id.clone()).or_default();
-        let (provider_mismatch, model_mismatch) = evaluate_provider_and_model_mismatch(
-            task.provider_mismatch
-                .as_deref()
-                .or(Some(info.default_provider.as_str())),
-            Some(&task.current_model),
-            info,
-        );
-        entry.model_mismatch = model_mismatch;
-        entry.provider_mismatch = provider_mismatch;
+        entry.model_mismatch = task.model_mismatch;
+        entry.provider_mismatch = task.provider_mismatch;
+        entry.provider_issue_kind = task.provider_issue_kind;
         entry.can_migrate = task.can_migrate && !task.archived;
         entry.archived |= task.archived;
         entry.title = entry.title.take().or(task.title);
@@ -269,6 +275,35 @@ pub fn scan_selected_with_options(
         entry.stale_roots = report.stale;
     }
 
+    struct ProjectMeta {
+        project: Option<String>,
+        project_source: Option<String>,
+        parent_thread_id: Option<String>,
+        cwd_exists: Option<bool>,
+    }
+    let center_lookup: HashMap<String, ProjectMeta> = crate::task_center::list_tasks(
+        codex_home,
+        Some(info),
+        &crate::task_center::TaskFilter {
+            include_archived: true,
+            include_guardian_review: true,
+            ..Default::default()
+        },
+    )
+    .into_iter()
+    .map(|t| {
+        (
+            t.thread_id,
+            ProjectMeta {
+                project: t.project,
+                project_source: t.project_source,
+                parent_thread_id: t.parent_thread_id,
+                cwd_exists: t.cwd_exists,
+            },
+        )
+    })
+    .collect();
+
     // 合并 + 展示信息 + 过滤无问题任务
     let mut tasks: Vec<UnifiedTask> = map
         .into_iter()
@@ -278,19 +313,29 @@ pub fn scan_selected_with_options(
                 && display.sources.get(thread_id).map(String::as_str)
                     != Some(GUARDIAN_REVIEW_SOURCE)
         })
-        .map(|(thread_id, entry)| UnifiedTask {
-            title: display.titles.get(&thread_id).cloned().or(entry.title),
-            project: display.projects.get(&thread_id).cloned().or(entry.project),
-            thread_id,
-            model_mismatch: entry.model_mismatch,
-            provider_mismatch: entry.provider_mismatch,
-            can_migrate: !entry.archived && entry.can_migrate && entry.lineage_breaks.is_empty(),
-            archived: entry.archived,
-            stale_roots: entry.stale_roots,
-            lineage_breaks: entry.lineage_breaks,
-            oversized_images: entry
-                .oversized_images
-                .saturating_sub(crate::config::DEFAULT_IMAGE_SLIM_KEEP_RECENT),
+        .map(|(thread_id, entry)| {
+            let meta = center_lookup.get(&thread_id);
+            let project = meta.and_then(|m| m.project.clone());
+            UnifiedTask {
+                title: display.titles.get(&thread_id).cloned().or(entry.title),
+                project,
+                project_source: meta.and_then(|m| m.project_source.clone()),
+                parent_thread_id: meta.and_then(|m| m.parent_thread_id.clone()),
+                cwd_exists: meta.and_then(|m| m.cwd_exists),
+                thread_id,
+                model_mismatch: entry.model_mismatch,
+                provider_mismatch: entry.provider_mismatch,
+                provider_issue_kind: entry.provider_issue_kind,
+                can_migrate: !entry.archived
+                    && entry.can_migrate
+                    && entry.lineage_breaks.is_empty(),
+                archived: entry.archived,
+                stale_roots: entry.stale_roots,
+                lineage_breaks: entry.lineage_breaks,
+                oversized_images: entry
+                    .oversized_images
+                    .saturating_sub(crate::config::DEFAULT_IMAGE_SLIM_KEEP_RECENT),
+            }
         })
         .filter(UnifiedTask::has_issues)
         .collect();

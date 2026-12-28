@@ -180,6 +180,38 @@ impl EntryModel {
     }
 }
 
+/// 单入口 Key 池中的 Key 元数据（只含展示与调度元数据，绝不包含明文 secret）。
+/// `deny_unknown_fields` 防止误把 `apiKey`/`secret` 等字段写进 `config.json`。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EntryKeyMeta {
+    pub id: String,
+    pub label: String,
+    pub enabled: bool,
+    pub priority: i64,
+}
+
+impl Default for EntryKeyMeta {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            label: String::new(),
+            enabled: true,
+            priority: 0,
+        }
+    }
+}
+
+/// 校验 key_id 是否合法（ASCII 字母、数字、`-`、`_`，1..=64 字符；`default` 为旧单密钥默认槽位）。
+pub fn is_valid_key_id(key_id: &str) -> bool {
+    let t = key_id.trim();
+    t == key_id
+        && !t.is_empty()
+        && t.len() <= 64
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 /// 新版上游入口配置（`config.json` 的 `entries.<entry_key>`）。
 /// API Key 不在此结构中存储，独立托管于 `secrets.json`。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -192,6 +224,9 @@ pub struct UpstreamEntry {
     pub models: Vec<EntryModel>,
     pub compat: CompatOverrides,
     pub balance: Option<BalanceCfg>,
+    /// 可选 Key 池元数据；缺省/空等价于单个 `default` Key，不自动迁移旧配置。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<Vec<EntryKeyMeta>>,
 }
 
 impl Default for UpstreamEntry {
@@ -204,6 +239,7 @@ impl Default for UpstreamEntry {
             models: Vec::new(),
             compat: CompatOverrides::default(),
             balance: None,
+            keys: None,
         }
     }
 }
@@ -281,11 +317,15 @@ pub struct RowSpec {
     pub detail: Option<String>,
 }
 
-/// 行过滤：path 字段的字符串值需在 one_of 中。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// 行过滤：path 字段（支持 `@key` 取 map 键名）的字符串值需在非空 one_of 中，且不在 none_of 中。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RowFilter {
     pub path: String,
+    #[serde(default)]
     pub one_of: Vec<String>,
+    /// 排除值列表：命中直接丢弃该行；省略或空数组时不做排除。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub none_of: Vec<String>,
 }
 
 /// 条件后缀：path 字段解析值 == equals 时给 detail 追加 suffix。
@@ -321,6 +361,10 @@ pub struct Route {
     pub web_search_note_max: usize,
     pub balance: Option<BalanceCfg>,
     pub compat: EffectiveCompat,
+    /// Key 池元数据（空 = 旧单密钥 default 行为）。
+    pub keys: Vec<EntryKeyMeta>,
+    /// 是否显式配置过 keys（区分旧缺省与显式空数组）。
+    pub keys_explicit: bool,
 }
 
 impl Route {
@@ -603,10 +647,44 @@ fn resolve_one_entry(
         if !seen_models.insert(id.clone()) {
             return Err(ConfigError(format!("入口 {key} 存在重复模型 id：{id}")));
         }
-        models.push(EntryModel {
-            id,
-            ..model.clone()
-        });
+        let mut normalized = model.clone();
+        normalized.id = id.clone();
+        if let Some(levels) = model.supported_reasoning_levels.as_ref() {
+            let unknown = crate::reasoning::unknown_reasoning_levels(levels);
+            if !unknown.is_empty() {
+                return Err(ConfigError(format!(
+                    "入口 {key} 的模型 {id} 含未知推理档位：{}",
+                    unknown.join("、")
+                )));
+            }
+            // 规范化排序去空；`persistent` 仅保留在配置中不供选择；空选择归一为 None（继承默认）。
+            let mut canonical = crate::reasoning::canonical_reasoning_levels(levels);
+            if levels
+                .iter()
+                .any(|l| l.trim().eq_ignore_ascii_case("persistent"))
+            {
+                canonical.push("persistent".to_string());
+            }
+            normalized.supported_reasoning_levels = if canonical.is_empty() {
+                None
+            } else {
+                Some(canonical)
+            };
+        }
+        if let Some(default) = model.default_reasoning_level.as_deref() {
+            let normalized_default = default.trim().to_ascii_lowercase();
+            if !normalized_default.is_empty() {
+                if !crate::reasoning::is_reasoning_level(&normalized_default) {
+                    return Err(ConfigError(format!(
+                        "入口 {key} 的模型 {id} 含未知默认推理档位：{normalized_default}"
+                    )));
+                }
+                normalized.default_reasoning_level = Some(normalized_default);
+            } else {
+                normalized.default_reasoning_level = None;
+            }
+        }
+        models.push(normalized);
     }
     if let Some(b) = &entry.balance {
         if b.template.as_deref() == Some("custom") {
@@ -651,6 +729,34 @@ fn resolve_one_entry(
     } else {
         entry.display_name.trim().to_string()
     };
+    let keys_explicit = entry.keys.is_some();
+    let mut keys_meta: Vec<EntryKeyMeta> =
+        Vec::with_capacity(entry.keys.as_deref().map_or(0, |v| v.len()));
+    let mut seen_key_ids = std::collections::BTreeSet::new();
+    for km in entry.keys.as_deref().unwrap_or(&[]) {
+        if !is_valid_key_id(km.id.trim()) {
+            return Err(ConfigError(format!("入口 {key} 的 keys 含非法 Key id")));
+        }
+        let kid = km.id.trim().to_string();
+        if !seen_key_ids.insert(kid.clone()) {
+            return Err(ConfigError(format!("入口 {key} 的 keys 存在重复 Key id")));
+        }
+        let label = if km.label.trim().is_empty() {
+            if kid == "default" {
+                "默认 Key".to_string()
+            } else {
+                kid.clone()
+            }
+        } else {
+            km.label.trim().chars().take(64).collect()
+        };
+        keys_meta.push(EntryKeyMeta {
+            id: kid,
+            label,
+            enabled: km.enabled,
+            priority: km.priority,
+        });
+    }
     Ok(Route {
         name: key.to_string(),
         display_name,
@@ -662,6 +768,8 @@ fn resolve_one_entry(
         web_search_note_max,
         balance: entry.balance.clone(),
         compat,
+        keys: keys_meta,
+        keys_explicit,
     })
 }
 
@@ -963,5 +1071,105 @@ mod tests {
         assert_eq!(decoded.usage_display, UsageDisplay::Left);
         let resolved = ResolvedConfig::try_from(decoded).unwrap();
         assert_eq!(resolved.usage_display, UsageDisplay::Left);
+    }
+
+    #[test]
+    fn entry_keys_metadata_no_secret_no_auto_migration_and_kimi2_independent() {
+        // 旧入口 JSON 无 keys -> 解析后序列化仍不输出 keys 字段（不自动迁移写盘结构）。
+        let old: UpstreamEntry = serde_json::from_str(
+            r#"{"display_name":"K","upstream":"https://api.kimi.com/coding/v1","models":[{"id":"m"}]}"#,
+        )
+        .unwrap();
+        assert!(old.keys.is_none());
+        assert!(serde_json::to_value(&old).unwrap().get("keys").is_none());
+
+        // keys 元数据里夹带 apiKey 明文 -> 反序列化直接拒绝，绝不写进 config.json。
+        let evil = serde_json::json!({
+            "id": "k2", "label": "备用", "apiKey": "sk-should-never-be-in-config"
+        });
+        assert!(serde_json::from_value::<EntryKeyMeta>(evil).is_err());
+        let mut entry_with_secret = serde_json::to_value(&old).unwrap();
+        entry_with_secret["keys"] = serde_json::json!([
+            {"id": "k2", "label": "备用", "secret": "sk-leak"}
+        ]);
+        assert!(serde_json::from_value::<UpstreamEntry>(entry_with_secret).is_err());
+
+        // 正常 keys 元数据 + kimi2 独立入口互不合并/改名。
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "kimi".to_string(),
+            UpstreamEntry {
+                upstream: "https://api.kimi.com/coding/v1".to_string(),
+                models: vec![EntryModel {
+                    id: "m".to_string(),
+                    ..Default::default()
+                }],
+                keys: Some(vec![
+                    EntryKeyMeta {
+                        id: "default".to_string(),
+                        label: "默认 Key".to_string(),
+                        enabled: true,
+                        priority: 0,
+                    },
+                    EntryKeyMeta {
+                        id: "k2".to_string(),
+                        label: "第二把".to_string(),
+                        enabled: false,
+                        priority: 5,
+                    },
+                ]),
+                ..Default::default()
+            },
+        );
+        entries.insert(
+            "kimi2".to_string(),
+            UpstreamEntry {
+                upstream: "https://api.kimi.com/coding/v1".to_string(),
+                models: vec![EntryModel {
+                    id: "m".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let resolved = ResolvedConfig::try_from(Config {
+            entries: entries.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let r1 = resolved.resolve_aggregated("kimi", "m").unwrap();
+        let r2 = resolved.resolve_aggregated("kimi2", "m").unwrap();
+        assert_eq!(r1.name, "kimi");
+        assert_eq!(r1.keys.len(), 2);
+        assert!(!r1.keys[1].enabled && r1.keys[1].priority == 5);
+        assert_eq!(r2.name, "kimi2");
+        assert!(r2.keys.is_empty() && !r2.keys_explicit);
+        assert!(r1.keys_explicit);
+
+        // 非法/重复 key id 拒绝。
+        for bad_keys in [
+            vec![EntryKeyMeta {
+                id: "a b".to_string(),
+                ..Default::default()
+            }],
+            vec![
+                EntryKeyMeta {
+                    id: "dup".to_string(),
+                    ..Default::default()
+                },
+                EntryKeyMeta {
+                    id: "dup".to_string(),
+                    ..Default::default()
+                },
+            ],
+        ] {
+            let mut e2 = entries.clone();
+            e2.get_mut("kimi").unwrap().keys = Some(bad_keys);
+            assert!(ResolvedConfig::try_from(Config {
+                entries: e2,
+                ..Default::default()
+            })
+            .is_err());
+        }
     }
 }

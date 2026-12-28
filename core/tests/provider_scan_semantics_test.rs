@@ -1,0 +1,282 @@
+//! 只读扫描的提供商与模型状态口径：全局默认 provider 不误伤其他合法 provider 的任务。
+
+use std::path::{Path, PathBuf};
+
+use halcyon_core::config::{EffectiveCompat, EntryModel, Preset, Route};
+use halcyon_core::model_repair::scan_model_mismatches;
+use halcyon_core::rewrite::ModelInfo;
+use halcyon_core::task_center::{list_tasks, TaskFilter};
+use halcyon_core::unified_scan::scan_all_with_options;
+use serde_json::json;
+use tempfile::TempDir;
+
+fn mk_route(name: &str, model: &str) -> Route {
+    Route {
+        name: name.to_string(),
+        display_name: name.to_string(),
+        enabled: true,
+        preset: Preset::Generic,
+        upstream: "https://example.invalid/v1".to_string(),
+        models: vec![EntryModel {
+            id: model.to_string(),
+            ..Default::default()
+        }],
+        web_search: "note".to_string(),
+        web_search_note_max: 20,
+        balance: None,
+        compat: EffectiveCompat::default(),
+        keys: Vec::new(),
+        keys_explicit: false,
+    }
+}
+
+fn setup_home(config_extra: &str) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    std::fs::create_dir_all(home.join("sessions")).unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            "model_provider = \"openai\"\nmodel = \"gpt-5\"\n\n[model_providers.halcyon]\nname = \"Halcyon\"\nbase_url = \"http://127.0.0.1:8788/v1\"\n\n{config_extra}"
+        ),
+    )
+    .unwrap();
+    dir
+}
+
+fn add_task(home: &Path, provider: &str, model: &str) -> (String, PathBuf) {
+    let tid = uuid::Uuid::new_v4().to_string();
+    let shard = home
+        .join("sessions")
+        .join(format!("rollout-2026-01-01T00-00-00-{tid}.jsonl"));
+    let cwd = home.to_string_lossy().into_owned();
+    let settings = json!({
+        "model": model, "model_provider_id": provider, "cwd": cwd,
+        "reasoning_effort": "low",
+        "approval_policy": "never", "approvals_reviewer": "user",
+        "permission_profile": {"type": "disabled"},
+        "collaboration_mode": {"mode": "default", "settings": {"model": model, "reasoning_effort": "low"}}
+    });
+    let lines = [
+        json!({
+            "timestamp": "2026-01-01T00:00:00Z", "ordinal": 1, "type": "session_meta",
+            "payload": {"id": tid, "session_id": tid, "model_provider": provider, "cwd": cwd, "timestamp": "2026-01-01T00:00:00Z", "thread_source": "user"}
+        }),
+        json!({
+            "timestamp": "2026-01-01T00:00:02Z", "ordinal": 2, "type": "event_msg",
+            "payload": {"type": "thread_settings_applied", "thread_id": tid, "thread_settings": settings}
+        }),
+    ];
+    let body: String = lines
+        .iter()
+        .map(|l| format!("{}\n", serde_json::to_string(l).unwrap()))
+        .collect();
+    std::fs::write(&shard, body).unwrap();
+
+    let db_path = home.join("state_5.sqlite");
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS threads (
+            id TEXT PRIMARY KEY, title TEXT, name TEXT, project_id TEXT, cwd TEXT,
+            model_provider TEXT, model TEXT, reasoning_effort TEXT, thread_source TEXT,
+            archived INTEGER, created_at INTEGER, updated_at INTEGER, rollout_path TEXT,
+            source TEXT, attached_thread_parent_id TEXT
+        );",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO threads (id, title, cwd, model_provider, model, reasoning_effort, thread_source, archived, created_at, updated_at, rollout_path, source) VALUES (?1, 't', ?2, ?3, ?4, 'low', 'user', 0, 1, 2, ?5, 'vscode')",
+        rusqlite::params![tid, cwd, provider, model, shard.to_string_lossy()],
+    )
+    .unwrap();
+    drop(db);
+    (tid, shard)
+}
+
+#[test]
+fn halcyon_and_openai_tasks_not_flagged_provider_mismatch_under_global_openai() {
+    let dir = setup_home("");
+    let home = dir.path();
+    let (hcy_tid, _) = add_task(home, "halcyon", "hcy-kimi/k3.2-flash");
+    let (oa_tid, _) = add_task(home, "openai", "gpt-5");
+    let routes = vec![mk_route("kimi", "k3.2-flash")];
+    let info = ModelInfo::load_with_routes(home, &routes).unwrap();
+    assert_eq!(info.default_provider, "openai");
+
+    let summaries = list_tasks(home, Some(&info), &TaskFilter::default());
+    for tid in [&hcy_tid, &oa_tid] {
+        let s = summaries.iter().find(|s| &s.thread_id == tid).unwrap();
+        assert_eq!(
+            s.provider_mismatch, None,
+            "tid={tid} 不应报 providerMismatch"
+        );
+        assert_eq!(s.provider_issue_kind, None);
+        assert_eq!(s.model_mismatch, None, "tid={tid} 不应报 modelMismatch");
+        assert!(s.can_migrate || s.model_provider.as_deref() == Some("openai"));
+        let v = serde_json::to_value(s).unwrap();
+        assert!(v.get("providerIssueKind").is_none() || v["providerIssueKind"].is_null());
+    }
+    let scanned = scan_model_mismatches(&home.join("sessions"), &info);
+    assert!(
+        !scanned
+            .iter()
+            .any(|t| t.thread_id == hcy_tid || t.thread_id == oa_tid),
+        "model_repair 扫描也不应把合法 halcyon/openai 任务标为异常: {scanned:?}"
+    );
+    let unified = scan_all_with_options(home, &home.join("sessions"), &info, false);
+    assert!(
+        !unified
+            .iter()
+            .any(|t| t.thread_id == hcy_tid || t.thread_id == oa_tid),
+        "unified_scan 不应出现合法任务: {unified:?}"
+    );
+}
+
+#[test]
+fn registered_custom_legal_and_unregistered_custom_still_flagged_with_migration_split() {
+    let dir = setup_home(
+        "[model_providers.relay_x]\nname = \"Relay\"\nbase_url = \"https://relay.example.invalid/v1\"\n",
+    );
+    let home = dir.path();
+    let (reg_tid, _) = add_task(home, "relay_x", "m-x");
+    let (unreg_tid, _) = add_task(home, "legacy_custom", "m-y");
+    let routes = vec![mk_route("kimi", "k3.2-flash")];
+    let info = ModelInfo::load_with_routes(home, &routes).unwrap();
+
+    let summaries = list_tasks(home, Some(&info), &TaskFilter::default());
+    let reg = summaries.iter().find(|s| s.thread_id == reg_tid).unwrap();
+    assert_eq!(
+        reg.provider_mismatch, None,
+        "已登记的其他 custom provider 合法"
+    );
+    assert_eq!(reg.model_mismatch, None);
+
+    let unreg = summaries.iter().find(|s| s.thread_id == unreg_tid).unwrap();
+    assert_eq!(
+        unreg.provider_mismatch.as_deref(),
+        Some("legacy_custom"),
+        "未登记 custom 必须仍标提供商问题"
+    );
+    assert_eq!(unreg.provider_issue_kind.as_deref(), Some("missing"));
+    assert_eq!(unreg.model_mismatch, None);
+    let v = serde_json::to_value(unreg).unwrap();
+    assert_eq!(v["providerIssueKind"], "missing");
+    assert_eq!(v["providerMismatch"], "legacy_custom");
+    assert!(
+        unreg.can_migrate,
+        "未登记遗留任务仍允许跨提供商迁移以脱离坏源"
+    );
+    assert!(unreg.migrate_block_reason.is_none());
+
+    let scanned = scan_model_mismatches(&home.join("sessions"), &info);
+    assert!(scanned.iter().all(|t| t.thread_id != reg_tid));
+    let sc = scanned.iter().find(|t| t.thread_id == unreg_tid).unwrap();
+    assert_eq!(sc.provider_mismatch.as_deref(), Some("legacy_custom"));
+}
+
+#[test]
+fn deleted_kimi2_route_only_model_mismatch_not_masked_by_stale_catalog() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    std::fs::create_dir_all(home.join("sessions")).unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        "model_provider = \"openai\"\nmodel = \"gpt-5\"\nmodel_catalog_json = \"halcyon-model-catalog.json\"\n\n[model_providers.halcyon]\nname = \"Halcyon\"\nbase_url = \"http://127.0.0.1:8788/v1\"\n",
+    )
+    .unwrap();
+    // 磁盘目录文件残留已删除的 kimi2 模型，不能被其掩盖。
+    std::fs::write(
+        home.join("halcyon-model-catalog.json"),
+        r#"{"models":[{"slug":"hcy-kimi/k3.2-flash"},{"slug":"hcy-kimi2/k3.2-flash"}]}"#,
+    )
+    .unwrap();
+    let (tid, _) = add_task(home, "halcyon", "hcy-kimi2/k3.2-flash");
+    let routes = vec![mk_route("kimi", "k3.2-flash")];
+    let info = ModelInfo::load_with_routes(home, &routes).unwrap();
+
+    let summaries = list_tasks(home, Some(&info), &TaskFilter::default());
+    let s = summaries.iter().find(|s| s.thread_id == tid).unwrap();
+    assert_eq!(
+        s.provider_mismatch, None,
+        "kimi2 删除是模型问题不是提供商问题"
+    );
+    assert_eq!(s.provider_issue_kind, None);
+    assert_eq!(s.model_mismatch.as_deref(), Some("hcy-kimi2/k3.2-flash"));
+
+    let scanned = scan_model_mismatches(&home.join("sessions"), &info);
+    let st = scanned.iter().find(|t| t.thread_id == tid).unwrap();
+    assert_eq!(st.provider_mismatch, None);
+    assert_eq!(st.provider_issue_kind, None);
+    assert_eq!(st.model_mismatch.as_deref(), Some("hcy-kimi2/k3.2-flash"));
+
+    let unified = scan_all_with_options(home, &home.join("sessions"), &info, false);
+    let ut = unified.iter().find(|t| t.thread_id == tid).unwrap();
+    assert_eq!(ut.provider_mismatch, None);
+    assert_eq!(ut.provider_issue_kind, None);
+    assert_eq!(ut.model_mismatch.as_deref(), Some("hcy-kimi2/k3.2-flash"));
+    let uv = serde_json::to_value(ut).unwrap();
+    assert_eq!(uv["modelMismatch"], "hcy-kimi2/k3.2-flash");
+    assert!(uv.get("providerMismatch").is_none());
+}
+
+#[test]
+fn hcy_model_on_openai_is_model_issue_and_cross_provider_can_migrate_unregressed() {
+    let dir = setup_home("");
+    let home = dir.path();
+    let (oa_bad_tid, _) = add_task(home, "openai", "hcy-kimi/k3.2-flash");
+    let (hcy_tid, _) = add_task(home, "halcyon", "hcy-kimi/k3.2-flash");
+    let routes = vec![mk_route("kimi", "k3.2-flash")];
+    let info = ModelInfo::load_with_routes(home, &routes).unwrap();
+
+    let summaries = list_tasks(home, Some(&info), &TaskFilter::default());
+    let oa_bad = summaries
+        .iter()
+        .find(|s| s.thread_id == oa_bad_tid)
+        .unwrap();
+    assert_eq!(oa_bad.provider_mismatch, None, "openai 是已登记官方提供商");
+    assert_eq!(
+        oa_bad.model_mismatch.as_deref(),
+        Some("hcy-kimi/k3.2-flash"),
+        "hcy 模型在 openai 下前缀不兼容属于模型失效"
+    );
+
+    let hcy = summaries.iter().find(|s| s.thread_id == hcy_tid).unwrap();
+    assert_eq!(hcy.provider_mismatch, None);
+    assert_eq!(hcy.model_mismatch, None);
+    assert!(
+        hcy.can_migrate,
+        "跨 provider 迁移资格必须与 providerMismatch 拆开，halcyon -> openai 仍可迁移"
+    );
+    assert!(hcy.migrate_block_reason.is_none());
+    let unified = scan_all_with_options(home, &home.join("sessions"), &info, false);
+    let u_oa = unified.iter().find(|t| t.thread_id == oa_bad_tid).unwrap();
+    assert_eq!(u_oa.provider_mismatch, None);
+    assert_eq!(u_oa.model_mismatch.as_deref(), Some("hcy-kimi/k3.2-flash"));
+}
+
+#[test]
+fn registered_halcyon_without_usable_base_url_reports_unavailable_not_model_issue() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    std::fs::create_dir_all(home.join("sessions")).unwrap();
+    // halcyon 是已知/已登记提供商，但 config.toml 中缺少代理 base_url -> 配置不可用（提供商失效）。
+    std::fs::write(
+        home.join("config.toml"),
+        "model_provider = \"openai\"\nmodel = \"gpt-5\"\n\n[model_providers.halcyon]\nname = \"Halcyon\"\n",
+    )
+    .unwrap();
+    let (tid, _) = add_task(home, "halcyon", "hcy-kimi/k3.2-flash");
+    let routes = vec![mk_route("kimi", "k3.2-flash")];
+    let info = ModelInfo::load_with_routes(home, &routes).unwrap();
+
+    let summaries = list_tasks(home, Some(&info), &TaskFilter::default());
+    let s = summaries.iter().find(|s| s.thread_id == tid).unwrap();
+    assert_eq!(s.provider_mismatch.as_deref(), Some("halcyon"));
+    assert_eq!(s.provider_issue_kind.as_deref(), Some("unavailable"));
+    assert_eq!(s.model_mismatch, None, "提供商失效时不应再叠加模型失效");
+
+    let scanned = scan_model_mismatches(&home.join("sessions"), &info);
+    let st = scanned.iter().find(|t| t.thread_id == tid).unwrap();
+    assert_eq!(st.provider_issue_kind.as_deref(), Some("unavailable"));
+    assert_eq!(st.model_mismatch, None);
+}

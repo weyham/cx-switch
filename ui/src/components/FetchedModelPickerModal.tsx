@@ -4,6 +4,8 @@ import type { FetchedModel } from "../types";
 export default function FetchedModelPickerModal({
   fetched,
   urlUsed,
+  metadataAvailable,
+  metadataEnriched,
   existingIds,
   loading,
   onRefresh,
@@ -12,6 +14,8 @@ export default function FetchedModelPickerModal({
 }: {
   fetched: FetchedModel[];
   urlUsed: string | null;
+  metadataAvailable?: boolean;
+  metadataEnriched?: boolean;
   existingIds: string[];
   loading: boolean;
   onRefresh: () => void;
@@ -99,6 +103,11 @@ export default function FetchedModelPickerModal({
           <div>
             <h2>选择模型</h2>
             {urlUsed && <div className="hint picker-url">来源：{urlUsed}</div>}
+            {metadataEnriched === true && <div className="hint">已用 models.dev 补全新模型的空字段，可在编辑行中继续修改。</div>}
+            {metadataAvailable === true && metadataEnriched === false && (
+              <div className="hint">目录可用，未匹配到可补全字段，可手动编辑</div>
+            )}
+            {metadataAvailable === false && <div className="hint">元数据服务不可用，新模型的档位和窗口可手动编辑。</div>}
           </div>
           <button onClick={onClose}>关闭</button>
         </div>

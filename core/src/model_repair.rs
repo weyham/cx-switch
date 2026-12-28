@@ -56,8 +56,12 @@ pub struct TaskModelReport {
     pub project: Option<String>,
     /// 线程来源（state DB `thread_source`，如 `guardian_review`）。
     pub thread_source: Option<String>,
-    /// 跨提供商必须经过迁移流程。
+    /// 任务 provider 未登记（不存在）或配置不可用（失效）时的 provider 标识。
     pub provider_mismatch: Option<String>,
+    /// 模型在任务 provider 下不可用或前缀不兼容（模型失效）。
+    pub model_mismatch: Option<String>,
+    /// `"missing"`（提供商不存在）/ `"unavailable"`（提供商失效）；合法时为 `None`。
+    pub provider_issue_kind: Option<String>,
     pub can_migrate: bool,
     /// 是否属于已归档任务（只读诊断，禁止自动修复或迁移）。
     pub archived: bool,
@@ -78,6 +82,8 @@ impl TaskModelReport {
             "project": self.project,
             "thread_source": self.thread_source,
             "provider_mismatch": self.provider_mismatch,
+            "model_mismatch": self.model_mismatch,
+            "provider_issue_kind": self.provider_issue_kind,
             "can_migrate": self.can_migrate,
             "archived": self.archived,
             "current_model": self.current_model,
@@ -454,21 +460,126 @@ pub(crate) fn has_migration_schema(sessions_root: &Path, columns: &HashSet<Strin
             .is_some_and(|p| p.ends_with("state_5.sqlite"))
 }
 
-/// 单一事实源：统一判定提供商冲突与同提供商模型不匹配（跨提供商时不报模型不匹配）。
-pub(crate) fn evaluate_provider_and_model_mismatch(
-    provider: Option<&str>,
+/// 一次扫描共用的提供商登记与配置可用性快照（只读解析一次 config.toml / 已注册 provider 列表）。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ProviderRegistryStatus {
+    registered: HashSet<String>,
+    unusable: HashSet<String>,
+}
+
+/// 合法提供商 = OpenAI 官方 + Halcyon + `config.toml` 中 `[model_providers.*]` 已登记项。
+pub(crate) fn load_provider_registry_status(codex_home: &Path) -> ProviderRegistryStatus {
+    let (_, _, registered_list) = crate::migration::list_registered_providers(codex_home);
+    let mut registered: HashSet<String> = [
+        "openai".to_string(),
+        crate::config::HALCYON_PROVIDER_ID.to_string(),
+    ]
+    .into_iter()
+    .collect();
+    registered.extend(registered_list.into_iter().map(|p| p.id));
+
+    let mut base_urls = HashMap::new();
+    if let Ok(text) = std::fs::read_to_string(codex_home.join("config.toml")) {
+        if let Ok(val) = toml::from_str::<toml::Value>(text.trim_start_matches('\u{feff}')) {
+            if let Some(tables) = val.get("model_providers").and_then(toml::Value::as_table) {
+                for (id, table) in tables {
+                    let url = table
+                        .get("base_url")
+                        .and_then(toml::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    base_urls.insert(id.trim().to_string(), url);
+                }
+            }
+        }
+    }
+    let mut unusable = HashSet::new();
+    // openai 有内置默认地址；halcyon 必须配置代理 base_url 才可被 Codex 加载。
+    if !base_urls
+        .get(crate::config::HALCYON_PROVIDER_ID)
+        .is_some_and(|u| u.is_some())
+    {
+        unusable.insert(crate::config::HALCYON_PROVIDER_ID.to_string());
+    }
+    ProviderRegistryStatus {
+        registered,
+        unusable,
+    }
+}
+
+/// 只读扫描的提供商与模型问题判定结果（与跨提供商迁移资格完全分离）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ProviderModelIssue {
+    pub provider_mismatch: Option<String>,
+    pub model_mismatch: Option<String>,
+    /// `"missing"` = 提供商不存在；`"unavailable"` = 提供商失效；合法时为 `None`。
+    pub provider_issue_kind: Option<String>,
+}
+
+/// 单一事实源：按任务当前 provider 判定「提供商不存在 / 提供商失效 / 模型失效」。
+/// 合法但不同于全局默认 provider 时不报任何问题；存在提供商问题时不再报模型问题。
+pub(crate) fn evaluate_provider_issue_and_model(
+    task_provider: Option<&str>,
     model: Option<&str>,
-    info: &ModelInfo,
-) -> (Option<String>, Option<String>) {
-    let provider_mismatch = conflicting_provider(provider, &info.default_provider);
-    let model_mismatch = if provider_mismatch.is_some() {
-        None
-    } else {
-        model
-            .filter(|m| model_mismatches(m, info))
-            .map(str::to_string)
+    registry: &ProviderRegistryStatus,
+    info: Option<&ModelInfo>,
+) -> ProviderModelIssue {
+    let Some(provider) = task_provider.and_then(nonempty) else {
+        return ProviderModelIssue::default();
     };
-    (provider_mismatch, model_mismatch)
+    if !registry.registered.contains(provider) {
+        return ProviderModelIssue {
+            provider_mismatch: Some(provider.to_string()),
+            model_mismatch: None,
+            provider_issue_kind: Some("missing".to_string()),
+        };
+    }
+    if registry.unusable.contains(provider) {
+        return ProviderModelIssue {
+            provider_mismatch: Some(provider.to_string()),
+            model_mismatch: None,
+            provider_issue_kind: Some("unavailable".to_string()),
+        };
+    }
+    let model_mismatch = info.and_then(|info| {
+        let m = model.map(str::trim).filter(|m| !m.is_empty())?;
+        if is_model_available_for_task_provider(m, provider, info) {
+            None
+        } else {
+            Some(m.to_string())
+        }
+    });
+    ProviderModelIssue {
+        provider_mismatch: None,
+        model_mismatch,
+        provider_issue_kind: None,
+    }
+}
+
+fn is_model_available_for_task_provider(
+    model: &str,
+    task_provider: &str,
+    info: &ModelInfo,
+) -> bool {
+    if !crate::config::is_provider_model_compatible(task_provider, model) {
+        return false;
+    }
+    if task_provider == crate::config::HALCYON_PROVIDER_ID {
+        info.available_models.contains(model)
+    } else if task_provider == info.default_provider {
+        !model_mismatches(model, info)
+    } else {
+        true
+    }
+}
+
+fn sessions_codex_home(sessions_root: &Path) -> &Path {
+    if sessions_root.file_name().is_some_and(|n| n == "sessions") {
+        sessions_root.parent().unwrap_or(sessions_root)
+    } else {
+        sessions_root
+    }
 }
 
 /// 跨模块共享的迁移资格校验输入。
@@ -482,7 +593,8 @@ pub(crate) struct MigrationEligibilityInput<'a> {
     pub active_is_referenced_zst: bool,
     pub has_complex_checkpoint: bool,
     pub has_lineage_break: bool,
-    pub provider_mismatch: Option<&'a str>,
+    /// 任务当前源提供商（用于跨提供商配对，不等同于扫描 `provider_mismatch` 标记）。
+    pub source_provider: Option<&'a str>,
     pub info: Option<&'a ModelInfo>,
 }
 
@@ -532,12 +644,15 @@ pub(crate) fn evaluate_migration_eligibility(
             Some("未检测到当前 Codex 默认提供商/模型配置".to_string()),
         );
     };
-    let Some(src) = input.provider_mismatch else {
+    let Some(src) = input.source_provider.and_then(nonempty) else {
+        return (false, Some("源提供商与目标提供商须非空且不同".to_string()));
+    };
+    if src == info.default_provider {
         return (
             false,
             Some("提供商已与当前活跃提供商一致，无需迁移".to_string()),
         );
-    };
+    }
     if !crate::config::is_supported_migration_pair(src, info.default_provider.as_str()) {
         return (false, Some("源提供商与目标提供商须非空且不同".to_string()));
     }
@@ -712,6 +827,50 @@ pub fn thread_provider_mismatch(
     if let Some(conflict) = conflicting_provider(binding.provider.as_deref(), target) {
         return Some(conflict);
     }
+    let authority = read_bound_authority(sessions_root, &binding, thread_id)?;
+    conflicting_provider(authority.provider.as_deref(), target)
+}
+
+fn read_bound_authority(
+    sessions_root: &Path,
+    binding: &ThreadBinding,
+    thread_id: &str,
+) -> Option<RolloutAuthority> {
+    binding
+        .preferred_path(sessions_root)
+        .and_then(|p| p.canonicalize().ok())
+        .filter(|p| {
+            crate::repair::is_rollout_shard(p)
+                && sessions_root
+                    .canonicalize()
+                    .is_ok_and(|root| p.starts_with(root))
+        })
+        .and_then(|p| read_thread_authority(&p, thread_id))
+        .or_else(|| {
+            let mut paths =
+                crate::repair::collect_thread_files(&[sessions_root.to_path_buf()], thread_id);
+            paths.sort_by_cached_key(|p| (p.metadata().and_then(|m| m.modified()).ok(), p.clone()));
+            paths
+                .iter()
+                .rev()
+                .find_map(|p| read_thread_authority(p, thread_id))
+        })
+}
+
+/// 读取任务当前生效的提供商：状态库 `model_provider` 优先，缺失时回退活动分片权威设置。
+pub(crate) fn thread_current_provider(sessions_root: &Path, thread_id: &str) -> Option<String> {
+    let thread_id = nonempty(thread_id)?;
+    let binding = load_thread_binding(sessions_root, thread_id).unwrap_or_default();
+    if let Some(provider) = binding.provider.as_deref().and_then(nonempty) {
+        return Some(provider.to_string());
+    }
+    read_bound_authority(sessions_root, &binding, thread_id).and_then(|a| a.provider)
+}
+
+/// 读取指定任务最新权威设置中的工作目录，供独立目录修复复核。
+pub fn thread_cwd(sessions_root: &Path, thread_id: &str) -> Option<PathBuf> {
+    let thread_id = nonempty(thread_id)?;
+    let binding = load_thread_binding(sessions_root, thread_id).unwrap_or_default();
     let authority = binding
         .preferred_path(sessions_root)
         .and_then(|p| p.canonicalize().ok())
@@ -731,7 +890,7 @@ pub fn thread_provider_mismatch(
                 .rev()
                 .find_map(|p| read_thread_authority(p, thread_id))
         })?;
-    conflicting_provider(authority.provider.as_deref(), target)
+    authority.cwd
 }
 
 /// 状态库中的活动路径优先于修改时间。Windows 上库中可能带有扩展路径前缀。
@@ -902,6 +1061,7 @@ pub(crate) fn scan_for_threads_with_options(
     // 连表取项目名）。global-state JSON 的自动摘要、rollout 首条用户消息、
     // cwd 目录名依次作为回退。全部只读、全容错。
     let sidebar_titles = load_sidebar_titles(sessions_root);
+    let registry = load_provider_registry_status(sessions_codex_home(sessions_root));
 
     let mut tasks: Vec<TaskModelReport> = thread_map
         .into_iter()
@@ -918,13 +1078,10 @@ pub(crate) fn scan_for_threads_with_options(
             }
             let preferred = binding.and_then(|b| b.preferred_path(sessions_root));
             let latest = active_shard(&scanned.files, preferred.as_deref())?;
-            let provider_mismatch = conflicting_provider(
-                binding.and_then(|b| b.provider.as_deref()),
-                &info.default_provider,
-            )
-            .or_else(|| {
-                conflicting_provider(latest.authority.provider.as_deref(), &info.default_provider)
-            });
+            let task_provider = binding
+                .and_then(|b| b.provider.as_deref())
+                .and_then(nonempty)
+                .or(latest.authority.provider.as_deref());
             let current_model = latest
                 .authority
                 .model
@@ -932,7 +1089,16 @@ pub(crate) fn scan_for_threads_with_options(
                 .or(latest.last_turn_context_model.as_ref())
                 .cloned()
                 .unwrap_or_default();
-            let model_issue = model_mismatches(&current_model, info);
+            let issue = evaluate_provider_issue_and_model(
+                task_provider,
+                Some(&current_model),
+                &registry,
+                Some(info),
+            );
+            let provider_mismatch = issue.provider_mismatch;
+            let model_mismatch = issue.model_mismatch;
+            let provider_issue_kind = issue.provider_issue_kind;
+            let model_issue = model_mismatch.is_some();
             if !model_issue && provider_mismatch.is_none() {
                 return None;
             }
@@ -947,7 +1113,7 @@ pub(crate) fn scan_for_threads_with_options(
                     active_is_referenced_zst: false,
                     has_complex_checkpoint: false,
                     has_lineage_break: false,
-                    provider_mismatch: provider_mismatch.as_deref(),
+                    source_provider: task_provider,
                     info: Some(info),
                 });
             let can_migrate = base_can_migrate
@@ -1001,6 +1167,8 @@ pub(crate) fn scan_for_threads_with_options(
                 project,
                 thread_source,
                 provider_mismatch,
+                model_mismatch,
+                provider_issue_kind,
                 can_migrate,
                 archived,
                 current_model,

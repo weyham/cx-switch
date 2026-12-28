@@ -289,23 +289,50 @@ pub fn get_entry_api_key_statuses(app: AppHandle) -> Value {
     json!({ "statuses": statuses })
 }
 
-/// 设置/更新某入口的受控 API Key（独立于 save_config，绝不回显明文）。
+/// 设置/更新受控 API Key（独立于 save_config，绝不回显明文）。
+/// 兼容旧调用 `{ key, apiKey }`（映射 default 槽位）与新契约 `{ entryKey, keyId, apiKey }`。
 #[tauri::command]
-pub fn set_entry_api_key(app: AppHandle, key: String, api_key: String) -> Result<Value, String> {
-    if !config::is_valid_entry_key(key.trim()) {
-        return Err(format!("入口 key 不合法：{key}"));
+pub fn set_entry_api_key(
+    app: AppHandle,
+    key: Option<String>,
+    entry_key: Option<String>,
+    key_id: Option<String>,
+    api_key: String,
+) -> Result<Value, String> {
+    let entry = entry_key
+        .as_deref()
+        .or(key.as_deref())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if !config::is_valid_entry_key(&entry) {
+        return Err("入口 key 不合法".to_string());
+    }
+    let kid = key_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_string();
+    if !config::is_valid_key_id(&kid) {
+        return Err("Key id 不合法（仅支持字母、数字、-、_）".to_string());
     }
     let state = app.state::<ShimState>();
-    let status = state.secrets.lock().unwrap().set(&key, &api_key)?;
+    let status = state
+        .secrets
+        .lock()
+        .unwrap()
+        .set_for_key(&entry, &kid, &api_key)?;
     if let Some(handle) = state.server.lock().unwrap().as_ref() {
-        handle.set_entry_secret(key.trim(), Some(api_key.trim().to_string()));
+        handle.set_entry_key_secret(&entry, &kid, Some(api_key.trim().to_string()));
     }
     if let Some(tx) = state.balance_refresh.lock().unwrap().clone() {
         let _ = tx.send(());
     }
     log::info!(
-        "入口 {} 的受控 API Key 已更新（storage={}）",
-        key.trim(),
+        "入口 {} 的 Key {} 已更新（storage={}）",
+        entry,
+        kid,
         status.storage
     );
     Ok(serde_json::to_value(status).unwrap_or_else(|_| json!({ "configured": true })))
@@ -325,6 +352,80 @@ pub fn clear_entry_api_key(app: AppHandle, key: String) -> Result<Value, String>
     }
     log::info!("入口 {trimmed} 的受控 API Key 已清除");
     Ok(serde_json::to_value(status).unwrap_or_else(|_| json!({ "configured": false })))
+}
+
+/// 池化删除指定 `(entryKey, keyId)` 的 API Key（`keyId` 省略时为 `default`）。
+#[tauri::command]
+pub fn delete_entry_api_key(
+    app: AppHandle,
+    entry_key: String,
+    key_id: Option<String>,
+) -> Result<Value, String> {
+    let entry = entry_key.trim().to_string();
+    let kid = key_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_string();
+    if !config::is_valid_entry_key(&entry) {
+        return Err("入口 key 不合法".to_string());
+    }
+    if !config::is_valid_key_id(&kid) {
+        return Err("Key id 不合法".to_string());
+    }
+    let state = app.state::<ShimState>();
+    let status = state.secrets.lock().unwrap().clear_for_key(&entry, &kid)?;
+    if let Some(handle) = state.server.lock().unwrap().as_ref() {
+        handle.set_entry_key_secret(&entry, &kid, None);
+    }
+    if let Some(tx) = state.balance_refresh.lock().unwrap().clone() {
+        let _ = tx.send(());
+    }
+    log::info!("入口 {entry} 的 Key {kid} 已清除");
+    Ok(serde_json::to_value(status).unwrap_or_else(|_| json!({ "configured": false })))
+}
+
+/// 池化查询某入口的 Key 状态列表：返回 `[{keyId, configured, masked}]`（纯脱敏，不含明文）。
+#[tauri::command]
+pub fn get_entry_key_statuses(app: AppHandle, entry_key: String) -> Value {
+    let entry = entry_key.trim().to_string();
+    let state = app.state::<ShimState>();
+    let routes = state.routes.lock().unwrap();
+    let secrets = state.secrets.lock().unwrap();
+    entry_key_statuses_value(&secrets, routes.iter().find(|r| r.name == entry), &entry)
+}
+
+fn entry_key_statuses_value(
+    secrets: &halcyon_core::secrets::SecretsStore,
+    route: Option<&config::Route>,
+    entry: &str,
+) -> Value {
+    let mut ids: Vec<String> = vec!["default".to_string()];
+    if let Some(route) = route {
+        for km in &route.keys {
+            if !ids.contains(&km.id) {
+                ids.push(km.id.clone());
+            }
+        }
+    }
+    for kid in secrets.configured_key_ids_for_entry(entry) {
+        if !ids.contains(&kid) {
+            ids.push(kid);
+        }
+    }
+    let items: Vec<Value> = ids
+        .into_iter()
+        .map(|kid| {
+            let st = secrets.status_for_key(entry, &kid);
+            json!({
+                "keyId": kid,
+                "configured": st.configured,
+                "masked": st.mask,
+            })
+        })
+        .collect();
+    json!(items)
 }
 
 /// 返回当前生效配置的聚合模型清单及已知限制说明（不含任何凭据）。
@@ -445,6 +546,8 @@ fn route_balance_json(
     route: &config::Route,
     entry: Option<&crate::RouteBalance>,
     has_key: bool,
+    key_pool: &halcyon_core::key_pool::SharedKeyPool,
+    secrets: &halcyon_core::secrets::SecretsStore,
 ) -> Value {
     let rows_slice = entry.map(|e| e.rows.as_slice()).unwrap_or(&[]);
     let kind = halcyon_core::balance::route_balance_kind(route, rows_slice);
@@ -457,20 +560,79 @@ fn route_balance_json(
             "查询中…".to_string()
         }
     });
-    let rows: Vec<Value> = rows_slice
-        .iter()
-        .map(|q| {
-            json!({
-                "label": q.label,
-                "pct": q.pct,
-                "reset": q.reset,
-                "reset_at_ms": q.reset_at_ms,
-                "window_secs": q.window_secs,
-                "detail": q.detail,
-                "text": q.menu_text(),
+    let rows_json = |rows: &[halcyon_core::balance::QuotaRow]| -> Vec<Value> {
+        rows.iter()
+            .map(|q| {
+                json!({
+                    "label": q.label,
+                    "pct": q.pct,
+                    "reset": q.reset,
+                    "reset_at_ms": q.reset_at_ms,
+                    "window_secs": q.window_secs,
+                    "detail": q.detail,
+                    "text": q.menu_text(),
+                })
             })
-        })
-        .collect();
+            .collect()
+    };
+    let rows = rows_json(rows_slice);
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let keys_meta = halcyon_core::key_pool::effective_keys_for_route(route);
+    let keys_items: Vec<Value> = {
+        let pool = key_pool.lock().unwrap();
+        let snaps = pool.route_snapshots(&route.name);
+        keys_meta
+            .iter()
+            .map(|km| {
+                let st = secrets.status_for_key(&route.name, &km.id);
+                let snap = snaps.get(&km.id);
+                let is_default = km.id == "default";
+                let key_rows = match snap {
+                    Some(s) => rows_json(&s.rows),
+                    None if is_default => rows_json(rows_slice),
+                    None => Vec::new(),
+                };
+                let key_status = match snap {
+                    Some(s) => s.status.clone(),
+                    None if !km.enabled => "已停用".to_string(),
+                    None if is_default => status.clone(),
+                    None if !st.configured => "未配置 API Key".to_string(),
+                    None if halcyon_core::balance::resolve_query(route).is_none() => {
+                        "未配置用量查询".to_string()
+                    }
+                    None => "查询中…".to_string(),
+                };
+                let fetched_at_ms = snap.and_then(|s| s.fetched_at_ms).or_else(|| {
+                    if is_default {
+                        entry.and_then(|e| e.fetched_at_ms)
+                    } else {
+                        None
+                    }
+                });
+                let cooldown_until = pool.active_cooldown_until(&route.name, &km.id, now_ms);
+                let windows = snap
+                    .map(|s| halcyon_core::key_pool::effective_windows_json(s, now_ms))
+                    .unwrap_or_default();
+                json!({
+                    "keyId": km.id,
+                    "label": km.label,
+                    "enabled": km.enabled,
+                    "priority": km.priority,
+                    "configured": st.configured,
+                    "masked": st.mask,
+                    "rows": key_rows,
+                    "status": key_status,
+                    "fetchedAtMs": fetched_at_ms,
+                    "cooldownUntilMs": cooldown_until,
+                    "windows": windows,
+                })
+            })
+            .collect()
+    };
     json!({
         "name": route.name,
         "display_name": route.display_name,
@@ -481,6 +643,7 @@ fn route_balance_json(
         "raw": entry.and_then(|e| e.raw.clone()),
         "fetched_at_ms": entry.and_then(|e| e.fetched_at_ms),
         "rows": rows,
+        "keys": keys_items,
     })
 }
 
@@ -492,21 +655,21 @@ pub fn get_balances(app: AppHandle) -> Value {
     let routes = state.routes.lock().unwrap().clone();
     let balances = state.balance_rows.lock().unwrap().clone();
     let usage_display = state.usage_display.lock().unwrap().as_str();
-    let key_configured: std::collections::HashSet<String> = state
-        .secrets
-        .lock()
-        .unwrap()
-        .statuses()
-        .into_iter()
-        .filter(|(_, s)| s.configured)
-        .map(|(k, _)| k)
-        .collect();
+    let secrets = state.secrets.lock().unwrap();
     json!({
         "usage_display": usage_display,
         "routes": routes
             .iter()
             .filter(|r| r.enabled)
-            .map(|r| route_balance_json(r, balances.get(&r.name), key_configured.contains(&r.name)))
+            .map(|r| {
+                route_balance_json(
+                    r,
+                    balances.get(&r.name),
+                    secrets.status_for_key(&r.name, "default").configured,
+                    &state.key_pool,
+                    &secrets,
+                )
+            })
             .collect::<Vec<_>>()
     })
 }
@@ -534,14 +697,15 @@ pub async fn refresh_entry_balance(app: AppHandle, entry_key: String) -> Result<
         .find(|r| r.name == key)
         .cloned()
         .ok_or_else(|| format!("未找到已启用的入口：{key}"))?;
-    let has_key = state
-        .secrets
-        .lock()
-        .unwrap()
-        .statuses()
-        .into_iter()
-        .any(|(k, s)| k == key && s.configured);
-    Ok(route_balance_json(&route, Some(&result), has_key))
+    let secrets = state.secrets.lock().unwrap();
+    let has_key = secrets.status_for_key(&key, "default").configured;
+    Ok(route_balance_json(
+        &route,
+        Some(&result),
+        has_key,
+        &state.key_pool,
+        &secrets,
+    ))
 }
 
 /// 更新全局用量展示口径（"used" / "left"），原子写入配置但不重启代理服务。
@@ -583,6 +747,8 @@ pub fn test_balance_query(
         web_search_note_max: 20,
         balance,
         compat: config::EffectiveCompat::default(),
+        keys: Vec::new(),
+        keys_explicit: false,
     };
     let query = halcyon_core::balance::resolve_query(&route)
         .ok_or_else(|| "未识别提供商，且未配置 custom 规则（或 custom 缺 url/规则）".to_string())?;
@@ -929,6 +1095,75 @@ pub async fn enqueue_image_slim(app: AppHandle, thread_ids: Vec<String>) -> Resu
     serde_json::to_value(summary).map_err(|e| e.to_string())
 }
 
+/// 图片瘦身预览：按页只读返回本地缩略图与默认动作（不返回原图 base64）。
+#[tauri::command]
+pub async fn list_thread_images(
+    thread_id: String,
+    cursor: Option<String>,
+    page_size: Option<u32>,
+) -> Result<Value, String> {
+    if thread_id.trim().is_empty() {
+        return Err("任务 ID 不能为空".to_string());
+    }
+    let home =
+        crate::auto_repair_loop::codex_home().ok_or_else(|| "找不到用户主目录".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let page = halcyon_core::image_slim::list_thread_images(
+            &home,
+            &thread_id,
+            cursor.as_deref(),
+            page_size,
+        )?;
+        serde_json::to_value(page).map_err(|_| "序列化图片预览结果失败".to_string())
+    })
+    .await
+    .map_err(|e| format!("图片预览任务异常：{e}"))?
+}
+
+/// 按用户在预览中的稀疏选择入队图片瘦身（后端重算默认并校验指纹/ID，fail closed 不写坏队列）。
+#[tauri::command]
+pub async fn enqueue_image_slim_selection(
+    app: AppHandle,
+    thread_id: String,
+    source_fingerprint: String,
+    overrides: Vec<halcyon_core::image_slim::ImageSlimOverride>,
+) -> Result<Value, String> {
+    if thread_id.trim().is_empty() {
+        return Err("任务 ID 不能为空".to_string());
+    }
+    let home = crate::auto_repair_loop::codex_home()
+        .ok_or_else(|| "找不到用户主目录，无法执行图片瘦身".to_string())?;
+    let handle = app.clone();
+    let summary = tauri::async_runtime::spawn_blocking(move || {
+        let state = handle.state::<ShimState>();
+        let _mutation = state.auto_repair_mutation.lock().unwrap();
+        let mut ar = {
+            let guard = state.auto_repair.lock().unwrap();
+            if *state.auto_repair_executing.lock().unwrap() {
+                return Err("正在执行修复队列，请等待本轮结束".to_string());
+            }
+            guard
+                .clone()
+                .ok_or_else(|| "任务队列未初始化".to_string())?
+        };
+        let summary =
+            ar.enqueue_image_slim_selection(&home, &thread_id, &source_fingerprint, &overrides)?;
+        if summary.enqueued > 0 {
+            let mut guard = state.auto_repair.lock().unwrap();
+            if *state.auto_repair_executing.lock().unwrap() {
+                return Err("正在执行修复队列，请等待本轮结束".to_string());
+            }
+            *guard = Some(ar);
+        }
+        Ok::<_, String>(summary)
+    })
+    .await
+    .map_err(|e| format!("图片瘦身选择入队异常：{e}"))??;
+    let state = app.state::<ShimState>();
+    crate::auto_repair_loop::emit_queue(&app, &state);
+    serde_json::to_value(summary).map_err(|e| e.to_string())
+}
+
 fn enqueue_unified_blocking(app: &AppHandle, thread_ids: Vec<String>) -> Result<usize, String> {
     let info = load_model_info(app)?;
     let sessions = codex_sessions_root()?;
@@ -972,6 +1207,9 @@ pub async fn get_repair_history() -> Value {
 fn repair_history_blocking() -> Value {
     let mut records =
         halcyon_core::auto_repair::AutoRepair::load_history(&crate::auto_repair_loop::data_dir());
+    if let Some(home) = crate::auto_repair_loop::codex_home() {
+        records = halcyon_core::auto_repair::AutoRepair::reproject_history(&home, records);
+    }
     records.reverse();
     json!({ "records": records })
 }
@@ -1075,10 +1313,16 @@ pub async fn list_codex_tasks(
     let home = crate::auto_repair_loop::codex_home()
         .ok_or_else(|| "找不到用户主目录，无法读取任务列表".to_string())?;
     let f = filter.unwrap_or_default();
+    let data_dir = crate::auto_repair_loop::data_dir();
     let (tasks, default_provider, default_model, registered_providers) =
         tauri::async_runtime::spawn_blocking(move || {
             let info = load_model_info_opt(&app, &home);
-            let tasks = halcyon_core::task_center::list_tasks(&home, info.as_ref(), &f);
+            let tasks = halcyon_core::task_center::list_tasks_with_data_dir(
+                &home,
+                &data_dir,
+                info.as_ref(),
+                &f,
+            );
             let (dp, dm, reg) = halcyon_core::migration::list_registered_providers(&home);
             (tasks, dp, dm, reg)
         })
@@ -1099,9 +1343,15 @@ pub async fn list_codex_tasks(
 pub async fn get_codex_task_detail(app: AppHandle, thread_id: String) -> Result<Value, String> {
     let home = crate::auto_repair_loop::codex_home()
         .ok_or_else(|| "找不到用户主目录，无法读取任务详情".to_string())?;
+    let data_dir = crate::auto_repair_loop::data_dir();
     let detail = tauri::async_runtime::spawn_blocking(move || {
         let info = load_model_info_opt(&app, &home);
-        halcyon_core::task_center::get_task_detail(&home, info.as_ref(), &thread_id)
+        halcyon_core::task_center::get_task_detail_with_data_dir(
+            &home,
+            &data_dir,
+            info.as_ref(),
+            &thread_id,
+        )
     })
     .await
     .map_err(|e| format!("读取任务详情失败：{e}"))??;
@@ -1223,6 +1473,166 @@ pub async fn enqueue_provider_change(
     serde_json::to_value(summary).map_err(|e| e.to_string())
 }
 
+/// 独立「工作目录修复」入队：仅处理工作目录确实失效的任务，不属于更改提供商流程。
+#[tauri::command]
+pub async fn enqueue_cwd_repair(
+    app: AppHandle,
+    thread_ids: Vec<String>,
+    target_cwd: String,
+) -> Result<Value, String> {
+    if thread_ids.is_empty() {
+        return Err("请至少选择一个工作目录失效的任务".to_string());
+    }
+    let home = crate::auto_repair_loop::codex_home()
+        .ok_or_else(|| "找不到用户主目录，无法修复工作目录".to_string())?;
+    let handle = app.clone();
+    let summary = tauri::async_runtime::spawn_blocking(move || {
+        let state = handle.state::<ShimState>();
+        let _mutation = state.auto_repair_mutation.lock().unwrap();
+        let mut ar = {
+            let guard = state.auto_repair.lock().unwrap();
+            if *state.auto_repair_executing.lock().unwrap() {
+                return Err("正在执行修复队列，请等待本轮结束".to_string());
+            }
+            guard
+                .clone()
+                .ok_or_else(|| "任务队列未初始化".to_string())?
+        };
+        let summary = ar.enqueue_cwd_repair(&home, &thread_ids, &target_cwd)?;
+        {
+            let mut guard = state.auto_repair.lock().unwrap();
+            if *state.auto_repair_executing.lock().unwrap() {
+                return Err("正在执行修复队列，请等待本轮结束".to_string());
+            }
+            *guard = Some(ar);
+        }
+        Ok::<_, String>(summary)
+    })
+    .await
+    .map_err(|e| format!("工作目录修复入队异常：{e}"))??;
+    let mut reason_counts: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    for item in &summary.skipped {
+        *reason_counts.entry(item.reason.as_str()).or_insert(0) += 1;
+    }
+    let skipped_summary = if reason_counts.is_empty() {
+        "无".to_string()
+    } else {
+        reason_counts
+            .into_iter()
+            .map(|(reason, count)| format!("{reason}={count}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    for item in &summary.skipped {
+        log::info!(
+            "工作目录修复入队跳过 thread_id={} reason={}",
+            item.thread_id,
+            item.reason
+        );
+    }
+    log::info!(
+        "工作目录修复入队完成：enqueued={} skipped={} reasons=[{}]",
+        summary.enqueued,
+        summary.skipped.len(),
+        skipped_summary
+    );
+    let state = app.state::<ShimState>();
+    crate::auto_repair_loop::emit_queue(&app, &state);
+    serde_json::to_value(summary).map_err(|e| e.to_string())
+}
+
+/// 选择本地现有目录（供 CwdRepairDialog 使用）。取消时返回 null。
+#[tauri::command]
+pub async fn pick_directory() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .pick_folder()
+            .map(|p| p.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| format!("目录选择任务异常：{e}"))
+}
+
+/// 在系统临时目录的独立副本上对单个子代理执行官方恢复与最小测试 turn 验收。
+/// 只读源任务；验收期间与正式队列执行互斥，不修改原任务或放行队列项。
+#[tauri::command]
+pub async fn validate_subagent_migration(
+    app: AppHandle,
+    thread_id: String,
+    target_provider: String,
+    target_model: String,
+) -> Result<Value, String> {
+    if thread_id.trim().is_empty()
+        || target_provider.trim().is_empty()
+        || target_model.trim().is_empty()
+    {
+        return Err("任务 ID、目标提供商和目标模型不能为空".to_string());
+    }
+    let home =
+        crate::auto_repair_loop::codex_home().ok_or_else(|| "找不到用户主目录".to_string())?;
+    let gate = crate::auto_repair_loop::ExecutionGate::try_acquire(
+        &app.state::<ShimState>().auto_repair_executing,
+    )
+    .ok_or_else(|| "正式修复或任务操作正在执行，请等待本轮结束后再做副本验收".to_string())?;
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        let _gate = gate;
+        halcyon_core::validation::validate_subagent_migration(
+            &home,
+            &thread_id,
+            &target_provider,
+            &target_model,
+        )
+    })
+    .await
+    .map_err(|e| format!("副本验收任务异常：{e}"))??;
+    log::info!(
+        "子代理副本验收完成 thread_id={} status={:?} can_approve={} original_unchanged={}",
+        report.thread_id,
+        report.status,
+        report.can_approve,
+        report.original_unchanged
+    );
+    serde_json::to_value(&report).map_err(|_| "序列化副本验收报告失败".to_string())
+}
+
+/// 副本验收通过后放行子代理迁移项（清除 requires_validation，其余队列语义不变）。
+#[tauri::command]
+pub async fn approve_subagent_migration(
+    app: AppHandle,
+    thread_ids: Vec<String>,
+) -> Result<Value, String> {
+    let handle = app.clone();
+    let approved = tauri::async_runtime::spawn_blocking(move || {
+        let state = handle.state::<ShimState>();
+        let _mutation = state.auto_repair_mutation.lock().unwrap();
+        let mut ar = {
+            let guard = state.auto_repair.lock().unwrap();
+            if *state.auto_repair_executing.lock().unwrap() {
+                return Err("正在执行修复队列，请等待本轮结束".to_string());
+            }
+            guard
+                .clone()
+                .ok_or_else(|| "任务队列未初始化".to_string())?
+        };
+        let approved = ar.approve_subagent_migration(&thread_ids);
+        if approved > 0 {
+            let mut guard = state.auto_repair.lock().unwrap();
+            if *state.auto_repair_executing.lock().unwrap() {
+                return Err("正在执行修复队列，请等待本轮结束".to_string());
+            }
+            *guard = Some(ar);
+        }
+        Ok::<usize, String>(approved)
+    })
+    .await
+    .map_err(|e| format!("放行副本验收任务异常：{e}"))??;
+    log::info!("子代理副本验收放行完成 approved={approved}");
+    let state = app.state::<ShimState>();
+    crate::auto_repair_loop::emit_queue(&app, &state);
+    Ok(json!({ "approved": approved }))
+}
+
 /// 通过官方 `codex.exe app-server` 批量执行任务归档 / 取消归档 / 删除 / 重命名。
 /// Codex 运行中或自动修复执行中一律硬拒绝；每项执行前重新探测 Codex 进程。
 #[tauri::command]
@@ -1270,18 +1680,50 @@ pub async fn manage_codex_tasks(
     let data_dir = crate::auto_repair_loop::data_dir();
     let do_backup =
         matches!(parsed_action, TaskBatchAction::Delete) && backup_before_delete.unwrap_or(false);
+    let is_delete = matches!(parsed_action, TaskBatchAction::Delete);
+    let handle = app.clone();
 
     let outcomes = tauri::async_runtime::spawn_blocking(move || {
         let _gate = gate;
-        appserver::execute_batch_actions(&codex_exe, &home, &parsed_action, &thread_ids, |tid| {
-            if !do_backup {
-                return Ok(None);
+        let outcomes = appserver::execute_batch_actions(
+            &codex_exe,
+            &home,
+            &parsed_action,
+            &thread_ids,
+            |tid| {
+                if !do_backup {
+                    return Ok(None);
+                }
+                let shards = halcyon_core::task_center::collect_thread_shard_paths(&home, tid);
+                let backup_dir = halcyon_core::task_center::backup_thread_shards(
+                    &data_dir, &home, tid, &shards,
+                )?;
+                Ok(Some(backup_dir.display().to_string()))
+            },
+        )?;
+        if is_delete {
+            let state = handle.state::<ShimState>();
+            // 仅记录官方返回 Done 的删除；Failed / Aborted 不写标记、保留队列待执行项。
+            if let Err(e) =
+                halcyon_core::task_center::record_successful_deletes(&data_dir, &outcomes)
+            {
+                log::warn!("任务删除标记落盘失败：{e}");
             }
-            let shards = halcyon_core::task_center::collect_thread_shard_paths(&home, tid);
-            let backup_dir =
-                halcyon_core::task_center::backup_thread_shards(&data_dir, &home, tid, &shards)?;
-            Ok(Some(backup_dir.display().to_string()))
-        })
+            {
+                // 锁顺序沿用 auto_repair_mutation → auto_repair；外层 _gate 始终持有。
+                let _mutation = state.auto_repair_mutation.lock().unwrap();
+                let mut guard = state.auto_repair.lock().unwrap();
+                let ar = guard
+                    .get_or_insert_with(|| halcyon_core::auto_repair::AutoRepair::load(&data_dir));
+                let removed = ar.cancel_succeeded_deletes(&outcomes);
+                if removed > 0 {
+                    ar.save();
+                }
+            }
+            // 队列锁释放后再 emit（emit_queue 自身约束不持锁调用），_gate 保护至闭包结束。
+            crate::auto_repair_loop::emit_queue(&handle, &state);
+        }
+        Ok::<_, String>(outcomes)
     })
     .await
     .map_err(|e| format!("任务批处理执行异常：{e}"))??;
@@ -1293,9 +1735,15 @@ pub async fn manage_codex_tasks(
 pub async fn open_task_folder(app: AppHandle, thread_id: String) -> Result<Value, String> {
     let home =
         crate::auto_repair_loop::codex_home().ok_or_else(|| "找不到用户主目录".to_string())?;
+    let data_dir = crate::auto_repair_loop::data_dir();
     let target_dir = tauri::async_runtime::spawn_blocking(move || {
         let info = load_model_info_opt(&app, &home);
-        let detail = halcyon_core::task_center::get_task_detail(&home, info.as_ref(), &thread_id)?;
+        let detail = halcyon_core::task_center::get_task_detail_with_data_dir(
+            &home,
+            &data_dir,
+            info.as_ref(),
+            &thread_id,
+        )?;
         if let Some(cwd) = detail.summary.cwd.as_deref() {
             let p = std::path::Path::new(cwd);
             if p.is_absolute() && p.is_dir() {
@@ -1339,9 +1787,15 @@ pub async fn export_tasks_report(
     let home =
         crate::auto_repair_loop::codex_home().ok_or_else(|| "找不到用户主目录".to_string())?;
     let f = filter.unwrap_or_default();
+    let data_dir = crate::auto_repair_loop::data_dir();
     tauri::async_runtime::spawn_blocking(move || {
         let info = load_model_info_opt(&app, &home);
-        let tasks = halcyon_core::task_center::list_tasks(&home, info.as_ref(), &f);
+        let tasks = halcyon_core::task_center::list_tasks_with_data_dir(
+            &home,
+            &data_dir,
+            info.as_ref(),
+            &f,
+        );
         let (default_name, filter_label, contents) = if fmt == "json" {
             (
                 "cx-switch-tasks.json",
@@ -1380,4 +1834,202 @@ pub fn open_main_panel(app: AppHandle) {
 #[tauri::command]
 pub fn hide_usage_popover(app: AppHandle) {
     crate::tray::hide_usage_popover(&app);
+}
+
+#[cfg(test)]
+mod key_pool_ipc_tests {
+    use super::*;
+
+    struct TmpDir(std::path::PathBuf);
+    impl TmpDir {
+        fn new() -> Self {
+            let p = std::env::temp_dir().join(format!("cxs-keyipc-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl Drop for TmpDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn entry_key_statuses_returns_bare_array_with_masked_and_no_secret() {
+        let tmp = TmpDir::new();
+        let mut store = halcyon_core::secrets::SecretsStore::empty(tmp.path().join("secrets.json"));
+        let s1 = "sk-legacy-secret-abcd";
+        let s2 = "sk-second-secret-efgh";
+        store.set("e1", s1).unwrap();
+        store.set_for_key("e1", "k2", s2).unwrap();
+
+        let mut entries = std::collections::BTreeMap::new();
+        entries.insert(
+            "e1".to_string(),
+            config::UpstreamEntry {
+                upstream: "https://api.kimi.com/coding/v1".to_string(),
+                models: vec![config::EntryModel {
+                    id: "m".to_string(),
+                    ..Default::default()
+                }],
+                keys: Some(vec![
+                    config::EntryKeyMeta {
+                        id: "k2".to_string(),
+                        label: "K2".to_string(),
+                        enabled: true,
+                        priority: 1,
+                    },
+                    config::EntryKeyMeta {
+                        id: "k3".to_string(),
+                        label: "K3".to_string(),
+                        enabled: true,
+                        priority: 2,
+                    },
+                ]),
+                ..Default::default()
+            },
+        );
+        let resolved = config::ResolvedConfig::try_from(config::Config {
+            entries,
+            ..Default::default()
+        })
+        .unwrap();
+        let route = &resolved.routes[0];
+        let val = entry_key_statuses_value(&store, Some(route), "e1");
+        let arr = val.as_array().expect("必须返回裸数组而非包装对象");
+        assert_eq!(arr.len(), 3);
+        assert_eq!(arr[0]["keyId"], "default");
+        assert_eq!(arr[0]["configured"], true);
+        assert_eq!(arr[0]["masked"], "sk-...abcd");
+        assert_eq!(arr[1]["keyId"], "k2");
+        assert_eq!(arr[1]["masked"], "sk-...efgh");
+        assert_eq!(arr[2]["keyId"], "k3");
+        assert_eq!(arr[2]["configured"], false);
+        assert!(arr[2]["masked"].is_null());
+        for item in arr {
+            let obj = item.as_object().unwrap();
+            assert_eq!(obj.len(), 3);
+            for k in ["keyId", "configured", "masked"] {
+                assert!(obj.contains_key(k));
+            }
+        }
+        let s = serde_json::to_string(&val).unwrap();
+        assert!(!s.contains(s1) && !s.contains(s2));
+    }
+
+    #[test]
+    fn route_balance_json_adds_camel_case_keys_without_changing_top_rows() {
+        let mut entries = std::collections::BTreeMap::new();
+        entries.insert(
+            "e".to_string(),
+            config::UpstreamEntry {
+                upstream: "https://api.kimi.com/coding/v1".to_string(),
+                preset: Some(config::Preset::Kimi),
+                models: vec![config::EntryModel {
+                    id: "m".to_string(),
+                    ..Default::default()
+                }],
+                keys: Some(vec![
+                    config::EntryKeyMeta {
+                        id: "default".to_string(),
+                        label: "默认".to_string(),
+                        enabled: true,
+                        priority: 0,
+                    },
+                    config::EntryKeyMeta {
+                        id: "k2".to_string(),
+                        label: "次".to_string(),
+                        enabled: true,
+                        priority: 1,
+                    },
+                ]),
+                ..Default::default()
+            },
+        );
+        let route = config::ResolvedConfig::try_from(config::Config {
+            entries,
+            ..Default::default()
+        })
+        .unwrap()
+        .routes
+        .into_iter()
+        .next()
+        .unwrap();
+        let tmp = TmpDir::new();
+        let mut store = halcyon_core::secrets::SecretsStore::empty(tmp.path().join("secrets.json"));
+        let secret = "sk-pool-secret-9876";
+        store.set_for_key("e", "k2", secret).unwrap();
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let reset = now + 3_600_000;
+        let pool = halcyon_core::key_pool::KeyPoolState::shared();
+        let row = halcyon_core::balance::QuotaRow {
+            label: "月编程额度".to_string(),
+            pct: Some(25),
+            reset: Some("10-01 12:00".to_string()),
+            reset_at_ms: Some(reset),
+            window_secs: Some(2_592_000),
+            detail: None,
+        };
+        {
+            let mut p = pool.lock().unwrap();
+            p.put_snapshot(
+                "e",
+                "k2",
+                vec![row.clone()],
+                "ok".to_string(),
+                Some(now),
+                halcyon_core::balance::Provider::Kimi,
+                now,
+            );
+            p.record_quota_cooldown(
+                "e",
+                "k2",
+                halcyon_core::key_pool::WindowKind::MonthCode,
+                now,
+            );
+        }
+        let legacy_entry = crate::RouteBalance {
+            rows: vec![row],
+            status: "ok".to_string(),
+            raw: None,
+            fetched_at_ms: Some(now),
+        };
+        let val = route_balance_json(&route, Some(&legacy_entry), false, &pool, &store);
+        assert_eq!(val["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(val["rows"][0]["pct"], 25, "旧顶层 rows 完全不变");
+        let keys = val["keys"].as_array().unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0]["keyId"], "default");
+        assert_eq!(keys[1]["keyId"], "k2");
+        let k1 = &keys[1];
+        for k in [
+            "keyId",
+            "label",
+            "enabled",
+            "priority",
+            "configured",
+            "masked",
+            "rows",
+            "status",
+            "fetchedAtMs",
+            "cooldownUntilMs",
+        ] {
+            assert!(k1.get(k).is_some(), "keys[] 缺少字段 {k}");
+        }
+        assert_eq!(k1["configured"], true);
+        assert_eq!(k1["masked"], "sk-...9876");
+        assert_eq!(k1["status"], "ok");
+        assert_eq!(k1["cooldownUntilMs"], reset);
+        assert_eq!(k1["windows"][0]["kind"], "month-code");
+        assert_eq!(k1["windows"][0]["resetAtMs"], reset);
+        assert_eq!(k1["windows"][0]["fetchedAtMs"], now);
+        assert!(!serde_json::to_string(&val).unwrap().contains(secret));
+    }
 }

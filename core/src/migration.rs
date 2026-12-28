@@ -2,7 +2,7 @@
 
 mod write;
 pub use write::{
-    create_state_db_snapshot, fast_repair_model, has_pending_migration, migrate,
+    create_state_db_snapshot, fast_repair_cwd, fast_repair_model, has_pending_migration, migrate,
     migrate_with_snapshot, BatchSnapshot, FastRepairOutcome,
 };
 
@@ -129,14 +129,14 @@ pub(crate) fn resolve_active_shard_path(root: &Path, raw_path: &Path) -> Result<
 }
 
 #[cfg(windows)]
-fn is_network_path(path: &Path) -> bool {
+pub(crate) fn is_network_path(path: &Path) -> bool {
     use std::path::{Component, Prefix};
     matches!(path.components().next(), Some(Component::Prefix(prefix))
         if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
 }
 
 #[cfg(not(windows))]
-fn is_network_path(_: &Path) -> bool {
+pub(crate) fn is_network_path(_: &Path) -> bool {
     false
 }
 

@@ -59,7 +59,9 @@ fn header(record: &Value, owner: &str) -> Check<Option<Base>> {
         .get("id")
         .or_else(|| meta.get("session_id"))
         .and_then(Value::as_str);
-    if id != Some(owner) || meta.get("session_id").is_some_and(|id| id != owner) {
+    // `session_id` 是根会话 ID：子代理和 fork 会继承父会话，不能要求它等于
+    // 当前分片自己的 `id`。归属只按分片自身 owner 校验。
+    if id != Some(owner) {
         return Err(OWNER);
     }
     let base = &meta["history_base"];
@@ -88,8 +90,9 @@ fn header(record: &Value, owner: &str) -> Check<Option<Base>> {
     }))
 }
 
-/// 只认本线程的根分片及其确切后缀。引用值永不拼接为文件路径。
-fn shard_ref<'a>(path: &'a Path, owner: &'a str) -> Option<&'a str> {
+/// 从 rollout 文件名解析 `(owner_id, ref_id)`。跨线程 fork 的父分片可以拥有
+/// 不同的 owner，因此索引必须按分片 ref_id，而不是按当前线程过滤文件名。
+fn shard_identity(path: &Path) -> Option<(String, String)> {
     let name = path.file_name()?.to_str()?.strip_prefix("rollout-")?;
     let stem = name
         .strip_suffix(".zst")
@@ -100,15 +103,21 @@ fn shard_ref<'a>(path: &'a Path, owner: &'a str) -> Option<&'a str> {
     } else {
         stem
     };
-    if ids == owner {
-        return Some(owner);
-    }
-    ids.strip_prefix(owner)?
-        .strip_prefix('_')
-        .filter(|id| identifier(id))
+    let (owner, reference) = ids
+        .split_once('_')
+        .map_or((ids, ids), |(owner, suffix)| (owner, suffix));
+    (identifier(owner) && identifier(reference)).then(|| (owner.to_string(), reference.to_string()))
 }
 
-fn shard_index(root: &Path, owner: &str) -> Check<HashMap<String, Option<PathBuf>>> {
+#[derive(Clone)]
+struct ShardLocation {
+    path: PathBuf,
+    root: PathBuf,
+    owner: String,
+    reference: String,
+}
+
+fn shard_index(root: &Path) -> Check<HashMap<String, Option<ShardLocation>>> {
     let mut index = HashMap::new();
     let mut dirs = vec![root.to_owned()];
     let mut remaining = MAX_ENTRIES;
@@ -124,12 +133,17 @@ fn shard_index(root: &Path, owner: &str) -> Check<HashMap<String, Option<PathBuf
                     dirs.push(path);
                 }
             } else if kind.is_file() {
-                let path = entry.path();
-                if let Some(reference) = shard_ref(&path, owner) {
+                let path = entry.path().canonicalize().map_err(|_| READ_ERROR)?;
+                if let Some((owner, reference)) = shard_identity(&path) {
                     index
                         .entry(reference.to_owned())
                         .and_modify(|v| *v = None)
-                        .or_insert(Some(path));
+                        .or_insert(Some(ShardLocation {
+                            path,
+                            root: root.to_path_buf(),
+                            owner,
+                            reference,
+                        }));
                 }
             }
         }
@@ -137,8 +151,32 @@ fn shard_index(root: &Path, owner: &str) -> Check<HashMap<String, Option<PathBuf
     Ok(index)
 }
 
+/// 合并不同根目录的分片索引：同一 ref_id 指向不同文件（含一目录有同名冲突）时标为 `None`（歧义），
+/// 由后续查找按缺失 fail closed，绝不静默偏好其中一个目录。
+fn merge_shard_indexes(
+    target: &mut HashMap<String, Option<ShardLocation>>,
+    other: HashMap<String, Option<ShardLocation>>,
+) {
+    for (reference, incoming) in other {
+        target
+            .entry(reference)
+            .and_modify(|existing| {
+                let identical = match (existing.as_ref(), incoming.as_ref()) {
+                    (Some(a), Some(b)) => a.path == b.path,
+                    _ => false,
+                };
+                if !identical {
+                    *existing = None;
+                }
+            })
+            .or_insert(incoming);
+    }
+}
+
 struct Shard {
     path: PathBuf,
+    root: PathBuf,
+    owner: String,
     base: Option<Base>,
     stamp: (u64, SystemTime),
 }
@@ -203,7 +241,16 @@ fn next_record(
 
 /// 先逆向确认引用，只保留分片描述。回放时正向逐个打开，避免多层解压窗口叠加。
 fn chain(root: &Path, owner: &str, active: PathBuf, budget: &mut u64) -> Check<Vec<Shard>> {
-    let mut path = active;
+    let (active_owner, active_ref) = shard_identity(&active).ok_or(OWNER)?;
+    if active_owner != owner {
+        return Err(OWNER);
+    }
+    let mut current = ShardLocation {
+        path: active,
+        root: root.to_path_buf(),
+        owner: active_owner,
+        reference: active_ref,
+    };
     let mut result = Vec::new();
     let mut visited = HashSet::new();
     let mut index = None;
@@ -211,24 +258,38 @@ fn chain(root: &Path, owner: &str, active: PathBuf, budget: &mut u64) -> Check<V
         if result.len() >= MAX_SHARDS {
             return Err(LIMIT);
         }
-        let reference = shard_ref(&path, owner).ok_or(OWNER)?;
+        let reference = current.reference.clone();
         if !visited.insert(reference.to_owned()) {
             return Err(LINEAGE);
         }
-        let mut reader = open(root, &path)?;
-        let stamp = stamp(&path)?;
+        let mut reader = open(&current.root, &current.path)?;
+        let stamp = stamp(&current.path)?;
         let base = header(
             &next_record(&mut reader, budget, None)?.ok_or(INVALID)?.0,
-            owner,
+            &current.owner,
         )?;
-        result.push(Shard { path, base, stamp });
+        result.push(Shard {
+            path: current.path.clone(),
+            root: current.root.clone(),
+            owner: current.owner.clone(),
+            base,
+            stamp,
+        });
         let Some(base) = &result.last().ok_or(LINEAGE)?.base else {
             break;
         };
         if index.is_none() {
-            index = Some(shard_index(root, owner)?);
+            let mut all = shard_index(root)?;
+            if let Some(home) = root.parent() {
+                let archived = crate::codex_paths::archived_sessions_dir(home);
+                if archived.is_dir() {
+                    let archived = archived.canonicalize().map_err(|_| READ_ERROR)?;
+                    merge_shard_indexes(&mut all, shard_index(&archived)?);
+                }
+            }
+            index = Some(all);
         }
-        path = index
+        current = index
             .as_ref()
             .and_then(|map| map.get(&base.reference))
             .and_then(Option::as_ref)
@@ -398,28 +459,38 @@ pub(super) fn has_child_referencing(
     if !active.starts_with(&root) || !active.is_file() {
         return Err(OWNER.into());
     }
-    let Some(target_ref) = shard_ref(&active, owner) else {
+    let Some((active_owner, target_ref)) = shard_identity(&active) else {
         return Err(OWNER.into());
     };
+    if active_owner != owner {
+        return Err(OWNER.into());
+    }
     let target_ref = target_ref.to_owned();
-    let index = shard_index(&root, owner)?;
+    let mut index = shard_index(&root)?;
+    if let Some(home) = root.parent() {
+        let archived = crate::codex_paths::archived_sessions_dir(home);
+        if archived.is_dir() {
+            let archived = archived.canonicalize().map_err(|_| READ_ERROR)?;
+            merge_shard_indexes(&mut index, shard_index(&archived)?);
+        }
+    }
     let mut budget = MAX_BYTES;
     for (reference, candidate) in index {
         if reference == target_ref {
             continue;
         }
-        let Some(path) = candidate else {
+        let Some(candidate) = candidate else {
             // 同名引用冲突无法排除被子分片引用，保守 fail closed。
             return Err(LINEAGE.into());
         };
-        if path.canonicalize().map_err(|_| READ_ERROR)? == active {
+        if candidate.path.canonicalize().map_err(|_| READ_ERROR)? == active {
             continue;
         }
-        let mut reader = open(&root, &path)?;
+        let mut reader = open(&candidate.root, &candidate.path)?;
         let Some((record, _, _)) = next_record(&mut reader, &mut budget, None)? else {
             return Err(INVALID.into());
         };
-        if let Some(base) = header(&record, owner)? {
+        if let Some(base) = header(&record, &candidate.owner)? {
             if base.reference == target_ref {
                 return Ok(true);
             }
@@ -459,9 +530,9 @@ fn walk(
         if writing && cutoff.is_some_and(|base| base.ordinal.is_none()) {
             return Err(BOUNDARY);
         }
-        let mut reader = open(&root, &shard.path)?;
+        let mut reader = open(&shard.root, &shard.path)?;
         let mut offset = 0;
-        let mut last_ordinal = None;
+        let mut last_ordinal: Option<u64> = None;
         let mut calibrated = false;
         while cutoff.is_none_or(|base| offset < base.bytes) {
             // 字节偏移完整时不得跨越边界。若偏移落在记录中间，完整 ordinal 可
@@ -501,9 +572,6 @@ fn walk(
                     .map(|v| v.as_u64().ok_or(BOUNDARY))
                     .transpose()?;
                 if let Some(ordinal) = ordinal {
-                    if last_ordinal.is_some_and(|last| ordinal < last) {
-                        return Err(BOUNDARY);
-                    }
                     if let Some(end) = base.ordinal.filter(|end| ordinal >= *end) {
                         if offset + n == base.bytes {
                             // 字节边界在排除记录末尾，而 ordinal 又要求在记录起点，
@@ -524,11 +592,18 @@ fn walk(
                 }
             }
             if offset == 0 {
-                if header(&record, thread_id)? != shard.base {
+                if header(&record, &shard.owner)? != shard.base {
                     return Err(LINEAGE);
                 }
+                if crate::model_repair::is_guardian_review_payload(&record["payload"]) {
+                    return Err("自动审查任务不支持迁移");
+                }
             } else if record["type"] == "session_meta" {
-                return Err(INVALID);
+                // Fork/子代理种子复制会把父分片的原始 session_meta 一并复制进来。
+                // Codex reader 只认首条 session_meta 为当前分片身份，后续仅作历史背景忽略。
+                offset += n;
+                calibrated |= cutoff.is_some_and(|base| offset > base.bytes);
+                continue;
             }
             visit(record, i == 0)?;
             offset += n;
@@ -679,7 +754,7 @@ pub(super) fn plan_append(root: &Path, id: &str, path: &Path) -> Result<AppendPl
     let mut replay = Replay::default();
     let mut entries = Vec::new();
     let mut settings = None;
-    let mut ordinal = None;
+    let mut max_ordinal: Option<u64> = None;
     let mut unsupported_checkpoint_fields = Vec::new();
     let mut compatible_metadata = serde_json::Map::new();
     let mut retained_context: Option<Value> = None;
@@ -691,17 +766,12 @@ pub(super) fn plan_append(root: &Path, id: &str, path: &Path) -> Result<AppendPl
     let summary = walk(root, id, path, Some(&mut digest), |mut record, active| {
         let kind = record["type"].as_str().ok_or(INVALID)?;
         if active {
+            // Codex 的 response_item 与 event_msg 由异步通道落盘，ordinal 可能
+            // 交错；物理行序与 history_base 才是回放边界，不能要求全局单调。
             let current = record["ordinal"].as_u64().ok_or(BOUNDARY)?;
-            if ordinal.is_some_and(|last| current < last) {
-                return Err(BOUNDARY);
-            }
-            ordinal = Some(current);
+            max_ordinal = Some(max_ordinal.map_or(current, |last| last.max(current)));
         }
         if kind == "session_meta" {
-            let payload = &record["payload"];
-            if crate::model_repair::is_guardian_review_payload(payload) {
-                return Err("自动审查任务不支持迁移");
-            }
             return Ok(());
         }
         replay.record(&record)?;
@@ -850,7 +920,7 @@ pub(super) fn plan_append(root: &Path, id: &str, path: &Path) -> Result<AppendPl
         ));
     }
 
-    let next_ordinal = ordinal.and_then(|n| n.checked_add(1)).ok_or(BOUNDARY)?;
+    let next_ordinal = max_ordinal.and_then(|n| n.checked_add(1)).ok_or(BOUNDARY)?;
     let mut omitted = 0;
     entries.retain(|(item, _)| {
         let kind = item["type"].as_str().unwrap_or_default();

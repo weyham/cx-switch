@@ -202,6 +202,153 @@ impl SecretsStore {
         unprotect_secret(stored).map(Some)
     }
 
+    /// 池化读取：计算 `(entryKey, keyId)` 在 `secrets.json` 中的存储键。
+    /// `default` 直接复用旧 `entryKey` 键，实现旧单密钥零迁移映射。
+    fn storage_key_for(entry_key: &str, key_id: &str) -> String {
+        let e = entry_key.trim();
+        let k = key_id.trim();
+        if k.is_empty() || k == "default" {
+            e.to_string()
+        } else {
+            format!("{e}::{k}")
+        }
+    }
+
+    /// 设置 `(entryKey, keyId)` 对应的受控 API Key（DPAPI/权限收敛并原子落盘）。
+    pub fn set_for_key(
+        &mut self,
+        entry_key: &str,
+        key_id: &str,
+        plaintext: &str,
+    ) -> Result<ApiKeyStatus, String> {
+        let e = entry_key.trim();
+        if e.is_empty() {
+            return Err("入口 key 不能为空".to_string());
+        }
+        let kid = if key_id.trim().is_empty() {
+            "default"
+        } else {
+            key_id.trim()
+        };
+        if !crate::config::is_valid_key_id(kid) {
+            return Err("Key id 不合法（仅支持字母、数字、-、_）".to_string());
+        }
+        if kid == "default" {
+            return self.set(e, plaintext);
+        }
+        let p = plaintext.trim();
+        if p.is_empty() {
+            return Err("API Key 不能为空".to_string());
+        }
+        let encoded = protect_secret(p)?;
+        let mask = mask_api_key(p);
+        let sk = Self::storage_key_for(e, kid);
+        self.keys.insert(sk.clone(), encoded);
+        self.masks.insert(sk, mask.clone());
+        self.save()?;
+        Ok(ApiKeyStatus {
+            configured: true,
+            mask: Some(mask),
+            storage: storage_backend_name(),
+        })
+    }
+
+    /// 清除 `(entryKey, keyId)` 对应的 API Key 并落盘。
+    pub fn clear_for_key(&mut self, entry_key: &str, key_id: &str) -> Result<ApiKeyStatus, String> {
+        let e = entry_key.trim();
+        if e.is_empty() {
+            return Err("入口 key 不能为空".to_string());
+        }
+        let kid = if key_id.trim().is_empty() {
+            "default"
+        } else {
+            key_id.trim()
+        };
+        if !crate::config::is_valid_key_id(kid) {
+            return Err("Key id 不合法".to_string());
+        }
+        if kid == "default" {
+            return self.clear(e);
+        }
+        let sk = Self::storage_key_for(e, kid);
+        self.keys.remove(&sk);
+        self.masks.remove(&sk);
+        self.save()?;
+        Ok(ApiKeyStatus {
+            configured: false,
+            mask: None,
+            storage: storage_backend_name(),
+        })
+    }
+
+    /// 解密读取 `(entryKey, keyId)` 的明文 Key（仅供转发与额度查询内部使用）。
+    pub fn get_plaintext_for_key(
+        &self,
+        entry_key: &str,
+        key_id: &str,
+    ) -> Result<Option<String>, String> {
+        let sk = Self::storage_key_for(entry_key, key_id);
+        let Some(stored) = self.keys.get(&sk) else {
+            return Ok(None);
+        };
+        unprotect_secret(stored).map(Some)
+    }
+
+    /// 查询 `(entryKey, keyId)` 的脱敏状态。
+    pub fn status_for_key(&self, entry_key: &str, key_id: &str) -> ApiKeyStatus {
+        self.status(&Self::storage_key_for(entry_key, key_id))
+    }
+
+    /// 返回某入口在密钥库中已有条目的 keyId 列表（`default` 排首位，其余按 keyId 排序）。
+    pub fn configured_key_ids_for_entry(&self, entry_key: &str) -> Vec<String> {
+        let prefix = format!("{}::", entry_key.trim());
+        let mut out: Vec<String> = Vec::new();
+        for k in self.keys.keys() {
+            if k == entry_key.trim() {
+                if !out.iter().any(|x| x == "default") {
+                    out.insert(0, "default".to_string());
+                }
+            } else if let Some(suffix) = k.strip_prefix(&prefix) {
+                if crate::config::is_valid_key_id(suffix) {
+                    out.push(suffix.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    /// 仅旧 `default` 槽位的明文映射（键为 `entryKey`，供旧单密钥代理路径使用）。
+    pub fn resolved_default_map(&self) -> HashMap<String, String> {
+        self.keys
+            .keys()
+            .filter(|k| !k.contains("::"))
+            .filter_map(|k| {
+                self.get_plaintext(k)
+                    .ok()
+                    .flatten()
+                    .filter(|p| !p.is_empty())
+                    .map(|p| (k.clone(), p))
+            })
+            .collect()
+    }
+
+    /// 解密全部池化 Key 为 `(entryKey, keyId)` → 明文映射（仅供启动注入代理内存）。
+    pub fn resolved_pool_map(&self) -> HashMap<(String, String), String> {
+        let mut out = HashMap::new();
+        for sk in self.keys.keys() {
+            let (entry, kid) = match sk.split_once("::") {
+                Some((e, k)) => (e.to_string(), k.to_string()),
+                None => (sk.clone(), "default".to_string()),
+            };
+            if let Ok(Some(plain)) = self.get_plaintext(sk) {
+                if !plain.is_empty() {
+                    out.insert((entry, kid), plain);
+                }
+            }
+        }
+        out
+    }
+
     /// 解密所有可恢复的入口 Key，供代理运行时注入内存表。
     /// 单个条目损坏时记录不含凭据的告警并跳过（该入口在转发时将 fail closed）。
     pub fn resolved_map(&self) -> HashMap<String, String> {
@@ -484,5 +631,97 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(dir_mode, 0o700);
+    }
+
+    #[test]
+    fn pool_keys_default_compat_roundtrip_masks_and_no_plaintext() {
+        let dir = crate::test_util::TempWorkDir::new("secrets-pool");
+        let path = dir.join(DEFAULT_SECRETS_NAME);
+        let s_default = "sk-synthetic-default-1111";
+        let s_two = "sk-synthetic-second-2222";
+
+        let mut store = SecretsStore::empty(path.clone());
+        // 旧 set 等价于 default 槽位。
+        store.set("kimi", s_default).unwrap();
+        assert_eq!(
+            store
+                .get_plaintext_for_key("kimi", "default")
+                .unwrap()
+                .as_deref(),
+            Some(s_default)
+        );
+        store.set_for_key("kimi", "key2", s_two).unwrap();
+        assert_eq!(
+            store
+                .get_plaintext_for_key("kimi", "key2")
+                .unwrap()
+                .as_deref(),
+            Some(s_two)
+        );
+        assert_eq!(
+            store
+                .get_plaintext_for_key("kimi", "default")
+                .unwrap()
+                .as_deref(),
+            Some(s_default)
+        );
+        let st2 = store.status_for_key("kimi", "key2");
+        assert!(st2.configured);
+        assert_eq!(st2.mask.as_deref(), Some("sk-...2222"));
+
+        // 落盘文件无明文；磁盘存储键 default 仍叫 "kimi"，非 default 为 "kimi::key2"。
+        let disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!disk.contains(s_default) && !disk.contains(s_two));
+        let v: serde_json::Value = serde_json::from_str(&disk).unwrap();
+        assert!(v["keys"].get("kimi").is_some());
+        assert!(v["keys"].get("kimi::key2").is_some());
+        assert!(v["keys"].get("kimi::default").is_none());
+
+        // 重新加载后加解密与池映射正确；Debug 与状态序列化不含明文。
+        let reloaded = SecretsStore::load(&path).unwrap();
+        let pool_map = reloaded.resolved_pool_map();
+        assert_eq!(
+            pool_map
+                .get(&("kimi".to_string(), "default".to_string()))
+                .map(String::as_str),
+            Some(s_default)
+        );
+        assert_eq!(
+            pool_map
+                .get(&("kimi".to_string(), "key2".to_string()))
+                .map(String::as_str),
+            Some(s_two)
+        );
+        let defaults_only = reloaded.resolved_default_map();
+        assert_eq!(
+            defaults_only.get("kimi").map(String::as_str),
+            Some(s_default)
+        );
+        assert_eq!(defaults_only.len(), 1);
+        assert!(!format!("{reloaded:?}").contains(s_two));
+        assert!(
+            !serde_json::to_string(&reloaded.status_for_key("kimi", "key2"))
+                .unwrap()
+                .contains(s_two)
+        );
+
+        let mut reloaded = reloaded;
+        reloaded.clear_for_key("kimi", "key2").unwrap();
+        assert_eq!(
+            reloaded.get_plaintext_for_key("kimi", "key2").unwrap(),
+            None
+        );
+        assert_eq!(
+            reloaded
+                .get_plaintext_for_key("kimi", "default")
+                .unwrap()
+                .as_deref(),
+            Some(s_default)
+        );
+        assert!(reloaded.set_for_key("kimi", "bad/id", "x").is_err());
+        assert_eq!(
+            reloaded.configured_key_ids_for_entry("kimi"),
+            vec!["default".to_string()]
+        );
     }
 }

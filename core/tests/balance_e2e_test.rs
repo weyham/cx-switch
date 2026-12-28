@@ -55,6 +55,8 @@ fn route_with_balance(upstream: &str, balance: BalanceCfg) -> Route {
         web_search_note_max: 20,
         balance: Some(balance),
         compat: halcyon_core::config::EffectiveCompat::default(),
+        keys: Vec::new(),
+        keys_explicit: false,
     }
 }
 

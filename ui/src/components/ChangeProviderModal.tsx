@@ -33,6 +33,9 @@ export default function ChangeProviderModal({
   const [targetModel, setTargetModel] = useState("");
   const [loadingOpts, setLoadingOpts] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [submitStage, setSubmitStage] = useState<string | null>(null);
+  const submittingRef = useRef(false);
+  const [subagentRiskConfirmed, setSubagentRiskConfirmed] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -70,6 +73,20 @@ export default function ChangeProviderModal({
         .filter((p): p is string => Boolean(p && !regIds.has(p))),
     ),
   ];
+  const subagentTasks = tasks.filter((task) => task.source === "subagent");
+  const regularTasks = tasks.filter((task) => task.source !== "subagent");
+  const mixedSubagentSelection = subagentTasks.length > 0 && regularTasks.length > 0;
+  const needsSubagentConfirm = subagentTasks.length > 0 && !subagentRiskConfirmed;
+
+  const enqueueBatch = (ids: string[], model: string) =>
+    invoke<ProviderChangeReport>("enqueue_provider_change", {
+      threadIds: ids,
+      targetProvider,
+      targetModel: model,
+    });
+
+  const subagentSkips = (reason: string): ProviderChangeReport["skipped"] =>
+    subagentTasks.map((task) => ({ threadId: task.threadId, title: task.title ?? null, reason }));
 
   const handleConfirm = async () => {
     const model = targetModel.trim();
@@ -77,19 +94,73 @@ export default function ChangeProviderModal({
       setError("请选择或输入目标模型");
       return;
     }
+    if (needsSubagentConfirm) {
+      setError("请先勾选并确认子代理跨提供商风险");
+      return;
+    }
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     setSubmitting(true);
     setError(null);
     try {
-      const report = await invoke<ProviderChangeReport>("enqueue_provider_change", {
-        threadIds: tasks.map((t) => t.threadId),
-        targetProvider,
-        targetModel: model,
-      });
-      onSuccess(report, targetProvider);
+      if (!mixedSubagentSelection) {
+        setSubmitStage("提交中…");
+        const report = await enqueueBatch(tasks.map((t) => t.threadId), model);
+        onSuccess(report, targetProvider);
+        return;
+      }
+
+      setSubmitStage("第 1 批：普通任务入队中…");
+      let regularReport: ProviderChangeReport;
+      try {
+        regularReport = await enqueueBatch(regularTasks.map((t) => t.threadId), model);
+      } catch (e) {
+        setError(`普通任务批入队失败，已停止提交子代理批：${e}`);
+        return;
+      }
+
+      if (regularReport.enqueued === 0) {
+        onSuccess(
+          {
+            enqueued: regularReport.enqueued,
+            skipped: [
+              ...(regularReport.skipped ?? []),
+              ...subagentSkips("普通任务均未入队，已停止后续子代理提交"),
+            ],
+          },
+          targetProvider,
+        );
+        return;
+      }
+
+      setSubmitStage("第 2 批：子代理任务入队中…");
+      try {
+        const subReport = await enqueueBatch(subagentTasks.map((t) => t.threadId), model);
+        onSuccess(
+          {
+            enqueued: regularReport.enqueued + subReport.enqueued,
+            skipped: [...(regularReport.skipped ?? []), ...(subReport.skipped ?? [])],
+          },
+          targetProvider,
+        );
+      } catch (e) {
+        onSuccess(
+          {
+            enqueued: regularReport.enqueued,
+            skipped: [
+              ...(regularReport.skipped ?? []),
+              ...subagentSkips(`未入队：${e}`),
+            ],
+          },
+          targetProvider,
+        );
+      }
     } catch (e) {
       setError(`${e}`);
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
+      setSubmitStage(null);
     }
   };
 
@@ -136,6 +207,34 @@ export default function ChangeProviderModal({
           已选任务当前来源：{unregisteredSources.join("、")}（未登记）
         </div>
       )}
+      {subagentTasks.length > 0 && !mixedSubagentSelection && (
+        <div className="msg status-queue" role="alert">
+          所选为子代理任务（含 fork 来源任务）。更改提供商后，子代理可能因模型能力、推理格式或历史兼容性无法继续运行；入队后保持待副本验收，验收通过前不会执行。
+        </div>
+      )}
+      {mixedSubagentSelection && (
+        <div className="repair-result subagent-batch-plan" role="note">
+          <p className="hint">第 1 批：普通任务 {regularTasks.length} 个（先入队并作为链路验证）</p>
+          <p className="hint">第 2 批：子代理 / fork {subagentTasks.length} 个（仅第 1 批有成功入队后提交；保持待副本验收，不自动放行）</p>
+          <p className="hint">系统会自动分批提交，不会向后端发送普通+子代理混批；入队不等于已执行。</p>
+          <p className="hint">子代理批更改提供商后可能因模型能力、推理格式或历史兼容性无法继续运行；执行时会写入原任务分片（改前创建备份）。</p>
+        </div>
+      )}
+      {subagentTasks.length > 0 && (
+        <label className="inline-check subagent-risk-check">
+          <input
+            type="checkbox"
+            aria-label="单独确认子代理风险"
+            checked={subagentRiskConfirmed}
+            onChange={(e) => setSubagentRiskConfirmed(e.target.checked)}
+          />
+          <span>
+            {mixedSubagentSelection
+              ? "我了解风险，同意普通批成功入队后继续提交子代理批；子代理批仍需副本验收"
+              : "我已了解子代理跨提供商风险，单独确认本次仅提交子代理任务"}
+          </span>
+        </label>
+      )}
 
       <div className="cp-section">
         <div className="cp-label">目标提供商</div>
@@ -150,7 +249,10 @@ export default function ChangeProviderModal({
                 name="target-provider"
                 value={p.id}
                 checked={targetProvider === p.id}
-                onChange={() => setTargetProvider(p.id)}
+                onChange={() => {
+                  setTargetProvider(p.id);
+                  setSubagentRiskConfirmed(false);
+                }}
               />
               <span className="cp-provider-name">{p.name}</span>
               <code className="cp-provider-id">{p.id}</code>
@@ -215,10 +317,16 @@ export default function ChangeProviderModal({
         <button disabled={submitting} onClick={onClose}>取消</button>
         <button
           className="primary"
-          disabled={submitting || loadingOpts || !targetModel.trim()}
+          disabled={submitting || loadingOpts || !targetModel.trim() || needsSubagentConfirm}
           onClick={() => void handleConfirm()}
         >
-          {submitting ? "提交中…" : "确认入队"}
+          {submitting
+            ? (submitStage ?? "提交中…")
+            : mixedSubagentSelection
+              ? `按顺序入队（普通 ${regularTasks.length} → 子代理 ${subagentTasks.length}）`
+              : subagentTasks.length > 0
+                ? `单独确认子代理更改并入队（${subagentTasks.length}）`
+                : "确认入队"}
         </button>
       </div>
     </dialog>

@@ -1,7 +1,7 @@
 //! 余额/额度查询：按上游地址识别提供商，构造查询 URL，解析响应为结构化档位行。
 //!
 //! 提供商语义不同：DeepSeek 是余额制（¥），Kimi coding 与 GLM 是套餐额度制
-//! （5 小时滚动窗口 / 周 / 月等多档，各带重置时间）。统一解析为 [`QuotaRow`] 列表，
+//! （5 小时滚动窗口 / 月等多档，各带重置时间；Kimi 不展示周窗口，GLM 仍保留周窗口）。统一解析为 [`QuotaRow`] 列表，
 //! 托盘菜单显示最紧一档 + 子菜单看全部，设置面板看完整表格。
 //!
 //! 解析走**统一声明式规则引擎**（[`parse_custom`]）：内置三家提供商模板只是内置的
@@ -81,6 +81,19 @@ pub fn detect(upstream: &str) -> Provider {
     } else {
         Provider::Unknown
     }
+}
+
+/// 路由在额度语义上对应的提供商类型（Kimi / GLM / DeepSeek 等），供窗口语义判断复用。
+pub fn route_provider(route: &Route) -> Provider {
+    resolve_query(route)
+        .map(|q| q.provider)
+        .filter(|p| *p != Provider::Unknown)
+        .unwrap_or(match route.preset {
+            crate::config::Preset::Kimi => Provider::Kimi,
+            crate::config::Preset::Glm => Provider::Glm,
+            crate::config::Preset::DeepSeek => Provider::DeepSeek,
+            crate::config::Preset::Generic => detect(&route.upstream),
+        })
 }
 
 fn origin_of(upstream: &str) -> String {
@@ -388,8 +401,8 @@ pub fn validate_custom(spec: &CustomSpec) -> Result<(), String> {
         let is_map = src.rows_as.as_deref() == Some("map");
         validate_row(&src.row, is_map)?;
         if let Some(f) = &src.row_filter {
-            if f.path.is_empty() || f.one_of.is_empty() {
-                return Err("row_filter 需要 path 与非空 one_of".to_string());
+            if f.path.is_empty() || (f.one_of.is_empty() && f.none_of.is_empty()) {
+                return Err("row_filter 需要 path 与非空 one_of 或 none_of".to_string());
             }
         }
         if let Some(o) = &src.row_overrides {
@@ -573,10 +586,17 @@ fn collect_source(spec: &CustomSpec, src: &RowSource, root: &Value) -> Vec<Quota
     let mut rows = Vec::new();
     for (key, entry) in entries {
         if let Some(f) = &src.row_filter {
-            let v = eval_path(root, entry, &f.path)
-                .and_then(value_text)
-                .unwrap_or_default();
-            if !f.one_of.iter().any(|x| x == &v) {
+            let v = if f.path == "@key" {
+                key.map(str::to_owned).unwrap_or_default()
+            } else {
+                eval_path(root, entry, &f.path)
+                    .and_then(value_text)
+                    .unwrap_or_default()
+            };
+            if !f.one_of.is_empty() && !f.one_of.iter().any(|x| x == &v) {
+                continue;
+            }
+            if f.none_of.iter().any(|x| x == &v) {
                 continue;
             }
         }
@@ -633,8 +653,8 @@ fn map_of(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
 /// 内置提供商模板的声明式等价物。
 ///
 /// DeepSeek：单行余额（currency 经 field_map 转符号；is_available=false 追加"（不可用）"）。
-/// Kimi：usages 键→窗口映射（label 取键名，used_ratio ×100；周档绝对值取根 usage，
-/// 其余档取 limits[0]（单窗口时成立）；缺 limits/usage 时 detail 自动丢弃，pct 仍在）。
+/// Kimi：usages 键→窗口映射（label 取键名，used_ratio ×100；detail 取 limits[0]（单窗口时成立），
+/// 缺 limits 时 detail 自动丢弃，pct 仍在）。不展示周窗口：`limit_7d` 在声明式来源直接过滤。
 /// GLM：limits 数组过滤两种类型，percentage 直读。
 pub fn builtin_spec(provider: Provider) -> CustomSpec {
     match provider {
@@ -663,6 +683,11 @@ pub fn builtin_spec(provider: Provider) -> CustomSpec {
             sources: vec![RowSource {
                 rows_path: Some("usages".to_string()),
                 rows_as: Some("map".to_string()),
+                row_filter: Some(crate::config::RowFilter {
+                    path: "@key".to_string(),
+                    one_of: Vec::new(),
+                    none_of: vec!["limit_7d".to_string()],
+                }),
                 row: RowSpec {
                     label: Some("@key".to_string()),
                     pct: Some("used_ratio".to_string()),
@@ -670,19 +695,11 @@ pub fn builtin_spec(provider: Provider) -> CustomSpec {
                     detail: Some("{/limits[0].detail.used}/{/limits[0].detail.limit}".to_string()),
                     ..Default::default()
                 },
-                row_overrides: Some(BTreeMap::from([(
-                    "limit_7d".to_string(),
-                    RowSpec {
-                        detail: Some("{/usage.used}/{/usage.limit}".to_string()),
-                        ..Default::default()
-                    },
-                )])),
                 ..Default::default()
             }],
             scale: Some(100.0),
             label_map: Some(map_of(&[
                 ("limit_5h", "5h 额度"),
-                ("limit_7d", "周额度"),
                 ("limit_month_total", "月总额度"),
                 ("limit_month_code", "月编程额度"),
                 ("limit_30d", "月"),
@@ -693,10 +710,6 @@ pub fn builtin_spec(provider: Provider) -> CustomSpec {
             sort: vec![
                 SortRule {
                     prefix: Some("5h".to_string()),
-                    ..Default::default()
-                },
-                SortRule {
-                    contains: Some("周".to_string()),
                     ..Default::default()
                 },
                 SortRule {
@@ -731,6 +744,7 @@ pub fn builtin_spec(provider: Provider) -> CustomSpec {
                     row_filter: Some(crate::config::RowFilter {
                         path: "unit".to_string(),
                         one_of: vec!["3".to_string()],
+                        none_of: Vec::new(),
                     }),
                     ..Default::default()
                 },
@@ -745,6 +759,7 @@ pub fn builtin_spec(provider: Provider) -> CustomSpec {
                     row_filter: Some(crate::config::RowFilter {
                         path: "unit".to_string(),
                         one_of: vec!["6".to_string()],
+                        none_of: Vec::new(),
                     }),
                     ..Default::default()
                 },
@@ -760,6 +775,7 @@ pub fn builtin_spec(provider: Provider) -> CustomSpec {
                     row_filter: Some(crate::config::RowFilter {
                         path: "type".to_string(),
                         one_of: vec!["TIME_LIMIT".to_string()],
+                        none_of: Vec::new(),
                     }),
                     ..Default::default()
                 },
@@ -811,21 +827,24 @@ fn kimi_count_row(label: &str, obj: &Value, window_secs: u64) -> Option<QuotaRow
 fn kimi_usage_sort_rank(label: &str) -> usize {
     match label {
         "5h 额度" => 0,
-        "周额度" => 1,
-        "月总额度" => 2,
-        "月编程额度" => 3,
-        l if l.contains("月") => 4,
-        _ => 5,
+        "月总额度" => 1,
+        "月编程额度" => 2,
+        l if l.contains('月') => 3,
+        _ => 4,
     }
 }
 
 /// Kimi `/usages` 双形态合并解析（与真实接口两套字段对齐）：
-/// 1. 优先读取旧根级计数字段：`limits[0].detail`（`5h 额度`）与根级 `usage`（`周额度`）；
-/// 2. 再用 `usages`（`limit_5h` / `limit_7d` / `limit_month_total` / `limit_month_code` 等）
-///    仅补齐缺失档位，按归一化标签去重，避免旧套餐 `used_ratio=0` 覆盖真实周额度。
+/// 1. 优先读取根级 `limits[0].detail` 的 5 小时真实计数（`5h 额度`）；
+/// 2. 再用 `usages`（`limit_5h` / `limit_month_total` / `limit_month_code` 等）仅补齐缺失档位，
+///    按归一化标签去重；周窗口（根级 `usage` 与 `limit_7d`）不生成，历史响应带周字段也不产出。
 fn parse_kimi(body: &Value) -> Result<Vec<QuotaRow>, String> {
     let mut rows: Vec<QuotaRow> = Vec::new();
     let mut push_unique = |row: QuotaRow| {
+        if row.window_secs == Some(604_800) || matches!(row.label.as_str(), "周" | "周额度" | "7d")
+        {
+            return;
+        }
         if !rows.iter().any(|existing| existing.label == row.label) {
             rows.push(row);
         }
@@ -843,14 +862,7 @@ fn parse_kimi(body: &Value) -> Result<Vec<QuotaRow>, String> {
         }
     }
 
-    // 2) 根级 usage -> 周额度
-    if let Some(usage) = body.get("usage").filter(|v| v.is_object()) {
-        if let Some(row) = kimi_count_row("周额度", usage, 604_800) {
-            push_unique(row);
-        }
-    }
-
-    // 3) 嵌套 usages -> 仅补缺（复用 builtin_spec 映射与详情规则）
+    // 2) 嵌套 usages -> 仅补缺（复用 builtin_spec 映射、排除 limit_7d 与详情规则）
     if let Ok(nested) = parse_custom(&builtin_spec(Provider::Kimi), body) {
         for row in nested {
             push_unique(row);

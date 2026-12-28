@@ -8,6 +8,7 @@
 //! - 导出报告只包含元数据与诊断计数，绝不包含对话正文、凭据或本机用户主目录前缀。
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -16,9 +17,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::model_repair::{
-    evaluate_migration_eligibility, evaluate_provider_and_model_mismatch, has_migration_schema,
-    is_guardian_review_payload, load_display_index, open_state_db, MigrationEligibilityInput,
-    GUARDIAN_REVIEW_SOURCE,
+    evaluate_migration_eligibility, evaluate_provider_issue_and_model, has_migration_schema,
+    is_guardian_review_payload, load_display_index, load_provider_registry_status, open_state_db,
+    MigrationEligibilityInput, ProviderRegistryStatus, GUARDIAN_REVIEW_SOURCE,
 };
 use crate::repair::{
     is_compressed_shard, is_repairable_lineage_break, is_rollout_shard, read_history_base,
@@ -27,6 +28,8 @@ use crate::repair::{
 use crate::rewrite::ModelInfo;
 
 const MAX_SCAN_DECODED_BYTES: u64 = crate::codex_paths::MAX_SHARD_BYTES;
+/// CXS 管理目录内的成功删除标记文件（只存排序去重后的 UUID 字符串数组）。
+const TOMBSTONE_FILE: &str = "deleted-task-tombstones.json";
 
 /// 任务中心列表过滤参数。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -52,6 +55,12 @@ pub struct TaskSummary {
     pub thread_id: String,
     pub title: Option<String>,
     pub project: Option<String>,
+    /// 项目归属来源：`assignment` / `state_db` / `parent`；仅按 cwd 目录名展示时为 None。
+    #[serde(default)]
+    pub project_source: Option<String>,
+    /// 父任务 ID（子代理 spawn 父任务或 fork 来源任务）。
+    #[serde(default)]
+    pub parent_thread_id: Option<String>,
     pub cwd: Option<String>,
     pub cwd_exists: Option<bool>,
     pub model_provider: Option<String>,
@@ -70,6 +79,9 @@ pub struct TaskSummary {
     pub has_complex_checkpoint: bool,
     pub provider_mismatch: Option<String>,
     pub model_mismatch: Option<String>,
+    /// `"missing"`（提供商不存在）/ `"unavailable"`（提供商失效）；合法时为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_issue_kind: Option<String>,
     pub can_migrate: bool,
     pub migrate_block_reason: Option<String>,
     pub stale_roots_count: usize,
@@ -113,6 +125,35 @@ struct DbThreadRow {
     created_at: Option<i64>,
     updated_at: Option<i64>,
     rollout_path: Option<String>,
+    parent_id: Option<String>,
+}
+
+fn parent_from_source_json(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    v.pointer("/subagent/thread_spawn/parent_thread_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn extract_shard_parent_id(payload: &Value) -> Option<String> {
+    for pointer in [
+        "/parent_thread_id",
+        "/source/subagent/thread_spawn/parent_thread_id",
+        "/forked_from_id",
+    ] {
+        if let Some(id) = payload
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(id.to_string());
+        }
+    }
+    None
 }
 
 #[derive(Clone)]
@@ -137,6 +178,7 @@ struct ScannedShard {
     latest_checkpoint_complex: Option<bool>,
     oversized_images: usize,
     history_base_ref: Option<HistoryBaseRef>,
+    parent_id: Option<String>,
 }
 
 fn non_empty(s: Option<String>) -> Option<String> {
@@ -189,7 +231,7 @@ fn load_db_threads(sessions_root: &Path) -> (Vec<DbThreadRow>, bool, HashMap<Str
 
     let col = |name: &'static str| if columns.contains(name) { name } else { "NULL" };
     let sql = format!(
-        "SELECT id, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM threads",
+        "SELECT id, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM threads",
         col("title"),
         col("name"),
         col("project_id"),
@@ -202,6 +244,8 @@ fn load_db_threads(sessions_root: &Path) -> (Vec<DbThreadRow>, bool, HashMap<Str
         col("created_at"),
         col("updated_at"),
         col("rollout_path"),
+        col("attached_thread_parent_id"),
+        col("source"),
     );
     if let Ok(mut stmt) = conn.prepare(&sql) {
         if let Ok(iter) = stmt.query_map([], |r| {
@@ -219,6 +263,9 @@ fn load_db_threads(sessions_root: &Path) -> (Vec<DbThreadRow>, bool, HashMap<Str
                 created_at: read_optional_ts(r, 10),
                 updated_at: read_optional_ts(r, 11),
                 rollout_path: non_empty(r.get::<_, Option<String>>(12).ok().flatten()),
+                parent_id: non_empty(r.get::<_, Option<String>>(13).ok().flatten()).or_else(|| {
+                    parent_from_source_json(r.get::<_, Option<String>>(14).ok().flatten())
+                }),
             })
         }) {
             for row in iter.flatten() {
@@ -252,6 +299,7 @@ fn scan_shard_metadata(path: &Path, in_archived_dir: bool) -> Option<ScannedShar
     let mut cwd = None;
     let mut latest_checkpoint_complex = None;
     let mut history_base_ref = None;
+    let mut parent_id = None;
     let mut first_line = true;
 
     loop {
@@ -277,6 +325,7 @@ fn scan_shard_metadata(path: &Path, in_archived_dir: bool) -> Option<ScannedShar
                     .map(str::to_string)
                     .filter(|s| !s.trim().is_empty());
                 guardian = is_guardian_review_payload(payload);
+                parent_id = extract_shard_parent_id(payload);
                 if let (Some(base_ref), Some(end_off)) = (
                     payload
                         .pointer("/history_base/thread_id")
@@ -342,6 +391,7 @@ fn scan_shard_metadata(path: &Path, in_archived_dir: bool) -> Option<ScannedShar
         latest_checkpoint_complex,
         oversized_images,
         history_base_ref,
+        parent_id,
     })
 }
 
@@ -374,7 +424,11 @@ fn collect_all_shards(codex_home: &Path) -> Vec<ScannedShard> {
     shards
 }
 
-fn classify_source(raw_source: Option<&str>, guardian_flag: bool, has_parent_base: bool) -> String {
+fn classify_source(
+    raw_source: Option<&str>,
+    guardian_flag: bool,
+    has_parent_identity: bool,
+) -> String {
     if guardian_flag || raw_source == Some(GUARDIAN_REVIEW_SOURCE) {
         return "guardian_review".to_string();
     }
@@ -384,7 +438,8 @@ fn classify_source(raw_source: Option<&str>, guardian_flag: bool, has_parent_bas
             return "subagent".to_string();
         }
     }
-    if has_parent_base {
+    // `history_base` 只是分片血缘，普通任务续写/压缩分片同样具备；必须凭真实父身份字段判断子代理。
+    if has_parent_identity {
         "subagent".to_string()
     } else {
         "normal".to_string()
@@ -451,10 +506,15 @@ struct BuiltTask {
     lineage_breaks: Vec<String>,
 }
 
-fn build_inventory(codex_home: &Path, info: Option<&ModelInfo>) -> Vec<BuiltTask> {
+fn build_inventory(
+    codex_home: &Path,
+    info: Option<&ModelInfo>,
+    data_dir: Option<&Path>,
+) -> Vec<BuiltTask> {
     let sessions_root = crate::codex_paths::sessions_dir(codex_home);
     let display = load_display_index(&sessions_root);
     let (db_rows, migration_schema, project_names) = load_db_threads(&sessions_root);
+    let assignment_projects = crate::model_repair::global_project_names(codex_home);
     let shards = collect_all_shards(codex_home);
 
     // 全局父分片引用表（优先按 `(owner_id, ref_id)` 隔离，未命中时回退全局表以兼容跨线程 fork）：
@@ -496,6 +556,7 @@ fn build_inventory(codex_home: &Path, info: Option<&ModelInfo>) -> Vec<BuiltTask
         }
     }
 
+    let registry = load_provider_registry_status(codex_home);
     let mut stale_map: HashMap<String, Vec<String>> = HashMap::new();
     for report in crate::roots_repair::scan_stale_roots(codex_home) {
         stale_map.insert(
@@ -517,6 +578,7 @@ fn build_inventory(codex_home: &Path, info: Option<&ModelInfo>) -> Vec<BuiltTask
             owned,
             migration_schema,
             &project_names,
+            &assignment_projects,
             &display,
             &shard_sizes,
             &shard_sizes_by_owner,
@@ -525,12 +587,16 @@ fn build_inventory(codex_home: &Path, info: Option<&ModelInfo>) -> Vec<BuiltTask
             &referenced_parent_refs,
             &mut stale_map,
             info,
+            &registry,
         ));
     }
 
-    // 兜底：若存在未写入 state_5.sqlite 的孤立分片，也只读纳入盘点。
+    // 兜底：若存在未写入 state_5.sqlite 的孤立分片，也只读纳入盘点；
+    // 但本次通过官方删除成功、仍有残留分片的任务按删除标记过滤，不复活。
+    // 标记只作用于孤立兜底分支：一旦同一 UUID 重新出现在 state_5 中，按新任务正常展示。
+    let deleted_tombstones = data_dir.map(load_deleted_tombstones).unwrap_or_default();
     for (tid, owned) in by_owner {
-        if db_ids.contains(&tid) {
+        if db_ids.contains(&tid) || deleted_tombstones.contains(&tid.to_ascii_lowercase()) {
             continue;
         }
         out.push(build_one_task(
@@ -540,6 +606,7 @@ fn build_inventory(codex_home: &Path, info: Option<&ModelInfo>) -> Vec<BuiltTask
             owned,
             migration_schema,
             &project_names,
+            &assignment_projects,
             &display,
             &shard_sizes,
             &shard_sizes_by_owner,
@@ -548,8 +615,11 @@ fn build_inventory(codex_home: &Path, info: Option<&ModelInfo>) -> Vec<BuiltTask
             &referenced_parent_refs,
             &mut stale_map,
             info,
+            &registry,
         ));
     }
+
+    resolve_parent_projects(&mut out);
 
     out.sort_by(|a, b| {
         b.summary
@@ -670,6 +740,46 @@ fn resolve_latest_checkpoint_complex(
     false
 }
 
+/// 父任务项目归属继承：仅在子任务自身无 assignment / state_db 归属时生效。
+/// 父链向上最多回溯 8 层并防环；仅继承真实项目归属（不继承父任务 cwd 目录名兜底）。
+fn resolve_parent_projects(out: &mut [BuiltTask]) {
+    let by_tid: HashMap<String, usize> = out
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.summary.thread_id.clone(), i))
+        .collect();
+    let n = out.len();
+    for i in 0..n {
+        if out[i].summary.project_source.is_some() {
+            continue;
+        }
+        let mut current = out[i].summary.parent_thread_id.clone();
+        let mut hops = 0usize;
+        let mut visited_ids = HashSet::new();
+        visited_ids.insert(out[i].summary.thread_id.clone());
+        while let Some(tid) = current.take() {
+            if hops >= 8 || !visited_ids.insert(tid.clone()) {
+                break;
+            }
+            hops += 1;
+            let Some(&pidx) = by_tid.get(&tid) else { break };
+            let p = &out[pidx].summary;
+            match p.project_source.as_deref() {
+                Some("assignment") | Some("state_db") | Some("parent") => {
+                    if let Some(proj) = p.project.clone() {
+                        out[i].summary.project = Some(proj);
+                        out[i].summary.project_source = Some("parent".to_string());
+                    }
+                    break;
+                }
+                _ => {
+                    current = p.parent_thread_id.clone();
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_one_task(
     sessions_root: &Path,
@@ -678,6 +788,7 @@ fn build_one_task(
     owned_shards: Vec<&ScannedShard>,
     migration_schema: bool,
     project_names: &HashMap<String, String>,
+    assignment_projects: &HashMap<String, String>,
     display: &crate::model_repair::DisplayIndex,
     shard_sizes: &HashMap<String, u64>,
     shard_sizes_by_owner: &HashMap<(String, String), u64>,
@@ -686,6 +797,7 @@ fn build_one_task(
     referenced_parent_refs: &HashMap<String, HashSet<String>>,
     stale_map: &mut HashMap<String, Vec<String>>,
     info: Option<&ModelInfo>,
+    registry: &ProviderRegistryStatus,
 ) -> BuiltTask {
     let any_archived_shard = owned_shards.iter().any(|s| s.in_archived_dir);
     let guardian_flag = owned_shards.iter().any(|s| s.guardian);
@@ -731,10 +843,8 @@ fn build_one_task(
     });
 
     let mut lineage_breaks = Vec::new();
-    let mut has_parent_base = false;
     for s in &owned_shards {
         if let Some(ref base) = s.history_base_ref {
-            has_parent_base = true;
             let parent_size = shard_sizes_by_owner
                 .get(&(thread_id.clone(), base.parent_ref.clone()))
                 .or_else(|| shard_sizes.get(&base.parent_ref))
@@ -756,7 +866,12 @@ fn build_one_task(
         .as_ref()
         .and_then(|r| r.thread_source.as_deref())
         .or_else(|| display.sources.get(&thread_id).map(String::as_str));
-    let source = classify_source(raw_source, guardian_flag, has_parent_base);
+    let parent_thread_id = db_row
+        .as_ref()
+        .and_then(|r| r.parent_id.clone())
+        .or_else(|| active_shard.and_then(|s| s.parent_id.clone()))
+        .or_else(|| owned_shards.iter().find_map(|s| s.parent_id.clone()));
+    let source = classify_source(raw_source, guardian_flag, parent_thread_id.is_some());
 
     let archived = db_row.as_ref().is_some_and(|r| r.archived) || any_archived_shard;
     let cwd = db_row
@@ -769,28 +884,32 @@ fn build_one_task(
         .as_ref()
         .and_then(|r| r.name.clone().or_else(|| r.title.clone()))
         .or_else(|| display.titles.get(&thread_id).cloned());
-    let project = db_row
+    let (project, project_source) = if let Some(name) = assignment_projects.get(&thread_id) {
+        (Some(name.clone()), Some("assignment".to_string()))
+    } else if let Some(name) = db_row
         .as_ref()
         .and_then(|r| r.project_id.as_deref())
-        .and_then(|pid| project_names.get(pid).cloned())
-        .or_else(|| display.projects.get(&thread_id).cloned())
-        .or_else(|| {
-            cwd.as_deref()
-                .and_then(crate::unified_scan::project_name_from_cwd)
-        });
-
+        .and_then(|pid| project_names.get(pid))
+    {
+        (Some(name.clone()), Some("state_db".to_string()))
+    } else {
+        (display.projects.get(&thread_id).cloned(), None)
+    };
     let model_provider = db_row.as_ref().and_then(|r| r.model_provider.clone());
     let model = db_row.as_ref().and_then(|r| r.model.clone());
     let reasoning_effort = db_row.as_ref().and_then(|r| r.reasoning_effort.clone());
     let created_at = db_row.as_ref().and_then(|r| r.created_at);
     let updated_at = db_row.as_ref().and_then(|r| r.updated_at);
 
-    let (provider_mismatch, model_mismatch) = match info {
-        Some(i) => {
-            evaluate_provider_and_model_mismatch(model_provider.as_deref(), model.as_deref(), i)
-        }
-        None => (None, None),
-    };
+    let issue = evaluate_provider_issue_and_model(
+        model_provider.as_deref(),
+        model.as_deref(),
+        registry,
+        info,
+    );
+    let provider_mismatch = issue.provider_mismatch;
+    let model_mismatch = issue.model_mismatch;
+    let provider_issue_kind = issue.provider_issue_kind;
 
     let (can_migrate, migrate_block_reason) =
         evaluate_migration_eligibility(&MigrationEligibilityInput {
@@ -803,7 +922,7 @@ fn build_one_task(
             active_is_referenced_zst,
             has_complex_checkpoint,
             has_lineage_break: !lineage_breaks.is_empty(),
-            provider_mismatch: provider_mismatch.as_deref(),
+            source_provider: model_provider.as_deref(),
             info,
         });
 
@@ -824,6 +943,8 @@ fn build_one_task(
             thread_id,
             title,
             project,
+            project_source,
+            parent_thread_id,
             cwd,
             cwd_exists,
             model_provider,
@@ -840,6 +961,7 @@ fn build_one_task(
             has_complex_checkpoint,
             provider_mismatch,
             model_mismatch,
+            provider_issue_kind,
             can_migrate,
             migrate_block_reason,
             stale_roots_count: stale_roots.len(),
@@ -879,7 +1001,8 @@ fn matches_filter(task: &TaskSummary, filter: &TaskFilter) -> bool {
     {
         let ok = match status {
             "healthy" => {
-                task.model_mismatch.is_none()
+                task.provider_mismatch.is_none()
+                    && task.model_mismatch.is_none()
                     && task.stale_roots_count == 0
                     && task.lineage_breaks_count == 0
                     && !task.has_complex_checkpoint
@@ -926,27 +1049,110 @@ fn matches_filter(task: &TaskSummary, filter: &TaskFilter) -> bool {
     true
 }
 
-/// 列出 Codex 任务中心的任务摘要（纯只读）。
-pub fn list_tasks(
+fn tombstone_file(data_dir: &Path) -> PathBuf {
+    data_dir.join(TOMBSTONE_FILE)
+}
+
+fn normalize_tombstone_id(raw: &str) -> Option<String> {
+    let parsed = crate::repair::parse_thread_id(raw);
+    uuid::Uuid::parse_str(&parsed).ok().map(|u| u.to_string())
+}
+
+/// 读取删除标记（文件缺失、JSON 非法或类型不符时静默回退为空集合，不阻断只读盘点）。
+fn load_deleted_tombstones(data_dir: &Path) -> HashSet<String> {
+    let Ok(text) = fs::read_to_string(tombstone_file(data_dir)) else {
+        return HashSet::new();
+    };
+    match serde_json::from_str::<Vec<Value>>(&text) {
+        Ok(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(normalize_tombstone_id)
+            .collect(),
+        Err(_) => {
+            log::warn!("任务删除标记文件格式无效，已按空标记处理");
+            HashSet::new()
+        }
+    }
+}
+
+/// 对官方删除成功（`Done`）的任务持久化 CXS 删除标记。
+///
+/// 只记录 `Done` 项；`Failed` / `Aborted` 项既不写标记也不创建标记文件。
+/// 文件格式为排序去重后的 UUID 字符串 JSON 数组，不含路径、标题或正文。
+/// 返回本次新增加的标记数量（重复记录幂等，不重复改写文件）。
+pub fn record_successful_deletes(
+    data_dir: &Path,
+    outcomes: &[crate::appserver::BatchItemOutcome],
+) -> Result<usize, String> {
+    let mut done_ids: HashSet<String> = outcomes
+        .iter()
+        .filter(|o| o.status == crate::appserver::BatchItemStatus::Done)
+        .filter_map(|o| normalize_tombstone_id(&o.thread_id))
+        .collect();
+    if done_ids.is_empty() {
+        return Ok(0);
+    }
+    let existing = load_deleted_tombstones(data_dir);
+    let before = existing.len();
+    let mut merged = existing;
+    merged.extend(done_ids.drain());
+    let added = merged.len().saturating_sub(before);
+    let path = tombstone_file(data_dir);
+    if added == 0 && path.is_file() {
+        return Ok(0);
+    }
+    let mut sorted: Vec<String> = merged.into_iter().collect();
+    sorted.sort();
+    let text =
+        serde_json::to_string_pretty(&sorted).map_err(|_| "序列化任务删除标记失败".to_string())?;
+    fs::create_dir_all(data_dir).map_err(|_| "无法创建管理数据目录".to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, text).map_err(|_| "写入任务删除标记失败".to_string())?;
+    fs::rename(&tmp, &path).map_err(|_| "保存任务删除标记失败".to_string())?;
+    Ok(added)
+}
+
+fn list_tasks_inner(
     codex_home: &Path,
+    data_dir: Option<&Path>,
     info: Option<&ModelInfo>,
     filter: &TaskFilter,
 ) -> Vec<TaskSummary> {
-    build_inventory(codex_home, info)
+    build_inventory(codex_home, info, data_dir)
         .into_iter()
         .map(|b| b.summary)
         .filter(|t| matches_filter(t, filter))
         .collect()
 }
 
-/// 查询单个任务的只读详情（含分片列表、失效目录、血缘断链与回放检查误差）。
-pub fn get_task_detail(
+/// 列出 Codex 任务中心的任务摘要（纯只读，不读取 CXS 管理目录标记）。
+pub fn list_tasks(
     codex_home: &Path,
+    info: Option<&ModelInfo>,
+    filter: &TaskFilter,
+) -> Vec<TaskSummary> {
+    list_tasks_inner(codex_home, None, info, filter)
+}
+
+/// 列出任务摘要，并按 CXS 删除标记过滤已成功删除任务的残留孤立分片。
+pub fn list_tasks_with_data_dir(
+    codex_home: &Path,
+    data_dir: &Path,
+    info: Option<&ModelInfo>,
+    filter: &TaskFilter,
+) -> Vec<TaskSummary> {
+    list_tasks_inner(codex_home, Some(data_dir), info, filter)
+}
+
+fn get_task_detail_inner(
+    codex_home: &Path,
+    data_dir: Option<&Path>,
     info: Option<&ModelInfo>,
     thread_id: &str,
 ) -> Result<TaskDetail, String> {
     let tid = crate::repair::parse_thread_id(thread_id);
-    let built = build_inventory(codex_home, info)
+    let built = build_inventory(codex_home, info, data_dir)
         .into_iter()
         .find(|b| b.summary.thread_id == tid)
         .ok_or_else(|| format!("未找到任务：{tid}"))?;
@@ -961,6 +1167,25 @@ pub fn get_task_detail(
         lineage_breaks: built.lineage_breaks,
         replay_error,
     })
+}
+
+/// 查询单个任务的只读详情（含分片列表、失效目录、血缘断链与回放检查误差）。
+pub fn get_task_detail(
+    codex_home: &Path,
+    info: Option<&ModelInfo>,
+    thread_id: &str,
+) -> Result<TaskDetail, String> {
+    get_task_detail_inner(codex_home, None, info, thread_id)
+}
+
+/// 查询单个任务的只读详情，并应用 CXS 删除标记过滤已成功删除的孤立残留。
+pub fn get_task_detail_with_data_dir(
+    codex_home: &Path,
+    data_dir: &Path,
+    info: Option<&ModelInfo>,
+    thread_id: &str,
+) -> Result<TaskDetail, String> {
+    get_task_detail_inner(codex_home, Some(data_dir), info, thread_id)
 }
 
 /// 获取指定任务在 `codex_home` 内归属的全部物理分片路径（供删前备份与目录定位用）。
@@ -1133,6 +1358,7 @@ pub fn export_tasks_report_json(tasks: &[TaskSummary]) -> Result<String, String>
                 "totalBytes": t.total_bytes,
                 "hasComplexCheckpoint": t.has_complex_checkpoint,
                 "providerMismatch": t.provider_mismatch,
+                "providerIssueKind": t.provider_issue_kind,
                 "modelMismatch": t.model_mismatch,
                 "canMigrate": t.can_migrate,
                 "migrateBlockReason": t.migrate_block_reason,
@@ -1140,6 +1366,8 @@ pub fn export_tasks_report_json(tasks: &[TaskSummary]) -> Result<String, String>
                 "lineageBreaksCount": t.lineage_breaks_count,
                 "oversizedImages": t.oversized_images,
                 "isParentOfOthers": t.is_parent_of_others,
+                "projectSource": t.project_source,
+                "parentThreadId": t.parent_thread_id,
             })
         })
         .collect();
@@ -1208,6 +1436,11 @@ mod tests {
         fs::create_dir_all(&sessions).unwrap();
         fs::create_dir_all(&archived).unwrap();
         fs::create_dir_all(&valid_cwd).unwrap();
+        fs::write(
+            dir.join("config.toml"),
+            "model_provider = \"halcyon\"\nmodel = \"hcy-demo/m1\"\n\n[model_providers.halcyon]\nbase_url = \"http://127.0.0.1:8788/v1\"\n",
+        )
+        .unwrap();
 
         let id_normal = uuid::Uuid::new_v4().to_string();
         let id_complex = uuid::Uuid::new_v4().to_string();
@@ -1789,6 +2022,8 @@ mod tests {
             thread_id: "img-only".to_string(),
             title: None,
             project: None,
+            project_source: None,
+            parent_thread_id: None,
             cwd: None,
             cwd_exists: None,
             model_provider: Some("openai".to_string()),
@@ -1805,6 +2040,7 @@ mod tests {
             has_complex_checkpoint: false,
             provider_mismatch: None,
             model_mismatch: None,
+            provider_issue_kind: None,
             can_migrate: false,
             migrate_block_reason: None,
             stale_roots_count: 0,
@@ -1935,5 +2171,127 @@ mod tests {
             !ta.can_migrate && !tb.can_migrate,
             "state_6.sqlite 必须禁止迁移"
         );
+    }
+    #[test]
+    fn project_source_and_parent_thread_inheritance_follow_real_assignments_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let sessions = home.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+
+        let gs_conn = Connection::open(home.join(".codex-global-state.sqlite")).unwrap();
+        gs_conn
+            .execute_batch(
+                "CREATE TABLE settings (scope TEXT, key TEXT, value TEXT, PRIMARY KEY(scope, key));",
+            )
+            .unwrap();
+        gs_conn
+            .execute(
+                "INSERT INTO settings VALUES ('global', 'local-projects', ?1)",
+                [serde_json::to_string(
+                    &json!([{"id": "pa", "name": "AssignedProj", "rootPaths": []}]),
+                )
+                .unwrap()],
+            )
+            .unwrap();
+        gs_conn
+            .execute(
+                "INSERT INTO settings VALUES ('global', 'thread-project-assignments', ?1)",
+                [serde_json::to_string(&json!({"t-assigned": {"projectId": "pa"}})).unwrap()],
+            )
+            .unwrap();
+        drop(gs_conn);
+
+        let cwd = tmp.path().join("cwd-folder-only-name");
+        fs::create_dir_all(&cwd).unwrap();
+        let make_rollout = |name: &str, id: &str, extra: Value| {
+            let mut payload = json!({"id": id, "cwd": cwd.to_string_lossy()});
+            for (k, v) in extra.as_object().unwrap() {
+                payload[k] = v.clone();
+            }
+            let p = sessions.join(format!("rollout-2026-01-01T00-00-00-{name}.jsonl"));
+            fs::write(
+                &p,
+                format!("{}\n", json!({"type":"session_meta","payload":payload})),
+            )
+            .unwrap();
+            p
+        };
+        let p_a = make_rollout("a", "t-assigned", json!({}));
+        let p_s = make_rollout("s", "t-state", json!({}));
+        let p_c = make_rollout("c", "t-child", json!({"parent_thread_id": "t-assigned"}));
+        let p_g = make_rollout(
+            "g",
+            "t-grand",
+            json!({
+                "source": {"subagent": {"thread_spawn": {"parent_thread_id": "t-child"}}}
+            }),
+        );
+        let p_f = make_rollout("f", "t-fork", json!({"forked_from_id": "t-state"}));
+        let p_u = make_rollout("u", "t-unassigned", json!({}));
+
+        let conn = Connection::open(home.join("state_5.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT);
+             INSERT INTO projects VALUES ('pdb', 'DbProj');
+             CREATE TABLE threads (
+                id TEXT PRIMARY KEY, name TEXT, project_id TEXT, cwd TEXT,
+                model_provider TEXT, model TEXT, rollout_path TEXT, thread_source TEXT
+             );",
+        )
+        .unwrap();
+        let add_row = |tid: &str, pid: Option<&str>, src: Option<&str>, p: &std::path::Path| {
+            conn.execute(
+                "INSERT INTO threads VALUES (?1, ?1, ?2, ?3, 'openai', 'm', ?4, ?5)",
+                rusqlite::params![tid, pid, cwd.to_string_lossy(), p.to_string_lossy(), src],
+            )
+            .unwrap();
+        };
+        add_row("t-assigned", Some("pdb"), None, &p_a);
+        add_row("t-state", Some("pdb"), None, &p_s);
+        add_row("t-child", None, Some("subagent"), &p_c);
+        add_row("t-grand", None, Some("subagent"), &p_g);
+        add_row("t-fork", None, None, &p_f);
+        add_row("t-unassigned", None, None, &p_u);
+        drop(conn);
+
+        let tasks = list_tasks(
+            home,
+            None,
+            &TaskFilter {
+                include_guardian_review: true,
+                ..Default::default()
+            },
+        );
+        let find = |id: &str| tasks.iter().find(|t| t.thread_id == id).unwrap();
+
+        // assignment 优先于 state_db project_id。
+        assert_eq!(find("t-assigned").project.as_deref(), Some("AssignedProj"));
+        assert_eq!(
+            find("t-assigned").project_source.as_deref(),
+            Some("assignment")
+        );
+
+        assert_eq!(find("t-state").project.as_deref(), Some("DbProj"));
+        assert_eq!(find("t-state").project_source.as_deref(), Some("state_db"));
+
+        assert_eq!(find("t-child").project_source.as_deref(), Some("parent"));
+        assert_eq!(find("t-child").project.as_deref(), Some("AssignedProj"));
+        assert_eq!(
+            find("t-child").parent_thread_id.as_deref(),
+            Some("t-assigned")
+        );
+
+        assert_eq!(find("t-grand").project_source.as_deref(), Some("parent"));
+        assert_eq!(find("t-grand").project.as_deref(), Some("AssignedProj"));
+        assert_eq!(find("t-grand").parent_thread_id.as_deref(), Some("t-child"));
+
+        assert_eq!(find("t-fork").project.as_deref(), Some("DbProj"));
+        assert_eq!(find("t-fork").project_source.as_deref(), Some("parent"));
+        assert_eq!(find("t-fork").parent_thread_id.as_deref(), Some("t-state"));
+
+        assert_eq!(find("t-unassigned").project, None);
+        assert_eq!(find("t-unassigned").project_source, None);
+        assert_eq!(find("t-unassigned").parent_thread_id, None);
     }
 }

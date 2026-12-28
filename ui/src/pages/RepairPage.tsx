@@ -1,9 +1,16 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import ChangeProviderModal from "../components/ChangeProviderModal";
+import CwdRepairDialog from "../components/CwdRepairDialog";
+import ImageSlimSelectionDialog from "../components/ImageSlimSelectionDialog";
+import ProjectGroup, { UNASSIGNED_PROJECT } from "../components/ProjectGroups";
+import SubagentValidationDialog from "../components/SubagentValidationDialog";
+import { groupByProject, timestampToMs } from "../projectGrouping";
 import TaskDetailDrawer from "../components/TaskDetailDrawer";
 import {
   selectableTaskIds,
+  canApproveValidationReport,
+  type AutoQueueItem,
   type AutoQueueState,
   type BatchItemOutcome,
   type CleanupPolicy,
@@ -13,6 +20,7 @@ import {
   type MigrationPreview,
   type PreviewState,
   type ProviderChangeReport,
+  type SubagentValidationReport,
   type RegisteredProvider,
   type RepairProgress,
   type TaskDetail,
@@ -20,6 +28,7 @@ import {
   type UnifiedTask,
 } from "../types";
 import { shortThreadId } from "./RepairLogPage";
+import { taskSeverity } from "../repairSeverity";
 
 function formatMb(bytes: number): string {
   if (bytes <= 0) return "0 MB";
@@ -50,7 +59,7 @@ function formatRelativeTime(ts: number | null): string {
 
 type BackupModeChoice = "keep" | "older" | "all";
 type TaskViewTab = "active" | "archived" | "all";
-type TaskStatusFilter = "all" | "healthy" | "needs_repair" | "complex" | "has_images";
+type TaskStatusFilter = "all" | "healthy" | "needs_repair" | "complex" | "has_images" | "cwd_missing";
 
 interface UnifiedListRow {
   threadId: string;
@@ -58,6 +67,9 @@ interface UnifiedListRow {
   project: string | null;
   modelProvider: string | null;
   model: string | null;
+  projectSource: import("../types").ProjectSource | null;
+  parentThreadId: string | null;
+  cwdExists: boolean | null;
   shardFormat: string | null;
   totalBytes: number | null;
   updatedAt: number | null;
@@ -65,6 +77,7 @@ interface UnifiedListRow {
   hasComplexCheckpoint: boolean;
   isParentOfOthers: boolean;
   providerMismatch: string | null;
+  providerIssueKind: "missing" | "unavailable" | null;
   modelMismatch: string | null;
   staleRootsCount: number;
   lineageBreaksCount: number;
@@ -245,11 +258,41 @@ function AutoRepairSection({
   const queue = state?.queue ?? null;
   const pending = queue?.items.filter((i) => i.status === "pending") ?? [];
   const pendingMigrations = pending.filter((item) => item.migrationFrom).length;
+  const executablePending = pending.filter((item) => !item.requiresValidation);
+  const validationPending = pending.length - executablePending.length;
   const codexRunning = state?.codex_running ?? false;
   const executing = state?.executing ?? false;
   const [expandedOverride, setExpandedOverride] = useState<boolean | null>(null);
   const expanded = expandedOverride ?? pending.length <= 5;
   const setExpanded = (v: boolean) => setExpandedOverride(v);
+  const [approvingId, setApprovingId] = useState<string | null>(null);
+  const [approveError, setApproveError] = useState<string | null>(null);
+  const [validationReports, setValidationReports] = useState<Record<string, SubagentValidationReport>>({});
+  const [validationItemId, setValidationItemId] = useState<string | null>(null);
+
+  const targetOf = (item: AutoQueueItem) => ({
+    threadId: item.threadId,
+    targetProvider: item.targetProvider ?? queue?.targetProvider ?? null,
+    targetModel: item.targetModel ?? queue?.targetModel ?? null,
+  });
+
+  const approveValidatedItem = async (item: AutoQueueItem) => {
+    if (approvingId) return;
+    if (!canApproveValidationReport(targetOf(item), validationReports[item.threadId])) return;
+    setApprovingId(item.threadId);
+    setApproveError(null);
+    try {
+      await invoke<{ approved: number }>("approve_subagent_migration", { threadIds: [item.threadId] });
+    } catch (e) {
+      setApproveError(`副本验收放行失败：${e}`);
+    } finally {
+      setApprovingId(null);
+    }
+  };
+  const activeValidationItem = validationItemId
+    ? (pending.find((item) => item.threadId === validationItemId) ?? null)
+    : null;
+
   return (
     <div className="card">
       <div className="card-title repair-queue-title">
@@ -281,7 +324,11 @@ function AutoRepairSection({
             <p className="hint">迁移前会备份。迁移后继续对话时，任务历史会发送给 {queue?.targetProvider || "目标提供商"}。</p>
           )}
           {expanded &&
-            pending.map((item) => (
+            pending.map((item) => {
+              const target = targetOf(item);
+              const itemReport = validationReports[item.threadId];
+              const canApprove = canApproveValidationReport(target, itemReport);
+              return (
               <div className="repair-file" key={item.threadId}>
                 <div className="repair-file-path">
                   {item.project ? `${item.project} › ` : ""}
@@ -289,35 +336,91 @@ function AutoRepairSection({
                 </div>
                 <div className="repair-file-meta">
                   <span className="pill queue-provider-pill">
-                    {item.migrationFrom || item.targetProvider || queue?.targetProvider || "未记录"}
+                    {item.migrationFrom || target.targetProvider || "未记录"}
                   </span>{" "}
-                  {item.migrationFrom
-                    ? `更改提供商：${item.migrationFrom} → ${item.targetProvider || queue?.targetProvider || "目标提供商"}`
+                  {item.targetCwd && item.kinds?.cwd
+                    ? `修复工作目录：${item.targetCwd}`
+                    : item.migrationFrom
+                    ? `更改提供商：${item.migrationFrom} → ${target.targetProvider || "目标提供商"}`
                     : item.targetProvider && item.targetModel && item.kinds?.model
                       ? `更改模型：${item.targetProvider} / ${item.targetModel}`
                       : item.kinds?.images && !item.kinds?.model && !item.kinds?.roots && !item.kinds?.lineage
                         ? "图片瘦身"
                         : "待执行"}
+                  {item.requiresValidation && <span className="status-queue">待副本验收</span>}
+                  {item.requiresValidation && (
+                    <button
+                      type="button"
+                      className="link-btn"
+                      aria-label={itemReport
+                        ? `查看验收报告 ${item.threadId}`
+                        : `副本验收 ${item.threadId}`}
+                      disabled={executing}
+                      onClick={() => setValidationItemId(item.threadId)}
+                    >
+                      {itemReport ? "查看验收报告" : "副本验收"}
+                    </button>
+                  )}
+                  {item.requiresValidation && (
+                    <button
+                      type="button"
+                      className="link-btn"
+                      disabled={executing || approvingId !== null || !canApprove}
+                      title={canApprove
+                        ? "确认副本验收报告通过且原任务未变化，允许该单项执行"
+                        : "请先完成副本验收并查看通过报告"}
+                      onClick={() => void approveValidatedItem(item)}
+                    >
+                      {approvingId === item.threadId
+                        ? "放行中…"
+                        : canApprove ? "确认验收结果并允许执行" : "允许执行"}
+                    </button>
+                  )}
                   <button className="link-btn" disabled={executing} onClick={() => onCancel(item.threadId)}>
                     取消
                   </button>
                 </div>
               </div>
-            ))}
+              );
+            })}
         </div>
       )}
       {pending.length === 0 && <p className="hint">当前没有排队任务。</p>}
+      {validationPending > 0 && (
+        <p className="hint">子代理入队时的风险勾选不等于副本验收；请先在隔离副本验证续跑通过，再逐项点击放行。放行仅解除阻塞；multi-agent v2 子代理受 app-server 直发输入限制，最终以「修复记录」中的实际执行结果为准。</p>
+      )}
+      {approveError && <div className="msg err" role="alert">{approveError}</div>}
       {error && <div className="msg err">{error}</div>}
+      {activeValidationItem && (
+        <SubagentValidationDialog
+          threadId={activeValidationItem.threadId}
+          title={activeValidationItem.title}
+          targetProvider={targetOf(activeValidationItem).targetProvider ?? ""}
+          targetModel={targetOf(activeValidationItem).targetModel ?? ""}
+          initialReport={validationReports[activeValidationItem.threadId] ?? null}
+          onReport={(report) => {
+            const id = activeValidationItem.threadId;
+            setValidationReports((prev) => {
+              const next = { ...prev };
+              if (report) next[id] = report;
+              else delete next[id];
+              return next;
+            });
+          }}
+          onClose={() => setValidationItemId(null)}
+        />
+      )}
       {pending.length > 0 && (
         <div className="repair-row">
+          {validationPending > 0 && <span className="hint">另有 {validationPending} 个子代理任务待副本验收，暂不会执行</span>}
           <button
             className="primary"
-            disabled={codexRunning || executing || previewing || state?.recovery_required}
+            disabled={codexRunning || executing || previewing || state?.recovery_required || executablePending.length === 0}
             onClick={onExecute}
           >
             {executing ? "执行中…" : pendingMigrations > 0
-              ? `执行队列 (${pending.length})`
-              : `立即修复 (${pending.length})`}
+              ? `执行队列 (${executablePending.length})`
+              : `立即修复 (${executablePending.length})`}
           </button>
           {codexRunning && !state?.recovery_required && <span className="hint">Codex 正在运行，退出后自动执行</span>}
         </div>
@@ -441,7 +544,7 @@ export default function RepairPage({
   defaultModel,
   onScan,
   onRepairSelected,
-  onEnqueueImageSlim,
+  onRefreshQueue,
   repairUnavailable,
   scanning,
   repairProgress,
@@ -463,7 +566,7 @@ export default function RepairPage({
   input: string;
   setInput: (v: string) => void;
   preview: PreviewState;
-  onPreview: () => void;
+  onPreview: (targetInput?: string) => void | Promise<void>;
   onClosePreview: () => void;
   tasks: UnifiedTask[] | null;
   selectableIds: ReadonlySet<string>;
@@ -471,9 +574,9 @@ export default function RepairPage({
   error: string | null;
   scannedAt: string | null;
   defaultModel: string | null;
-  onScan: (single: boolean, includeArchived: boolean) => Promise<UnifiedTask[] | null>;
+  onScan: (single: boolean, includeArchived?: boolean, targetInput?: string) => Promise<UnifiedTask[] | null>;
   onRepairSelected: (threadIds: string[]) => Promise<boolean>;
-  onEnqueueImageSlim: (threadIds: string[]) => Promise<ProviderChangeReport | null>;
+  onRefreshQueue?: () => void;
   repairUnavailable: boolean;
   scanning: boolean;
   repairProgress: RepairProgress | null;
@@ -509,7 +612,8 @@ export default function RepairPage({
   const [actionBusy, setActionBusy] = useState(false);
   const [batchMessage, setBatchMessage] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [deleteTargetIds, setDeleteTargetIds] = useState<string[] | null>(null);
-  const [imageSlimConfirmIds, setImageSlimConfirmIds] = useState<string[] | null>(null);
+  const [cwdRepairIds, setCwdRepairIds] = useState<string[] | null>(null);
+  const [imagePreviewId, setImagePreviewId] = useState<string | null>(null);
   const [backupBeforeDelete, setBackupBeforeDelete] = useState(false);
   const [showQueuePanel, setShowQueuePanel] = useState(true);
   const [showBackupPanel, setShowBackupPanel] = useState(false);
@@ -557,13 +661,18 @@ export default function RepairPage({
   }, [loadInventory]);
 
   const handleScan = useCallback(
-    async (single: boolean) => {
-      const scanned = await onScan(single, viewTab !== "active");
+    async (single: boolean, targetInput?: string) => {
+      const explicitTarget = (targetInput ?? input).trim();
+      if (single && !explicitTarget) {
+        setBatchMessage({ kind: "err", text: "请先输入任务 ID 或深链，再进行单任务诊断" });
+        return;
+      }
+      const scanned = await onScan(single, viewTab !== "active", single ? explicitTarget : undefined);
       if (scanned) {
         setSelectedIds([...selectableTaskIds(scanned, autoQueue)]);
       }
     },
-    [onScan, viewTab, autoQueue],
+    [onScan, viewTab, autoQueue, input],
   );
 
   const openDetail = useCallback(async (threadId: string) => {
@@ -611,7 +720,8 @@ export default function RepairPage({
       setDetailError(null);
       setChangeProviderIds(null);
       setDeleteTargetIds(null);
-      setImageSlimConfirmIds(null);
+      setImagePreviewId(null);
+      setCwdRepairIds(null);
       setBatchMessage(null);
       setSelectedIds([]);
     }
@@ -711,6 +821,9 @@ export default function RepairPage({
       project: inv.project ?? diag?.project ?? null,
       modelProvider: inv.modelProvider,
       model: inv.model,
+      projectSource: inv.projectSource ?? diag?.projectSource ?? null,
+      parentThreadId: inv.parentThreadId ?? diag?.parentThreadId ?? null,
+      cwdExists: inv.cwdExists ?? diag?.cwdExists ?? null,
       shardFormat: inv.shardFormat,
       totalBytes: inv.totalBytes,
       updatedAt: inv.updatedAt,
@@ -718,6 +831,7 @@ export default function RepairPage({
       hasComplexCheckpoint: inv.hasComplexCheckpoint,
       isParentOfOthers: inv.isParentOfOthers,
       providerMismatch: diag?.providerMismatch ?? inv.providerMismatch,
+      providerIssueKind: diag?.providerIssueKind ?? inv.providerIssueKind ?? null,
       modelMismatch: diag?.modelMismatch ?? inv.modelMismatch,
       staleRootsCount: diag ? diag.staleRoots.length : inv.staleRootsCount,
       lineageBreaksCount: diag ? diag.lineageBreaks.length : inv.lineageBreaksCount,
@@ -736,6 +850,9 @@ export default function RepairPage({
       project: diag.project ?? null,
       modelProvider: null,
       model: null,
+      projectSource: diag.projectSource ?? null,
+      parentThreadId: diag.parentThreadId ?? null,
+      cwdExists: diag.cwdExists ?? null,
       shardFormat: null,
       totalBytes: null,
       updatedAt: null,
@@ -743,6 +860,7 @@ export default function RepairPage({
       hasComplexCheckpoint: false,
       isParentOfOthers: false,
       providerMismatch: diag.providerMismatch ?? null,
+      providerIssueKind: diag.providerIssueKind ?? null,
       modelMismatch: diag.modelMismatch ?? null,
       staleRootsCount: diag.staleRoots.length,
       lineageBreaksCount: diag.lineageBreaks.length,
@@ -770,6 +888,7 @@ export default function RepairPage({
     if (statusFilter === "needs_repair" && !rowHasIssue(r)) return false;
     if (statusFilter === "complex" && !r.hasComplexCheckpoint) return false;
     if (statusFilter === "has_images" && r.oversizedImages === 0) return false;
+    if (statusFilter === "cwd_missing" && r.cwdExists !== false) return false;
     const q = searchQuery.trim().toLowerCase();
     if (q) {
       const hay = [r.threadId, r.title, r.project, r.inv?.cwd, r.model, r.modelProvider]
@@ -781,16 +900,14 @@ export default function RepairPage({
     return true;
   });
 
-  const groups: { project: string; rows: UnifiedListRow[] }[] = [];
-  for (const r of filteredRows) {
-    const key = r.project ?? "（无项目）";
-    const found = groups.find((g) => g.project === key);
-    if (found) found.rows.push(r);
-    else groups.push({ project: key, rows: [r] });
-  }
+  const groups = groupByProject(
+    filteredRows,
+    (r) => r.project,
+    (r) => timestampToMs(r.updatedAt),
+  ).map((bucket) => ({ project: bucket.name, rows: bucket.rows }));
 
   const visibleCheckableIds = filteredRows
-    .filter((r) => !queuedIds.has(r.threadId) && (selectableIds.has(r.threadId) || r.fromInventory))
+    .filter((r) => r.fromInventory || (!queuedIds.has(r.threadId) && selectableIds.has(r.threadId)))
     .map((r) => r.threadId);
   const visibleCheckableIdSet = new Set(visibleCheckableIds);
   const visibleCheckableKey = visibleCheckableIds.join("\n");
@@ -835,8 +952,21 @@ export default function RepairPage({
     .map((r) => r.threadId);
   const visibleSelectedRepairIds = visibleRepairableIds.filter((id) => effectiveSelectedSet.has(id));
   const manageSelectedIds = filteredRows
-    .filter((r) => r.fromInventory && !queuedIds.has(r.threadId) && effectiveSelectedSet.has(r.threadId))
+    .filter((r) => r.fromInventory && effectiveSelectedSet.has(r.threadId))
     .map((r) => r.threadId);
+  const changeProviderSelectedIds = manageSelectedIds.filter((id) => !queuedIds.has(id));
+  const isCwdRepairableRow = (row: UnifiedListRow) =>
+    row.fromInventory && !row.archived && row.cwdExists === false && row.inv?.source !== "guardian_review";
+  const cwdRepairSelectedIds = manageSelectedIds.filter((id) => {
+    if (queuedIds.has(id)) return false;
+    const row = filteredRows.find((r) => r.threadId === id);
+    return row ? isCwdRepairableRow(row) : false;
+  });
+  const cwdRepairEligible =
+    cwdRepairSelectedIds.length > 0 && cwdRepairSelectedIds.length === manageSelectedIds.length;
+  const imagePreviewTask = imagePreviewId
+    ? ((inventory ?? []).find((t) => t.threadId === imagePreviewId) ?? null)
+    : null;
   const imageSlimSelectedIds = filteredRows
     .filter(
       (r) =>
@@ -847,6 +977,9 @@ export default function RepairPage({
     )
     .map((r) => r.threadId);
   const anyCheckedCount = visibleCheckableIds.filter((id) => effectiveSelectedSet.has(id)).length;
+  const selectedQueuedCount = visibleCheckableIds.filter(
+    (id) => effectiveSelectedSet.has(id) && queuedIds.has(id),
+  ).length;
   const visibleSelectableCount = visibleRepairableIds.length;
   const visibleSelectedRepairCount = visibleSelectedRepairIds.length;
   const isAllVisuallyChecked =
@@ -860,6 +993,10 @@ export default function RepairPage({
   }, [isIndeterminate]);
 
   const deleteTargets = (inventory ?? []).filter((t) => deleteTargetIds?.includes(t.threadId));
+  const deleteQueuedCount = deleteTargets.filter((t) => queuedIds.has(t.threadId)).length;
+  const cwdRepairTargets = (inventory ?? []).filter(
+    (t) => cwdRepairIds?.includes(t.threadId) && t.cwdExists === false && !t.archived && t.source !== "guardian_review",
+  );
   const changeProviderTargets = (inventory ?? []).filter((t) => changeProviderIds?.includes(t.threadId));
   const previewing = preview === "loading";
   const codexDisabledTitle = codexRunning ? "Codex 运行中，请先完全退出 Codex" : undefined;
@@ -1048,6 +1185,7 @@ export default function RepairPage({
             <option value="needs_repair">有待修复项</option>
             <option value="has_images">可瘦身图片</option>
             <option value="complex">复杂检查点</option>
+            <option value="cwd_missing">工作目录失效</option>
           </select>
         </div>
 
@@ -1068,7 +1206,7 @@ export default function RepairPage({
           <button
             className="secondary-subtle"
             disabled={busy || previewing || autoQueue?.executing || !!repairProgress || !input.trim()}
-            onClick={onPreview}
+            onClick={() => void onPreview(input.trim())}
             aria-haspopup="dialog"
           >
             {previewing ? "预检中…" : "迁移预检"}
@@ -1078,11 +1216,8 @@ export default function RepairPage({
         {(tasks !== null || scannedAt) && (
           <div className="hint">
             {scannedAt ? `上次深度诊断 ${scannedAt} · ` : ""}
-            {tasks && tasks.length === 0
-              ? "未发现待修复问题"
-              : tasks
-                ? `诊断出 ${tasks.length} 个存在待修复项的任务（已合并至下方列表）`
-                : ""}
+            当前筛选：独立可修复 {visibleRepairableIds.length} 项 · 需更改提供商{" "}
+            {filteredRows.filter((r) => r.providerMismatch != null && !r.archived).length} 项
             {defaultModel ? ` · 默认目标模型 ${defaultModel}` : ""}
           </div>
         )}
@@ -1104,16 +1239,26 @@ export default function RepairPage({
                 {anyCheckedCount > 0
                   ? `已选 ${anyCheckedCount} / ${visibleCheckableIds.length}`
                   : `全选 (${visibleCheckableIds.length})`}
-                {visibleSelectableCount > 0 ? ` · 可修复 ${visibleSelectableCount}` : ""}
+                {selectedQueuedCount > 0 ? ` · 其中排队 ${selectedQueuedCount}` : ""}
+                {visibleSelectableCount > 0 ? ` · 可独立修复 ${visibleSelectableCount}` : ""}
               </span>
             </label>
             <div className="tc-batch-actions">
               <button
-                disabled={actionBusy || manageSelectedIds.length === 0}
-                title={manageSelectedIds.length === 0 ? "请先勾选任务" : "将所选任务切换至 Codex 已登记的提供商"}
-                onClick={() => setChangeProviderIds(manageSelectedIds)}
+                disabled={actionBusy || changeProviderSelectedIds.length === 0}
+                title={
+                  changeProviderSelectedIds.length > 0
+                    ? "将所选非排队任务切换至 Codex 已登记的提供商"
+                    : manageSelectedIds.length > 0
+                      ? "排队中的任务不可重复更改提供商，请先从队列取消"
+                      : "请先勾选任务"
+                }
+                onClick={() => {
+                  if (changeProviderSelectedIds.length === 0) return;
+                  setChangeProviderIds(changeProviderSelectedIds);
+                }}
               >
-                更改提供商 ({manageSelectedIds.length})
+                更改提供商 ({changeProviderSelectedIds.length})
               </button>
               <button
                 className={visibleSelectedRepairCount > 0 ? "primary" : "secondary-subtle"}
@@ -1132,17 +1277,32 @@ export default function RepairPage({
                   : `修复所选 (${visibleSelectedRepairCount})`}
               </button>
               <button
-                disabled={repairUnavailable || imageSlimSelectedIds.length === 0}
+                disabled={imageSlimSelectedIds.length !== 1 || manageSelectedIds.length !== 1}
                 title={
-                  imageSlimSelectedIds.length === 0
-                    ? "请先勾选含可瘦身明文大图（> 64 KB 且超出保留 5 张）的未归档任务"
-                    : "显式将所选任务中的旧工具大图永久替换为占位文本"
+                  imageSlimSelectedIds.length === 1 && manageSelectedIds.length === 1
+                    ? "预览并逐张选择要瘦身的图片（仅入队不立即执行）"
+                    : "图片瘦身需逐任务预览，请每次只选择 1 个任务"
                 }
                 aria-haspopup="dialog"
-                onClick={() => setImageSlimConfirmIds(imageSlimSelectedIds)}
+                onClick={() => {
+                  if (imageSlimSelectedIds.length !== 1 || manageSelectedIds.length !== 1) return;
+                  setImagePreviewId(imageSlimSelectedIds[0]);
+                }}
               >
-                图片瘦身 ({imageSlimSelectedIds.length})
+                图片瘦身预览
               </button>
+              {(statusFilter === "cwd_missing" || cwdRepairSelectedIds.length > 0) && (
+                <button
+                  disabled={actionBusy || !cwdRepairEligible}
+                  title={cwdRepairEligible ? "仅为工作目录已失效的任务指定一个新目录" : "只能选择工作目录失效的任务，不能与普通任务混合选择"}
+                  onClick={() => {
+                    if (!cwdRepairEligible) return;
+                    setCwdRepairIds(cwdRepairSelectedIds);
+                  }}
+                >
+                  修复工作目录 ({cwdRepairSelectedIds.length})
+                </button>
+              )}
               <button
                 disabled={actionBusy || codexRunning || manageSelectedIds.length === 0}
                 title={mgmtDisabledTitle}
@@ -1175,113 +1335,113 @@ export default function RepairPage({
           <div className="tc-groups">
             {groups.map((g) => {
               const collapsed = Boolean(collapsedGroups[g.project]);
-              const groupIssueCount = g.rows.filter(rowHasIssue).length;
-              const checkableInGroup = g.rows.filter((r) => visibleCheckableIdSet.has(r.threadId));
-              const allInGroup =
-                checkableInGroup.length > 0 && checkableInGroup.every(isRowChecked);
               return (
-                <div className="tc-group" key={g.project}>
-                  <div className="tc-group-head">
-                    <span className="tc-check-slot">
-                      <input
-                        type="checkbox"
-                        aria-label={`全选项目 ${g.project}`}
-                        checked={allInGroup}
-                        disabled={checkableInGroup.length === 0}
-                        onChange={() => toggleGroup(g.rows)}
-                      />
-                    </span>
-                    <button
-                      className="tc-group-toggle"
-                      onClick={() =>
-                        setCollapsedGroups((prev) => ({ ...prev, [g.project]: !collapsed }))
-                      }
-                    >
-                      <span>{collapsed ? "▸" : "▾"}</span>
-                      <strong>{g.project}</strong>
-                    </button>
-                    <span className="hint">
-                      {g.rows.length} 个任务
-                      {groupIssueCount > 0 ? ` · ${groupIssueCount} 个待修复项` : ""}
-                    </span>
-                  </div>
-                  {!collapsed && (
-                    <div className="tc-group-rows">
-                      {g.rows.map((r) => {
-                        const queued = queuedIds.has(r.threadId);
-                        const canCheck = visibleCheckableIdSet.has(r.threadId);
-                        const checkboxDisabled = busy || !canCheck;
-                        return (
-                          <div className="tc-row" key={r.threadId}>
-                            <span className="tc-check-slot">
-                              {!queued && (
-                                <input
-                                  type="checkbox"
-                                  aria-label={r.title ?? shortThreadId(r.threadId)}
-                                  checked={isRowChecked(r)}
-                                  disabled={checkboxDisabled}
-                                  onChange={() => toggleRow(r)}
-                                />
-                              )}
-                            </span>
-                            <div
-                              className="tc-row-main"
-                              onClick={() => {
-                                if (r.fromInventory) void openDetail(r.threadId);
-                              }}
-                            >
-                              <div className="tc-row-title-line">
-                                <span className="repair-task-name">{r.title ?? shortThreadId(r.threadId)}</span>
-                                <span className="pill">{r.modelProvider || r.providerMismatch || "未记录"}</span>
-                                {r.model && <code className="tc-model">{r.model}</code>}
-                              </div>
-                              <div className="tc-row-meta">
-                                {r.shardFormat && <span>{r.shardFormat}</span>}
-                                {r.totalBytes != null && <span>{formatSize(r.totalBytes)}</span>}
-                                {r.updatedAt != null && <span>{formatRelativeTime(r.updatedAt)}</span>}
-                                {r.archived && <span className="chip">已归档（只读）</span>}
-                                {r.providerMismatch == null && r.modelMismatch != null && (
-                                  <span className="chip">模型不匹配</span>
-                                )}
-                                {r.staleRootsCount > 0 && <span className="chip">目录失效</span>}
-                                {r.lineageBreaksCount > 0 && (
-                                  <span className="chip">血缘断链 ×{r.lineageBreaksCount}</span>
-                                )}
-                                {r.oversizedImages > 0 && (
-                                  <span className="chip">图片瘦身 ×{r.oversizedImages}</span>
-                                )}
-                                {r.hasComplexCheckpoint && (
-                                  <span className="chip warn-chip">复杂检查点</span>
-                                )}
-                                {r.isParentOfOthers && (
-                                  <span className="chip warn-chip">被其他任务引用</span>
-                                )}
-                                {queued && <span className="status-queue">已排队 · 退出后自动执行</span>}
-                              </div>
-                            </div>
-                            <div className="tc-row-actions">
-                              {r.fromInventory && (
-                                <button className="usage-mini-btn" onClick={() => void openDetail(r.threadId)}>
-                                  详情
-                                </button>
-                              )}
-                              <button
-                                className="usage-mini-btn secondary-subtle"
-                                disabled={busy || previewing}
-                                onClick={() => {
-                                  setInput(r.threadId);
-                                  void handleScan(true);
-                                }}
-                              >
-                                诊断
-                              </button>
-                            </div>
+                <ProjectGroup
+                  key={g.project}
+                  name={g.project}
+                  rows={g.rows}
+                  getRowId={(r) => r.threadId}
+                  selectedIds={effectiveSelectedSet}
+                  checkableIds={visibleCheckableIdSet}
+                  onToggleGroup={toggleGroup}
+                  collapsed={collapsed}
+                  onToggleCollapsed={() => setCollapsedGroups((prev) => ({ ...prev, [g.project]: !collapsed }))}
+                  issueCount={g.rows.filter(rowHasIssue).length}
+                  renderRow={(r) => {
+                    const queued = queuedIds.has(r.threadId);
+                    const severity = taskSeverity(r);
+                    const canCheck = visibleCheckableIdSet.has(r.threadId);
+                    const checkboxDisabled = busy || !canCheck;
+                    return (
+                      <div
+                        className={severity ? `tc-row tc-row-${severity}` : "tc-row"}
+                        key={r.threadId}
+                      >
+                        <span className="tc-check-slot">
+                          {(r.fromInventory || !queued) && (
+                            <input
+                              type="checkbox"
+                              aria-label={r.title ?? shortThreadId(r.threadId)}
+                              checked={isRowChecked(r)}
+                              disabled={checkboxDisabled}
+                              onChange={() => toggleRow(r)}
+                            />
+                          )}
+                        </span>
+                        <div
+                          className="tc-row-main"
+                          onClick={() => {
+                            if (r.fromInventory) void openDetail(r.threadId);
+                          }}
+                        >
+                          <div className="tc-row-title-line">
+                            <span className="repair-task-name">{r.title ?? shortThreadId(r.threadId)}</span>
+                            <span className="pill">{r.modelProvider || r.providerMismatch || "未记录"}</span>
+                            {r.model && <code className="tc-model">{r.model}</code>}
                           </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
+                          <div className="tc-row-meta">
+                            {r.shardFormat && <span>{r.shardFormat}</span>}
+                            {r.totalBytes != null && <span>{formatSize(r.totalBytes)}</span>}
+                            {r.updatedAt != null && <span>{formatRelativeTime(r.updatedAt)}</span>}
+                            {r.archived && <span className="chip">已归档（只读）</span>}
+                            {r.providerMismatch != null && (
+                              <span className="chip error-chip">
+                                {r.providerIssueKind === "missing" ? "提供商不存在" : "提供商失效"}
+                              </span>
+                            )}
+                            {r.providerMismatch == null && r.modelMismatch != null && (
+                              <span className="chip error-chip">模型失效</span>
+                            )}
+                            {r.lineageBreaksCount > 0 && (
+                              <span className="chip error-chip">血缘断链 ×{r.lineageBreaksCount}</span>
+                            )}
+                            {r.cwdExists === false && <span className="chip error-chip">工作目录不存在</span>}
+                            {r.staleRootsCount > 0 && <span className="chip warn-chip">目录失效</span>}
+                            {r.oversizedImages > 0 && (
+                              <span className="chip warn-chip">图片瘦身 ×{r.oversizedImages}</span>
+                            )}
+                            {r.hasComplexCheckpoint && <span className="chip warn-chip">复杂检查点</span>}
+                            {r.isParentOfOthers && <span className="chip warn-chip">被其他任务引用</span>}
+                            {r.inv?.source === "subagent" && (
+                              <span className="chip warn-chip">子代理 / fork</span>
+                            )}
+                            {r.projectSource === "parent" && (
+                              <span className="project-inheritance-pill">项目名继承自父任务</span>
+                            )}
+                            {queued && <span className="status-queue">已排队 · 退出后自动执行</span>}
+                          </div>
+                        </div>
+                        <div className="tc-row-actions">
+                          {r.fromInventory && (
+                            <button className="usage-mini-btn" onClick={() => void openDetail(r.threadId)}>
+                              详情
+                            </button>
+                          )}
+                          <button
+                            className="usage-mini-btn secondary-subtle"
+                            aria-label={`诊断任务 ${r.threadId}`}
+                            disabled={busy || previewing}
+                            onClick={() => {
+                              setInput(r.threadId);
+                              void handleScan(true, r.threadId);
+                            }}
+                          >
+                            诊断
+                          </button>
+                          {r.fromInventory && !r.archived && (r.oversizedImages > 0 || r.shardFormat?.endsWith(".zst")) && (
+                            <button
+                              className="usage-mini-btn secondary-subtle"
+                              aria-label={`图片瘦身预览 ${r.threadId}`}
+                              onClick={() => setImagePreviewId(r.threadId)}
+                            >
+                              图片瘦身
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  }}
+                />
               );
             })}
           </div>
@@ -1299,39 +1459,28 @@ export default function RepairPage({
         </MigrationDialog>
       )}
 
-      {imageSlimConfirmIds && imageSlimConfirmIds.length > 0 && (
-        <MigrationDialog
-          title="确认历史图片瘦身"
-          titleId="image-slim-confirm-title"
-          onClose={() => setImageSlimConfirmIds(null)}
-        >
-          <p>
-            将对所选 <strong>{imageSlimConfirmIds.length}</strong> 个任务永久替换历史中
-            <code> &gt; 64 KB </code> 的旧工具图片（保留最近 5 张不动）。
-          </p>
-          <p className="hint">
-            改写前会创建带时间戳备份、联动回填子分片血缘偏移并重置分页历史投影。
-            {codexRunning ? " Codex 正在运行，提交后将排队并在完全退出后执行。" : " 确认后立即执行。"}
-          </p>
-          <div className="dialog-actions">
-            <button onClick={() => setImageSlimConfirmIds(null)}>取消</button>
-            <button
-              className="primary"
-              disabled={repairUnavailable}
-              onClick={async () => {
-                const ids = [...imageSlimConfirmIds];
-                setImageSlimConfirmIds(null);
-                const report = await onEnqueueImageSlim(ids);
-                if (report && report.enqueued > 0) {
-                  setSelectedIds((prev) => prev.filter((id) => !ids.includes(id)));
-                  setShowQueuePanel(true);
-                }
-              }}
-            >
-              {codexRunning ? "确认并排队瘦身" : "确认瘦身"}
-            </button>
-          </div>
-        </MigrationDialog>
+      {imagePreviewId && (
+        <ImageSlimSelectionDialog
+          threadId={imagePreviewId}
+          title={imagePreviewTask?.title}
+          shardFormat={imagePreviewTask?.shardFormat}
+          onClose={() => setImagePreviewId(null)}
+          onDone={(report) => {
+            const id = imagePreviewId;
+            setImagePreviewId(null);
+            onProviderChangeReport?.(report);
+            onRefreshQueue?.();
+            setShowQueuePanel(true);
+            setSelectedIds((prev) => prev.filter((item) => item !== id));
+            if (report.enqueued > 0) {
+              setBatchMessage({
+                kind: "ok",
+                text: `已加入图片瘦身队列 ${report.enqueued} 项（仅入队未执行，需 Codex 完全退出后处理，可在队列取消）。`,
+              });
+            }
+            void loadInventory();
+          }}
+        />
       )}
 
       {deleteTargetIds && deleteTargets.length > 0 && (
@@ -1346,7 +1495,7 @@ export default function RepairPage({
               <div className="tc-delete-item" key={t.threadId}>
                 <div>
                   <strong>{t.title ?? shortThreadId(t.threadId)}</strong>
-                  <span className="hint"> · {t.project ?? "（无项目）"} · {t.shardCount} 分片 · {formatSize(t.totalBytes)}</span>
+                  <span className="hint"> · {t.project ?? UNASSIGNED_PROJECT} · {t.shardCount} 分片 · {formatSize(t.totalBytes)}</span>
                 </div>
                 {t.isParentOfOthers && (
                   <span className="chip warn-chip">被其他任务引用</span>
@@ -1363,6 +1512,11 @@ export default function RepairPage({
             />
             <span>删前备份分片到 deleted-backups/（逐文件校验 SHA-256，备份失败将中止删除）</span>
           </label>
+          {deleteQueuedCount > 0 && (
+            <p className="msg status-queue" role="note">
+              其中 {deleteQueuedCount} 个任务仍在队列中，删除成功后将同时取消对应队列项；删除失败或中止则保留队列项
+            </p>
+          )}
           {deleteTargets.some((t) => t.isParentOfOthers) && (
             <p className="msg err">注意：所选任务中存在被其他任务引用的父分片，删除后可能影响子任务回放。</p>
           )}
@@ -1382,6 +1536,25 @@ export default function RepairPage({
             </button>
           </div>
         </MigrationDialog>
+      )}
+
+      {cwdRepairIds && cwdRepairTargets.length > 0 && (
+        <CwdRepairDialog
+          tasks={cwdRepairTargets}
+          codexRunning={codexRunning}
+          onClose={() => setCwdRepairIds(null)}
+          onSuccess={(report) => {
+            setCwdRepairIds(null);
+            onProviderChangeReport?.(report);
+            setBatchMessage({
+              kind: report.enqueued > 0 ? "ok" : "err",
+              text: `工作目录修复已入队：${report.enqueued} 项${report.skipped.length > 0 ? `，跳过 ${report.skipped.length} 项` : ""}`,
+            });
+            setShowQueuePanel(true);
+            setSelectedIds((prev) => prev.filter((id) => !cwdRepairTargets.some((t) => t.threadId === id)));
+            void loadInventory();
+          }}
+        />
       )}
 
       {changeProviderIds && changeProviderTargets.length > 0 && (
@@ -1423,12 +1596,12 @@ export default function RepairPage({
           onScanSingle={(tid) => {
             setDetailOpenId(null);
             setInput(tid);
-            void handleScan(true);
+            void handleScan(true, tid);
           }}
           onPreviewSingle={(tid) => {
             setDetailOpenId(null);
             setInput(tid);
-            onPreview();
+            void onPreview(tid);
           }}
           onOpenChangeProvider={(tid) => {
             setDetailOpenId(null);

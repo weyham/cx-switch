@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { TaskDetail } from "../types";
+import { UNASSIGNED_PROJECT } from "./ProjectGroups";
 
 function formatBytes(bytes: number): string {
   if (bytes <= 0) return "0 B";
@@ -91,7 +92,7 @@ export default function TaskDetailDrawer({
         <div className="drawer-head">
           <div>
             <h3>{s?.title || s?.threadId || "任务详情"}</h3>
-            {s && <div className="hint">{s.project || "（无项目）"} · {sourceLabel(s.source)}</div>}
+            {s && <div className="hint">{s.project || UNASSIGNED_PROJECT} · {sourceLabel(s.source)}</div>}
           </div>
           <button onClick={onClose}>关闭</button>
         </div>
@@ -157,7 +158,7 @@ export default function TaskDetailDrawer({
                     {s.isParentOfOthers && (
                       <span className="chip warn-chip">被其他任务引用</span>
                     )}
-                    {s.modelMismatch && <span className="chip">模型不匹配</span>}
+                    {s.modelMismatch && <span className="chip">模型失效</span>}
                     {!s.archived && !s.hasComplexCheckpoint && !s.isParentOfOthers && !s.modelMismatch && (
                       <span className="hint">—</span>
                     )}

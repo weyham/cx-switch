@@ -43,6 +43,11 @@ fn info(model: &str) -> ModelInfo {
 fn mismatching_sessions(dir: &TempDir, thread_id: &str) -> std::path::PathBuf {
     let sessions = dir.path().join("sessions");
     std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "model_provider = \"custom\"\nmodel = \"k3\"\n\n[model_providers.custom]\nname = \"Custom\"\nbase_url = \"http://127.0.0.1:9999/v1\"\n\n[model_providers.halcyon]\nname = \"Halcyon\"\nbase_url = \"http://127.0.0.1:8788/v1\"\n",
+    )
+    .unwrap();
     let path = sessions.join(format!("rollout-{thread_id}.jsonl"));
     let mut file = std::fs::File::create(&path).unwrap();
     let meta = json!({
@@ -214,10 +219,13 @@ fn migration_requires_explicit_confirmation_target() {
     let sessions = mismatching_sessions(&dir, &id);
     let path = sessions.join(format!("rollout-{id}.jsonl"));
     // 将 rollout fixture 改为受支持的 halcyon 供应商
-    let text = std::fs::read_to_string(&path).unwrap().replace(
-        r#""model_provider":"custom""#,
-        r#""model_provider":"halcyon""#,
-    );
+    let text = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace(
+            r#""model_provider":"custom""#,
+            r#""model_provider":"halcyon""#,
+        )
+        .replace("deepseek-flash", "hcy-demo/old");
     std::fs::write(&path, text).unwrap();
     let db = rusqlite::Connection::open(dir.path().join("state_5.sqlite")).unwrap();
     db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY, model_provider TEXT, model TEXT, cwd TEXT, reasoning_effort TEXT, archived INTEGER, rollout_path TEXT, project_id TEXT, thread_source TEXT)").unwrap();
@@ -229,6 +237,7 @@ fn migration_requires_explicit_confirmation_target() {
     let mut ar = AutoRepair::load(dir.path());
     let mut target = info("same");
     target.default_provider = "openai".into();
+    target.available_models.insert("hcy-demo/old".to_string());
     // 纯提供商差异不再进入统一修复扫描，避免把其他提供商的任务误标为待修复。
     let scanned =
         halcyon_core::unified_scan::scan_all_with_options(dir.path(), &sessions, &target, false);
@@ -242,6 +251,7 @@ fn migration_requires_explicit_confirmation_target() {
         project: None,
         model_mismatch: Some("hcy-demo/old".to_string()),
         provider_mismatch: Some("halcyon".to_string()),
+        provider_issue_kind: None,
         can_migrate: true,
         archived: false,
         stale_roots: vec![halcyon_core::roots_repair::StaleRoot {
@@ -250,6 +260,9 @@ fn migration_requires_explicit_confirmation_target() {
         }],
         lineage_breaks: vec![],
         oversized_images: 3,
+        project_source: None,
+        parent_thread_id: None,
+        cwd_exists: None,
     }];
     // 「修复」流程绝不入队跨提供商迁移、跨提供商模型切换或离线图片瘦身，
     // 但会正常保留并入队同一任务上的目录失效等独立修复项。
@@ -274,11 +287,15 @@ fn migration_requires_explicit_confirmation_target() {
         project: None,
         model_mismatch: None,
         provider_mismatch: None,
+        provider_issue_kind: None,
         can_migrate: false,
         archived: false,
         stale_roots: vec![],
         lineage_breaks: vec![],
         oversized_images: 3,
+        project_source: None,
+        parent_thread_id: None,
+        cwd_exists: None,
     }];
     assert_eq!(ar.enqueue_unified(&target, &img_only), 0);
     assert!(ar.queue.items.is_empty());
@@ -290,11 +307,15 @@ fn migration_requires_explicit_confirmation_target() {
         project: None,
         model_mismatch: None,
         provider_mismatch: Some("halcyon".to_string()),
+        provider_issue_kind: None,
         can_migrate: true,
         archived: false,
         stale_roots: vec![],
         lineage_breaks: vec![],
         oversized_images: 0,
+        project_source: None,
+        parent_thread_id: None,
+        cwd_exists: None,
     }];
     assert_eq!(ar.enqueue_unified(&target, &pure_provider_task), 0);
     assert!(ar.queue.items.is_empty());
@@ -465,11 +486,14 @@ fn repair_history_appends_and_loads_in_order() {
                 roots: true,
                 lineage: true,
                 images: true,
+                cwd: false,
             },
             outcome: outcome.to_string(),
             details: vec![format!("明细{i}")],
             executed_at: "2026-10-06 01:00:00".to_string(),
             elapsed_ms: None,
+            project_source: None,
+            target_cwd: None,
         });
     }
     let records = AutoRepair::load_history(dir.path());
@@ -497,11 +521,15 @@ fn enqueue_unified_ignores_tasks_without_offline_issues() {
         project: None,
         model_mismatch: model,
         provider_mismatch: None,
+        provider_issue_kind: None,
         can_migrate: false,
         archived: false,
         stale_roots: vec![],
         lineage_breaks: vec![],
         oversized_images: 0,
+        project_source: None,
+        parent_thread_id: None,
+        cwd_exists: None,
     };
     let mut conflicting = task("t-with-provider-conflict", Some("old-model".into()));
     conflicting.provider_mismatch = Some("other".into());
@@ -541,6 +569,8 @@ fn enqueue_unified_rejects_mismatched_provider_model_and_keeps_independent_repai
             automatic: false,
             retry_after_ms: 123,
             kinds: RepairKinds::model_only(),
+            target_cwd: None,
+            requires_validation: false,
         },
         halcyon_core::auto_repair::QueueItem {
             thread_id: "t-mixed".to_string(),
@@ -558,7 +588,10 @@ fn enqueue_unified_rejects_mismatched_provider_model_and_keeps_independent_repai
                 roots: false,
                 lineage: false,
                 images: true,
+                cwd: false,
             },
+            target_cwd: None,
+            requires_validation: false,
         },
     ];
 
@@ -573,11 +606,15 @@ fn enqueue_unified_rejects_mismatched_provider_model_and_keeps_independent_repai
         project: None,
         model_mismatch: Some("gpt-5".to_string()),
         provider_mismatch: None,
+        provider_issue_kind: None,
         can_migrate: false,
         archived: false,
         stale_roots: vec![],
         lineage_breaks: vec![],
         oversized_images: 0,
+        project_source: None,
+        parent_thread_id: None,
+        cwd_exists: None,
     };
     assert_eq!(ar.enqueue_unified(&dirty_openai, &[dummy_task]), 0);
     assert_eq!(ar.queue.retry_after_ms, 0);
@@ -607,6 +644,8 @@ fn enqueue_unified_rejects_mismatched_provider_model_and_keeps_independent_repai
         automatic: false,
         retry_after_ms: 0,
         kinds: RepairKinds::model_only(),
+        target_cwd: None,
+        requires_validation: false,
     });
     assert_eq!(ar.enqueue_unified(&dirty_halcyon, &[]), 0);
     assert_eq!(ar.queue.items.len(), 1);

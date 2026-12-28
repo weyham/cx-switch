@@ -22,6 +22,12 @@ let target = 'openai';
 let hold;
 let resolvePreview;
 let nextEnqueueCount;
+let enqueueProviderChangeMock = null;
+let validationMock = null;
+let imageListMock = null;
+let imageSlimSubmitMock = null;
+let secretPoolStore = {};
+let deleteKeyFailIds = new Set();
 let queue = { queue: null, codex_running: true, executing: false };
 const records = [
     { threadId: 'rec-done', kinds: { migration: true }, outcome: 'done', elapsedMs: 0, details: ['migrated'] },
@@ -38,6 +44,12 @@ const mocks = {
                 cur[index] = typeof value === 'function' ? value(cur[index]) : value;
             };
             return [cur[index], setState];
+        },
+        useMemo(fn, deps) {
+            const cur = activeSlots;
+            const index = hookIndex++;
+            if (!cur[index] || deps.some((value, i) => value !== cur[index][i])) cur[index] = { value: fn(), deps };
+            return cur[index].value;
         },
         useRef(initial) {
             const cur = activeSlots;
@@ -92,9 +104,47 @@ const mocks = {
                     default_model: 'selected-model',
                     registered_providers: [{ id: 'openai', name: 'OpenAI', isActive: target === 'openai' }],
                 };
+                case 'manage_codex_tasks': return {
+                    outcomes: args.threadIds.map((id) => ({ threadId: id, status: 'done', error: null, backupPath: null })),
+                };
                 case 'export_tasks_report': return 'report.json';
+                case 'get_codex_task_detail': return { summary: inventoryTasks.find((t) => t.threadId === args?.threadId) ?? inventoryTasks[0], shardFiles: [], staleRoots: [], lineageBreaks: [], replayError: null };
                 case 'get_migration_target_options': return { targetProvider: args?.targetProvider ?? target, defaultModel: 'selected-model', candidateModels: ['selected-model'], missingKeyWarning: null, sourceNote: '' };
-                case 'enqueue_provider_change': return { enqueued: args.threadIds.length, skipped: [] };
+                case 'validate_subagent_migration':
+                    if (validationMock) return validationMock(args);
+                    return { threadId: args.threadId, targetProvider: args.targetProvider, targetModel: args.targetModel, status: 'failed', canApprove: false, originalUnchanged: true, startedAt: '2026-01-01 10:00:00', finishedAt: '2026-01-01 10:00:01', steps: [] };
+                case 'approve_subagent_migration': {
+                    if (queue.queue) {
+                        const ids = new Set(args.threadIds);
+                        queue = { ...queue, queue: { ...queue.queue, items: queue.queue.items.map((item) => ids.has(item.threadId) ? { ...item, requiresValidation: false } : item) } };
+                    }
+                    events['auto-repair-changed']?.();
+                    return { approved: args.threadIds.length };
+                }
+                case 'enqueue_provider_change':
+                    if (enqueueProviderChangeMock) return enqueueProviderChangeMock(args);
+                    return { enqueued: args.threadIds.length, skipped: [] };
+                case 'enqueue_cwd_repair': return { enqueued: args.threadIds.length, skipped: [] };
+                case 'pick_directory': return 'C:\\Work';
+                case 'list_thread_images':
+                    if (imageListMock) return imageListMock(args);
+                    return { threadId: args.threadId, items: [], nextCursor: null, sourceFingerprint: 'fp-default', writable: true };
+                case 'enqueue_image_slim_selection':
+                    if (imageSlimSubmitMock) return imageSlimSubmitMock(args);
+                    return { enqueued: 1, skipped: [] };
+                case 'get_entry_key_statuses': {
+                    const prefix = args.entryKey + '::';
+                    return Object.keys(secretPoolStore)
+                        .filter(k => k.startsWith(prefix))
+                        .map(k => ({ keyId: k.slice(prefix.length), configured: true, masked: secretPoolStore[k] }));
+                }
+                case 'set_entry_api_key':
+                    secretPoolStore[args.entryKey + '::' + args.keyId] = '***' + args.apiKey.slice(-4);
+                    return { ok: true };
+                case 'delete_entry_api_key':
+                    if (deleteKeyFailIds.has(args.keyId)) throw '删除密钥被拒';
+                    delete secretPoolStore[args.entryKey + '::' + args.keyId];
+                    return { ok: true };
                 default: throw new Error('Unexpected IPC ' + cmd);
             }
         } },
@@ -136,10 +186,42 @@ function loadTsModule(filePath) {
     return mod.exports;
 }
 const out = loadTsModule(path.join(__dirname, 'App.tsx'));
+let rootOverride = null;
+function resetAppHarness() {
+    for (const key of Object.keys(events)) delete events[key];
+    fiberSlots.clear();
+    slots.length = 0;
+    effects.length = 0;
+    activeSlots = slots;
+    hookIndex = 0;
+    queue = { queue: null, codex_running: true, executing: false };
+    tasks = [];
+    inventoryTasks = [];
+    target = 'openai';
+    hold = undefined;
+    resolvePreview = undefined;
+    nextEnqueueCount = undefined;
+    rootOverride = null;
+    enqueueProviderChangeMock = null;
+    validationMock = null;
+    imageListMock = null;
+    imageSlimSubmitMock = null;
+    secretPoolStore = {};
+    deleteKeyFailIds = new Set();
+    calls.length = 0;
+}
+async function renderElement(factory) {
+    rootOverride = factory;
+    fiberSlots.clear();
+    effects.length = 0;
+    render();
+    await tick();
+}
 function render() {
     activeSlots = slots;
     hookIndex = 0;
     nodes = [];
+    const visitedFibers = new Set();
     const traverse = (e, pathKey = 'root') => {
         if (Array.isArray(e))
             return react.Children.map(e, (child, i) => traverse(child, `${pathKey}.${i}`));
@@ -147,6 +229,7 @@ function render() {
             return e;
         if (typeof e.type === 'function') {
             const key = `${pathKey}:${e.type.name || 'anon'}:${e.key ?? ''}`;
+            visitedFibers.add(key);
             const prevSlots = activeSlots;
             const prevIndex = hookIndex;
             let compSlots = fiberSlots.get(key);
@@ -164,7 +247,8 @@ function render() {
         nodes.push(e);
         return react.cloneElement(e, {}, traverse(e.props.children, pathKey));
     };
-    html = ssr(traverse(out.default()));
+    html = ssr(traverse(rootOverride ? rootOverride() : out.default()));
+    for (const cached of fiberSlots.keys()) if (!visitedFibers.has(cached)) fiberSlots.delete(cached);
     effects.splice(0).forEach(fn => fn());
 }
 function button(label) {
@@ -174,6 +258,17 @@ function button(label) {
 }
 const box = id => nodes.find(e => e.type === 'input' && e.props.type === 'checkbox' && e.props['aria-label'] === id)?.props;
 const dialog = () => nodes.find(e => e.type === 'dialog');
+const buttons = label => nodes.filter(e => e.type === 'button' && [].concat(e.props.children).join('').includes(label));
+const buttonExact = text => {
+    const match = nodes.find(e => e.type === 'button' && [].concat(e.props.children).join('') === text);
+    assert.ok(match, 'Missing exact button ' + text);
+    return match.props;
+};
+const byAria = (label, tag = 'button') => {
+    const match = nodes.find(e => e.type === tag && e.props['aria-label'] === label);
+    assert.ok(match, 'Missing aria element ' + label);
+    return match.props;
+};
 async function tick() {
     await new Promise(resolve => setImmediate(resolve));
     render();
@@ -232,7 +327,7 @@ test('独立修复解耦、单一选择模型、导出筛选、队列、预检�
         assert.equal(box(id).disabled, false);
         assert.equal(box(id).checked, true);
     }
-    assert.match(html, /可修复 3/);
+    assert.match(html, /可独立修复 3/);
     assert.match(html, /已选 3 \/ 3/);
     assert.doesNotMatch(html, /有待修复\/冲突项/);
     assert.match(html, /3 个待修复项/);
@@ -251,7 +346,7 @@ test('独立修复解耦、单一选择模型、导出筛选、队列、预检�
     context.diagnostic('repair IPC sends threadIds only and excludes pure oversized image tasks');
 
     // 单选/全选/筛选变化与提交计数严格一致，且导出报告携带 statusFilter；
-    // 专项「图片瘦身 (N)」需显式勾选并二次确认后调用 enqueue_image_slim。
+    // 「图片瘦身预览」仅单任务可选，统一进入逐图预览窗，不调用旧 enqueue_image_slim。
     inventoryTasks = [
         {
             threadId: 'inv-healthy',
@@ -298,7 +393,7 @@ test('独立修复解耦、单一选择模型、导出筛选、队列、预检�
     await scan();
     assert.equal(box('same').checked, true);
     assert.match(html, /已选 1 \/ 3/);
-    assert.match(html, /可修复 1/);
+    assert.match(html, /可独立修复 1/);
     toggle('全选');
     assert.match(html, /已选 3 \/ 3/);
     const statusSelect = () => nodes.find(e => e.type === 'select' && e.props['aria-label'] === '状态筛选').props;
@@ -307,16 +402,20 @@ test('独立修复解耦、单一选择模型、导出筛选、队列、预检�
     await tick();
     assert.match(html, /已选 1 \/ 1/);
     assert.equal(button('更改提供商 (1)').disabled, false);
-    assert.equal(button('图片瘦身 (1)').disabled, false);
+    assert.equal(buttonExact('图片瘦身预览').disabled, false);
     assert.equal(button('修复所选').disabled, true);
-    button('图片瘦身 (1)').onClick();
-    render();
-    assert.ok(dialog());
-    assert.match(html, /确认历史图片瘦身/);
-    await button('确认并排队瘦身').onClick();
+    buttonExact('图片瘦身预览').onClick();
     await tick();
-    assert.deepEqual(callArgs('enqueue_image_slim'), [{ threadIds: ['inv-healthy'] }]);
-    assert.equal(dialog(), undefined);
+    assert.ok(dialog());
+    assert.match(html, /选择图片瘦身/);
+    assert.doesNotMatch(html, /确认历史图片瘦身/);
+    assert.deepEqual(callArgs('list_thread_images').at(-1).threadId, 'inv-healthy');
+    dialog().props.onCancel();
+    render();
+    assert.equal(callArgs('enqueue_image_slim').length, 0);
+    assert.equal(callArgs('enqueue_image_slim_selection').length, 0);
+    byAria('全选', 'input').onChange();
+    render();
     await button('导出 JSON').onClick();
     await tick();
     assert.equal(callArgs('export_tasks_report').at(-1).filter.status, 'healthy');
@@ -690,4 +789,1665 @@ test('独立设置弹窗展示 4 项左栏标签与更新红点', () => {
         mocks.react = savedReact;
         moduleCache.delete(modalPath);
     }
+});
+
+test('拉取模型只给新模型补元数据，不覆盖已有模型配置', () => {
+    const types = loadTsModule(path.join(__dirname, 'types.ts'));
+    const existing = {
+        id: 'kimi-k3',
+        display_name: '用户自定义名',
+        context_window: 262144,
+        supported_reasoning_levels: ['high'],
+        default_reasoning_level: 'high',
+    };
+    const merged = types.mergeSelectedModels(
+        [existing],
+        ['kimi-k3', 'glm-5.3'],
+        [{
+            id: 'glm-5.3',
+            contextWindow: 1048576,
+            supportedReasoningLevels: ['low', 'high', 'max'],
+            defaultReasoningLevel: 'high',
+            inputModalities: ['text', 'image'],
+        }],
+    );
+    assert.deepEqual(merged[0], existing);
+    assert.deepEqual(merged[1], {
+        id: 'glm-5.3',
+        display_name: null,
+        context_window: 1048576,
+        supported_reasoning_levels: ['low', 'high', 'max'],
+        default_reasoning_level: 'high',
+        input_modalities: ['text', 'image'],
+    });
+});
+
+test('推理档位按固定顺序规范化，默认档位只在支持集合内回退', () => {
+    const reasoning = loadTsModule(path.join(__dirname, 'reasoning.ts'));
+    assert.deepEqual(reasoning.canonicalReasoningLevels([' high ', 'max', 'bogus', 'low', 'max']), ['low', 'high', 'max']);
+    assert.deepEqual(reasoning.canonicalReasoningLevels(['none']), ['none']);
+    assert.equal(reasoning.canonicalReasoningLevels(['bogus']), null);
+    assert.deepEqual(reasoning.unknownReasoningLevels(['high', 'bogus', 'bogus']), ['bogus']);
+    assert.equal(reasoning.fallbackReasoningLevel(['low', 'high', 'max'], 'low'), 'low');
+    assert.equal(reasoning.fallbackReasoningLevel(['low', 'max'], 'xhigh'), 'max');
+    assert.equal(reasoning.fallbackReasoningLevel(['low', 'medium'], 'medium'), 'medium');
+    assert.equal(reasoning.fallbackReasoningLevel(['none'], 'high'), 'none');
+    assert.equal(reasoning.fallbackReasoningLevel([], 'high'), null);
+});
+
+test('项目全选框位于项目名前，项目组有层级缩进和待修复计数', () => {
+    const groups = loadTsModule(path.join(__dirname, 'components/ProjectGroups.tsx'));
+    const rows = [{ threadId: 'task-a', title: '任务A' }, { threadId: 'task-b', title: '任务B' }];
+    const html = ssr(groups.default({
+        name: 'demo',
+        rows,
+        getRowId: (row) => row.threadId,
+        selectedIds: new Set(['task-a']),
+        checkableIds: new Set(['task-a', 'task-b']),
+        onToggleGroup: () => {},
+        collapsed: false,
+        onToggleCollapsed: () => {},
+        issueCount: 1,
+        renderRow: (row) => react.createElement('div', null, row.title),
+    }));
+    assert.match(html, /全选项目 demo/);
+    const headSlice = html.slice(html.indexOf('project-group-head'), html.indexOf('project-group-rows'));
+    assert.ok(headSlice.indexOf('type="checkbox"') < headSlice.indexOf('<svg') && headSlice.indexOf('tc-check-slot') > 0);
+    assert.match(html, /project-group-rows/);
+    assert.match(html, /2 个任务 · 1 个待修复项/);
+    assert.ok(html.indexOf('type="checkbox"') < html.indexOf('<strong>demo</strong>'));
+    const unassigned = ssr(groups.default({
+        name: groups.UNASSIGNED_PROJECT,
+        rows: [],
+        getRowId: (row) => row.threadId,
+        collapsed: true,
+        onToggleCollapsed: () => {},
+        showCheckboxes: false,
+        renderRow: (row) => react.createElement('div', null, row.title),
+    }));
+    assert.match(unassigned, /project-unassigned/);
+});
+
+test('修复记录按项目分组，继承项目带父任务标识，未归属项目置底', () => {
+    const page = loadTsModule(path.join(__dirname, 'pages/RepairLogPage.tsx'));
+    const records = [
+        { threadId: 'task-a', title: '任务A', project: 'demo', projectSource: 'parent', kinds: { model: true, roots: false }, outcome: 'done', details: [], executedAt: '2026-01-01 00:00:00' },
+        { threadId: 'task-b', title: '任务B', project: null, projectSource: null, kinds: { model: true, roots: false }, outcome: 'done', details: [], executedAt: '2026-01-01 00:00:00' },
+    ];
+    const html = ssr(page.default({ records, query: '', setQuery: () => {}, onDelete: () => {}, onClear: () => {} }));
+    assert.match(html, /项目 demo/);
+    assert.match(html, /继承自父任务/);
+    assert.match(html, /未归属项目/);
+    assert.ok(html.indexOf('项目 demo') < html.indexOf('未归属项目'));
+});
+
+test('失效工作目录修复是独立门类，弹窗不更改模型或提供商', () => {
+    const modal = loadTsModule(path.join(__dirname, 'components/CwdRepairDialog.tsx'));
+    const html = ssr(modal.default({
+        tasks: [{ threadId: 'bad-cwd', title: '系统问题', project: null, cwdExists: false }],
+        codexRunning: true,
+        onClose: () => {},
+        onSuccess: () => {},
+    }));
+    assert.match(html, /修复工作目录/);
+    assert.match(html, /只用于工作目录已失效的任务/);
+    assert.match(html, /不会更改模型或提供商/);
+    assert.match(html, /目录必须已经存在/);
+    assert.match(html, /确认并排队修复/);
+});
+
+test('子代理单独更改提供商需风险确认且不自动放行', async () => {
+    const modal = loadTsModule(path.join(__dirname, 'components/ChangeProviderModal.tsx')).default;
+    resetAppHarness();
+    const providers = [{ id: 'openai', name: 'OpenAI', isActive: true }];
+    const subOnly = [{ threadId: 'sub-a', source: 'subagent', modelProvider: 'custom' }];
+    await renderElement(() => react.createElement(modal, {
+        tasks: subOnly, registeredProviders: providers, defaultProvider: 'openai', codexRunning: true,
+        onClose: () => {}, onSuccess: () => {},
+    }));
+    assert.match(html, /子代理任务/);
+    assert.match(html, /保持待副本验收，验收通过前不会执行/);
+    assert.doesNotMatch(html, /验收通过前队列不会写入原任务/);
+    assert.equal(button('单独确认子代理更改').disabled, true);
+    await button('单独确认子代理更改').onClick();
+    assert.equal(callArgs('enqueue_provider_change').length, 0);
+    byAria('单独确认子代理风险', 'input').onChange({ target: { checked: true } });
+    render();
+    assert.equal(button('单独确认子代理更改').disabled, false);
+    await button('单独确认子代理更改').onClick();
+    await tick();
+    assert.deepEqual(callArgs('enqueue_provider_change'), [{ threadIds: ['sub-a'], targetProvider: 'openai', targetModel: 'selected-model' }]);
+    assert.equal(callArgs('approve_subagent_migration').length, 0);
+
+    resetAppHarness();
+    await renderElement(() => react.createElement(modal, {
+        tasks: [...Array.from({ length: 6 }, (_, i) => ({ threadId: 'sub-' + i, source: 'subagent' })),
+            { threadId: 'normal-1', source: 'normal' }, { threadId: 'normal-2', source: 'normal' }],
+        registeredProviders: providers, defaultProvider: 'openai', codexRunning: true,
+        onClose: () => {}, onSuccess: () => {},
+    }));
+    assert.doesNotMatch(html, /请先分开选择|不能同批更改提供商/);
+    assert.match(html, /第 1 批：普通任务 2 个/);
+    assert.match(html, /第 2 批：子代理 \/ fork 6 个/);
+    assert.match(html, /不会向后端发送普通\+子代理混批/);
+    assert.match(html, /我了解风险，同意普通批成功入队后继续提交子代理批；子代理批仍需副本验收/);
+    const mixedBtn = button('按顺序入队');
+    assert.equal([mixedBtn.children].flat().join(''), '按顺序入队（普通 2 → 子代理 6）');
+    assert.equal(mixedBtn.disabled, true);
+    await mixedBtn.onClick();
+    assert.equal(callArgs('enqueue_provider_change').length, 0);
+});
+
+test('D2 正常项目任务无入口且不可入队，纯失效目录任务经独立弹窗修复', async () => {
+    const directModal = loadTsModule(path.join(__dirname, 'components/CwdRepairDialog.tsx')).default;
+    resetAppHarness();
+    await renderElement(() => react.createElement(directModal, {
+        tasks: [{ threadId: 'ok-cwd', title: '正常任务', project: 'demo', projectSource: 'assignment', cwdExists: true, archived: false, source: 'normal' }],
+        codexRunning: false,
+        onClose: () => {},
+        onSuccess: () => {},
+    }));
+    assert.match(html, /包含非工作目录失效的任务/);
+    const badSubmit = button('确认修复');
+    assert.equal(badSubmit.disabled, true);
+    await badSubmit.onClick();
+    assert.equal(callArgs('enqueue_cwd_repair').length, 0);
+
+    resetAppHarness();
+    inventoryTasks = [
+        { threadId: 'normal-task', title: '正常项目任务', project: 'demo', projectSource: 'assignment', cwdExists: true, archived: false, source: 'normal' },
+        { threadId: 'bad-cwd', title: '失效目录任务', project: null, projectSource: null, cwdExists: false, archived: false, source: 'normal' },
+    ];
+    render();
+    await tick();
+    navigate('任务');
+    await tick();
+    assert.match(html, /项目 demo/);
+    assert.match(html, /未归属项目/);
+    toggle('正常项目任务');
+    assert.equal(buttons('修复工作目录').length, 0, '正常任务选中时绝不显示工作目录修复入口');
+    toggle('失效目录任务');
+    const mixedCwd = button('修复工作目录 (1)');
+    assert.equal(mixedCwd.disabled, true);
+    await mixedCwd.onClick();
+    render();
+    assert.equal(dialog(), undefined);
+    assert.equal(callArgs('enqueue_cwd_repair').length, 0);
+    toggle('正常项目任务');
+    assert.equal(button('修复工作目录 (1)').disabled, false);
+    await button('修复工作目录 (1)').onClick();
+    render();
+    assert.ok(dialog());
+    assert.match(html, /只用于工作目录已失效的任务/);
+    await button('选择目录').onClick();
+    await tick();
+    await button('确认并排队修复').onClick();
+    await tick();
+    assert.deepEqual(callArgs('enqueue_cwd_repair'), [{ threadIds: ['bad-cwd'], targetCwd: 'C:\\Work' }]);
+});
+
+test('项目按最近活动排序、未归属置底、父继承标识与项目全选位置正确', async () => {
+    const pg = loadTsModule(path.join(__dirname, 'projectGrouping.ts'));
+    const sorted = pg.groupByProject(
+        [
+            { name: 'a-old', project: 'Alpha', activity: 100 },
+            { name: 'b-new', project: 'Beta', activity: 300 },
+            { name: 'orphan', project: null, activity: 999 },
+            { name: 'a-new', project: 'Alpha', activity: 200 },
+        ],
+        (item) => item.project,
+        (item) => item.activity,
+    );
+    assert.deepEqual(sorted.map((g) => g.name), ['Beta', 'Alpha', pg.UNASSIGNED_PROJECT]);
+    assert.deepEqual(sorted[1].rows.map((r) => r.name), ['a-new', 'a-old']);
+
+    resetAppHarness();
+    inventoryTasks = [
+        { threadId: 'a-old', title: 'Alpha旧任务', project: 'Alpha', projectSource: 'assignment', updatedAt: 100, cwdExists: true, source: 'normal' },
+        { threadId: 'a-sub', title: 'Alpha子任务', project: 'Alpha', projectSource: 'parent', parentThreadId: 'a-old', updatedAt: 200, cwdExists: true, source: 'subagent' },
+        { threadId: 'b-new', title: 'Beta新任务', project: 'Beta', projectSource: 'state_db', updatedAt: 300, cwdExists: true, source: 'normal' },
+        { threadId: 'orphan', title: '未归属任务', project: null, projectSource: null, cwd: 'F:\\cwd-not-project', updatedAt: 999, cwdExists: true, source: 'subagent', parentThreadId: null },
+    ];
+    render();
+    await tick();
+    navigate('任务');
+    await tick();
+    const posBeta = html.indexOf('aria-label="项目 Beta"');
+    const posAlpha = html.indexOf('aria-label="项目 Alpha"');
+    const posUnassigned = html.indexOf('aria-label="项目 未归属项目"');
+    assert.ok(posBeta > 0 && posBeta < posAlpha && posAlpha < posUnassigned, '项目应按最近活动排序，未归属项目置底');
+    assert.doesNotMatch(html, /aria-label="项目 cwd-not-project"/);
+    assert.match(html, /继承自父任务/);
+
+    byAria('全选项目 Alpha', 'input').onChange();
+    render();
+    assert.equal(box('Alpha旧任务').checked, true);
+    assert.equal(box('Alpha子任务').checked, true);
+    assert.equal(box('Beta新任务').checked, false);
+    byAria('收起项目 Alpha', 'button').onClick();
+    render();
+    assert.doesNotMatch(html, /Alpha旧任务/);
+    byAria('展开项目 Alpha', 'button').onClick();
+    render();
+    assert.match(html, /Alpha旧任务/);
+});
+
+test('修复记录按当前有效归属展示且保留原始删除下标，不改历史对象', async () => {
+    const page = loadTsModule(path.join(__dirname, 'pages/RepairLogPage.tsx')).default;
+    resetAppHarness();
+    inventoryTasks = [
+        { threadId: 't1', project: '现项目', projectSource: 'assignment' },
+        { threadId: 't2', project: null, projectSource: null },
+        { threadId: 't3', project: '继承项目', projectSource: 'parent' },
+    ];
+    const records = [
+        { threadId: 't1', title: '记录一', project: '旧项目', projectSource: 'assignment', kinds: { model: true, roots: false }, outcome: 'done', details: [], executedAt: '2026-01-01 10:00:00' },
+        { threadId: 't2', title: '记录二', project: '旧项目', projectSource: 'assignment', kinds: { model: true, roots: false }, outcome: 'done', details: [], executedAt: '2026-01-02 10:00:00' },
+        { threadId: 't3', title: '记录三', project: null, projectSource: null, kinds: { model: true, roots: false }, outcome: 'done', details: [], executedAt: '2026-01-03 10:00:00' },
+    ];
+    const deleted = [];
+    await renderElement(() => react.createElement(page, {
+        records, query: '', setQuery: () => {}, onDelete: (i) => deleted.push(i), onClear: () => {},
+    }));
+    await tick();
+    const posInherited = html.indexOf('aria-label="项目 继承项目"');
+    const posCurrent = html.indexOf('aria-label="项目 现项目"');
+    const posUnassigned = html.indexOf('aria-label="项目 未归属项目"');
+    assert.ok(posInherited > 0 && posCurrent > posInherited && posUnassigned > posCurrent, '历史记录应按最近执行时间排组且未归属置底');
+    assert.doesNotMatch(html, /aria-label="项目 旧项目"/);
+    assert.match(html, /继承自父任务/);
+    assert.equal(records[0].project, '旧项目', '不得原地修改历史对象');
+    const recordCards = nodes.filter(e => e.type === 'div' && e.props.className === 'repair-task-name');
+    assert.equal(recordCards.length, 3);
+    const deleteButtons = nodes.filter(e => e.type === 'button' && e.props.title === '删除这条记录');
+    deleteButtons[0].props.onClick();
+    assert.deepEqual(deleted, [2]);
+
+    await renderElement(() => react.createElement(page, {
+        records, query: '记录二', setQuery: () => {}, onDelete: (i) => deleted.push(i), onClear: () => {},
+    }));
+    await tick();
+    const filteredDelete = nodes.filter(e => e.type === 'button' && e.props.title === '删除这条记录');
+    assert.equal(filteredDelete.length, 1);
+    filteredDelete[0].props.onClick();
+    assert.deepEqual(deleted, [2, 1]);
+});
+
+test('推理档位完整顺序、自动默认档位显示与单模型编辑保存（无批量）', async () => {
+    const reasoning = loadTsModule(path.join(__dirname, 'reasoning.ts'));
+    assert.deepEqual(reasoning.REASONING_LEVELS, ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+    assert.deepEqual(reasoning.canonicalReasoningLevels(['ULTRA', 'high', 'NONE', 'ultra']), ['none', 'high', 'ultra']);
+    assert.equal(reasoning.fallbackReasoningLevel(['low', 'medium'], null), 'medium');
+    assert.equal(reasoning.fallbackReasoningLevel(['low', 'high', 'max'], null), 'high');
+    assert.equal(reasoning.fallbackReasoningLevel(['none'], 'high'), 'none');
+    assert.deepEqual(reasoning.unknownReasoningLevels(['persistent', 'bogus', 'HIGH']), ['bogus']);
+
+    const editorModule = loadTsModule(path.join(__dirname, 'components/ReasoningLevelsEditor.tsx'));
+    const ssrDefault = ssr(editorModule.default({ levels: ['low', 'max'], defaultLevel: null, onChange: () => {} }));
+    assert.match(ssrDefault, /max（自动）/);
+    assert.doesNotMatch(ssrDefault, /支持：|默认：/);
+    const ssrNone = ssr(editorModule.default({ levels: ['none'], defaultLevel: null, onChange: () => {} }));
+    assert.match(ssrNone, /关闭思考/);
+    const ssrEmpty = ssr(editorModule.default({ levels: null, defaultLevel: null, onChange: () => {} }));
+    assert.match(ssrEmpty, /继承默认/);
+
+    const EntryModal = loadTsModule(path.join(__dirname, 'components/EntryEditorModal.tsx')).default;
+    resetAppHarness();
+    let savedRow = null;
+    const m2Original = { id: 'm2', context_window: 65536, supported_reasoning_levels: ['max'], default_reasoning_level: 'max', input_modalities: ['text'] };
+    const initial = {
+        key: 'kimi1', isNew: false, display_name: 'Kimi', enabled: true, preset: 'kimi', upstream: 'https://api.kimi.com/coding/v1',
+        web_search: 'note', web_search_note_max: '20', multi_image_tool_mode: '', image_slim_threshold_mb: '',
+        image_slim_keep_recent: '', strip_encrypted_reasoning: false, balance: null,
+        models: [
+            { id: 'm1', context_window: 128000, supported_reasoning_levels: ['low'], default_reasoning_level: null },
+            m2Original,
+        ],
+    };
+    await renderElement(() => react.createElement(EntryModal, {
+        initial, existingKeys: ['kimi1'], retiredKeys: [], onRefreshKeys: () => {},
+        onSave: async (row) => { savedRow = row; return null; }, onClose: () => {},
+    }));
+    assert.doesNotMatch(html, /批量推理强度|清空批量设置|应用到本入口全部模型/);
+    assert.match(html, /推理强度/);
+    assert.match(html, /默认推理强度/);
+    const fieldLabels = nodes.filter(e => e.type === 'label' && e.props.className === 'model-field')
+        .map(l => l.props.children[0].props.children);
+    assert.deepEqual(fieldLabels.slice(0, 3), ['模型 ID', '显示名', '上下文窗口']);
+    assert.equal(nodes.filter(e => e.props?.className === 'model-field-row').length, 2);
+
+    const levelLabels = () => nodes.filter(e => e.type === 'label' && e.props.className?.includes('reasoning-level-option'));
+    assert.equal(levelLabels().length, 16);
+    assert.deepEqual(levelLabels().slice(0, 8).map(l => l.props.children[1].props.children),
+        ['关闭思考', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+    const modelOptions = (id) => { const all = levelLabels(); return (id === 'm1' ? all.slice(0, 8) : all.slice(8, 16)).map(l => l.props.children[0].props); };
+
+    buttonExact('清空').onClick();
+    render();
+    assert.match(html, /继承默认/);
+    modelOptions('m1')[4].onChange();
+    render();
+    modelOptions('m1')[5].onChange();
+    render();
+    byAria('模型 m1 推理强度默认推理强度', 'select').onChange({ target: { value: 'xhigh' } });
+    render();
+    assert.equal(modelOptions('m2')[0].checked, false);
+    assert.equal(modelOptions('m2')[6].checked, true);
+
+    await buttonExact('保存').onClick();
+    await tick();
+    assert.ok(savedRow);
+    assert.deepEqual(savedRow.models[0].supported_reasoning_levels, ['high', 'xhigh']);
+    assert.equal(savedRow.models[0].default_reasoning_level, 'xhigh');
+    assert.equal(savedRow.models[0].context_window, 128000);
+    assert.deepEqual(savedRow.models[1], m2Original);
+
+    const Picker = loadTsModule(path.join(__dirname, 'components/FetchedModelPickerModal.tsx')).default;
+    const pickerHtml = ssr(react.createElement(Picker, {
+        fetched: [{ id: 'manual-m' }], urlUsed: null, metadataAvailable: false, existingIds: [],
+        loading: false, onRefresh: () => {}, onApply: () => {}, onClose: () => {},
+    }));
+    assert.match(pickerHtml, /元数据服务不可用/);
+    assert.doesNotMatch(pickerHtml, /checkbox" disabled/);
+    const pickerEnriched = ssr(react.createElement(Picker, {
+        fetched: [{ id: 'm' }], urlUsed: 'https://u/v1/models', metadataAvailable: true, metadataEnriched: true,
+        existingIds: [], loading: false, onRefresh: () => {}, onApply: () => {}, onClose: () => {},
+    }));
+    assert.match(pickerEnriched, /已用 models\.dev 补全新模型的空字段/);
+    const pickerNoEnrich = ssr(react.createElement(Picker, {
+        fetched: [{ id: 'm' }], urlUsed: 'https://u/v1/models', metadataAvailable: true, metadataEnriched: false,
+        existingIds: [], loading: false, onRefresh: () => {}, onApply: () => {}, onClose: () => {},
+    }));
+    assert.match(pickerNoEnrich, /目录可用，未匹配到可补全字段，可手动编辑/);
+    assert.doesNotMatch(pickerNoEnrich, /已用 models\.dev/);
+    assert.doesNotMatch(pickerNoEnrich, /元数据服务不可用/);
+
+    const types = loadTsModule(path.join(__dirname, 'types.ts'));
+    const merged = types.mergeSelectedModels(
+        [
+            { id: 'keep', context_window: 4096, supported_reasoning_levels: ['max'], default_reasoning_level: 'max' },
+            { id: 'fill', context_window: null, supported_reasoning_levels: null },
+        ],
+        ['keep', 'fill'],
+        [
+            { id: 'keep', contextWindow: 999999, supportedReasoningLevels: ['low', 'high'], defaultReasoningLevel: 'low' },
+            { id: 'fill', contextWindow: 65536, supportedReasoningLevels: ['max', 'low'], defaultReasoningLevel: 'max' },
+        ],
+    );
+    assert.equal(merged[0].context_window, 4096);
+    assert.deepEqual(merged[0].supported_reasoning_levels, ['max']);
+    assert.equal(merged[0].default_reasoning_level, 'max');
+    assert.equal(merged[1].context_window, 65536);
+    assert.deepEqual(merged[1].supported_reasoning_levels, ['low', 'max']);
+    assert.equal(merged[1].default_reasoning_level, 'max');
+});
+
+
+test('行内与抽屉诊断/迁移预检显式传 threadId，不读旧输入闭包也不退化为全量扫描', async () => {
+    resetAppHarness();
+    inventoryTasks = [
+        { threadId: 'task-a', title: '甲任务', project: 'demo', projectSource: 'assignment', cwdExists: true, source: 'normal' },
+        { threadId: 'task-b', title: '乙任务', project: 'demo', projectSource: 'assignment', cwdExists: true, source: 'normal' },
+    ];
+    render();
+    await tick();
+    navigate('任务');
+    await tick();
+
+    byAria('诊断任务 task-a').onClick();
+    await tick();
+    assert.deepEqual(callArgs('scan_unified').at(-1), { input: 'task-a', includeArchived: false });
+    byAria('诊断任务 task-b').onClick();
+    await tick();
+    assert.deepEqual(callArgs('scan_unified').at(-1), { input: 'task-b', includeArchived: false });
+    assert.ok(callArgs('scan_unified').every((c) => c.input !== null));
+
+    const inputBox = () => nodes.find(e => e.type === 'input' && e.props.placeholder?.includes('codex://threads/')).props;
+    inputBox().onChange({ target: { value: 'wrong-input-in-box' } });
+    render();
+    const detailButtons = nodes.filter(e => e.type === 'button' && e.props.className === 'usage-mini-btn' && e.props.children === '详情');
+    detailButtons[1].props.onClick();
+    await tick();
+    button('诊断此任务').onClick();
+    await tick();
+    assert.deepEqual(callArgs('scan_unified').at(-1), { input: 'task-b', includeArchived: false });
+
+    inputBox().onChange({ target: { value: 'another-wrong-id' } });
+    render();
+    const detailButtons2 = nodes.filter(e => e.type === 'button' && e.props.className === 'usage-mini-btn' && e.props.children === '详情');
+    detailButtons2[1].props.onClick();
+    await tick();
+    const preCount = callArgs('preview_migration').length;
+    nodes.filter(e => e.type === 'button' && [].concat(e.props.children).join('') === '迁移预检').at(-1).props.onClick();
+    assert.equal(callArgs('preview_migration').length, preCount + 1);
+    assert.deepEqual(callArgs('preview_migration').at(-1), { input: 'task-b' });
+    resolvePreview({ currentProvider: 'a', targetProvider: 'b', currentModel: null, targetModel: 'm', providerConflict: false, cwdMissing: false, staleRoots: 0, replay: null, replayError: 'none' });
+    await tick();
+    await button('关闭').onClick();
+    inputBox().onChange({ target: { value: '  pending-input  ' } });
+    render();
+    events['panel-hidden']?.();
+    await tick();
+    assert.equal(inputBox().value, '');
+    assert.doesNotMatch(html, /上次深度诊断/);
+});
+
+test('当前 project 为 null 时严格不回退历史 project，仅当前任务缺失才用历史兜底', () => {
+    const pg = loadTsModule(path.join(__dirname, 'projectGrouping.ts'));
+    const records = [
+        { threadId: 'exists-unassigned', title: '仍在', project: '旧cwd目录名', projectSource: 'assignment', kinds: { model: true, roots: false }, outcome: 'done', details: [], executedAt: '2026-01-01 10:00:00' },
+        { threadId: 'gone-task', title: '已删除', project: '历史项目', projectSource: 'assignment', kinds: { model: true, roots: false }, outcome: 'done', details: [], executedAt: '2026-01-02 10:00:00' },
+    ];
+    const current = [{ threadId: 'exists-unassigned', project: null, projectSource: null }];
+    const resolved = pg.resolveHistoryAttribution(records, current);
+    assert.equal(resolved[0].project, null);
+    assert.equal(resolved[0].projectSource, null);
+    assert.equal(resolved[1].project, '历史项目');
+    assert.equal(pg.groupByProject(resolved, (item) => item.project, (item) => item.activity).at(-1).name, pg.UNASSIGNED_PROJECT);
+});
+
+function validationReportFixture(overrides = {}, stepStatus = {}) {
+    const labels = {
+        snapshot: '快照检查', preflight: '预检步骤', migrate: '迁移步骤',
+        resume: '续跑步骤', turn: '回合步骤', original: '原任务核对',
+    };
+    const steps = ['snapshot', 'preflight', 'migrate', 'resume', 'turn', 'original'].map((id) => ({
+        id, label: labels[id], status: stepStatus[id] || 'passed',
+        detail: id === 'turn' && stepStatus.turn === 'failed' ? '回合被拒绝详情' : 'detail-' + id,
+    }));
+    return {
+        threadId: 'sub-wait', targetProvider: 'openai', targetModel: 'model-x',
+        status: 'passed', canApprove: true, originalUnchanged: true,
+        startedAt: '2026-01-01 10:00:00', finishedAt: '2026-01-01 10:00:05', steps, ...overrides,
+    };
+}
+async function mountValidationQueue() {
+    resetAppHarness();
+    queue = {
+        codex_running: false, executing: false,
+        queue: {
+            targetModel: 'model-x', targetProvider: 'openai',
+            items: [
+                { threadId: 'sub-wait', title: '待验子代理', status: 'pending', requiresValidation: true,
+                  migrationFrom: 'custom', targetProvider: 'openai', targetModel: 'model-x' },
+                { threadId: 'normal-run', title: '普通待执行', status: 'pending', requiresValidation: false },
+            ],
+        },
+    };
+    render();
+    await tick();
+    navigate('任务');
+    await tick();
+}
+const rowApproveButton = () => {
+    const match = nodes.find(e => e.type === 'button' &&
+        ['允许执行', '确认验收结果并允许执行', '放行中…'].includes([].concat(e.props.children).join('')));
+    assert.ok(match, 'Missing row approve button');
+    return match.props;
+};
+const dialogCloseButtons = () => buttons('关闭').map(e => e.props);
+
+test('canApproveValidationReport 纯函数严格校验全部条件与目标三元组', () => {
+    const { canApproveValidationReport } = loadTsModule(path.join(__dirname, 'types.ts'));
+    const target = { threadId: 'sub-wait', targetProvider: 'openai', targetModel: 'model-x' };
+    const ok = validationReportFixture();
+    assert.equal(canApproveValidationReport(target, ok), true);
+    assert.equal(canApproveValidationReport(target, null), false);
+    assert.equal(canApproveValidationReport(target, { ...ok, status: 'failed' }), false);
+    assert.equal(canApproveValidationReport(target, { ...ok, canApprove: false }), false);
+    assert.equal(canApproveValidationReport(target, { ...ok, originalUnchanged: false }), false);
+    assert.equal(canApproveValidationReport(target, { ...ok, threadId: 'other' }), false);
+    assert.equal(canApproveValidationReport(target, { ...ok, targetProvider: 'other' }), false);
+    assert.equal(canApproveValidationReport(target, { ...ok, targetModel: 'model-y' }), false);
+});
+
+test('副本验收开始前零联网、运行中防重入禁关闭、通过后严格放行且不自动执行', async () => {
+    await mountValidationQueue();
+    assert.equal(nodes.filter(e => e.type === 'button' && ['允许执行', '确认验收结果并允许执行'].includes(e.props.children)).length, 1);
+    assert.equal(rowApproveButton().disabled, true);
+    assert.equal(rowApproveButton().title, '请先完成副本验收并查看通过报告');
+    assert.equal(callArgs('approve_subagent_migration').length, 0);
+
+    byAria('副本验收 sub-wait').onClick();
+    render();
+    assert.ok(dialog());
+    assert.equal(callArgs('validate_subagent_migration').length, 0, '打开提示后未点开始就联网');
+    assert.match(html, /最小续跑会将该任务副本的上下文发送给目标上游；原任务不修改/);
+    assert.match(html, /openai/);
+    assert.match(html, /model-x/);
+    const orderedIds = ['snapshot', 'preflight', 'migrate', 'resume', 'turn', 'original'];
+    assert.deepEqual(orderedIds.map(id => html.indexOf('data-step="' + id + '"')),
+        orderedIds.map(id => html.indexOf('data-step="' + id + '"')).filter(Boolean));
+    assert.ok(html.indexOf('data-step="snapshot"') < html.indexOf('data-step="original"'));
+
+    let finishValidation;
+    validationMock = () => new Promise(resolve => { finishValidation = resolve; });
+    const startBtn = buttonExact('开始副本验收');
+    const runPromise = startBtn.onClick();
+    buttonExact('开始副本验收').onClick();
+    await tick();
+    assert.equal(callArgs('validate_subagent_migration').length, 1, '并发点击只能发一次 IPC');
+    assert.deepEqual(callArgs('validate_subagent_migration')[0], {
+        threadId: 'sub-wait', targetProvider: 'openai', targetModel: 'model-x',
+    });
+    for (const b of dialogCloseButtons()) assert.equal(b.disabled, true);
+    dialogCloseButtons()[0].onClick();
+    render();
+    assert.ok(dialog(), '验收运行中点击关闭也必须保留弹窗');
+
+    const shuffled = validationReportFixture();
+    shuffled.steps = [...shuffled.steps].reverse();
+    finishValidation(shuffled);
+    await runPromise;
+    await tick();
+    assert.match(html, /验收通过/);
+    assert.match(html, /原任务未变化/);
+    const positions = orderedIds.map(id => html.indexOf('data-step="' + id + '"'));
+    assert.ok(positions.every((pos, i) => pos > 0 && (i === 0 || positions[i - 1] < pos)), '六步固定顺序');
+    assert.equal((html.match(/data-status="passed"/g) || []).length, 6);
+    assert.equal(callArgs('validate_subagent_migration').length, 1);
+
+    dialogCloseButtons()[0].onClick();
+    render();
+    assert.equal(dialog(), undefined);
+    byAria('查看验收报告 sub-wait');
+    assert.equal(rowApproveButton().disabled, false);
+    assert.equal(rowApproveButton().children, '确认验收结果并允许执行');
+    assert.equal(callArgs('approve_subagent_migration').length, 0);
+    assert.equal(callArgs('execute_auto_repair_now').length, 0);
+
+    await rowApproveButton().onClick();
+    await tick();
+    await tick();
+    assert.deepEqual(callArgs('approve_subagent_migration'), [{ threadIds: ['sub-wait'] }]);
+    assert.equal(callArgs('execute_auto_repair_now').length, 0);
+});
+
+test('turn 失败、originalUnchanged=false、目标不匹配均禁止 approve', async () => {
+    const runScenario = async (report, markerRe, extraRegexes = []) => {
+        await mountValidationQueue();
+        validationMock = async () => report;
+        byAria('副本验收 sub-wait').onClick();
+        render();
+        await buttonExact('开始副本验收').onClick();
+        await tick();
+        await tick();
+        assert.match(html, markerRe);
+        for (const re of extraRegexes) assert.match(html, re);
+        if (extraRegexes.length > 0) {
+            await button('重新验收').onClick();
+            await tick();
+            assert.equal(callArgs('validate_subagent_migration').length, 2, '点击重新验收应发起新一次验收');
+            assert.match(html, /验收失败/, 'mock 仍返回失败报告时仍保持失败态');
+        }
+        dialogCloseButtons()[0].onClick();
+        render();
+        assert.equal(rowApproveButton().disabled, true);
+        await rowApproveButton().onClick();
+        await tick();
+        assert.equal(callArgs('approve_subagent_migration').length, 0);
+        assert.equal(callArgs('execute_auto_repair_now').length, 0);
+    };
+    await runScenario(
+        validationReportFixture({ status: 'failed', canApprove: false, originalUnchanged: true },
+            { turn: 'failed', original: 'skipped' }),
+        /验收失败/,
+        [/回合被拒绝详情/, /data-status="failed"/, /data-status="skipped"/, /status-idle/, /重新验收/]);
+    assert.ok(!dialog(), '弹窗已关闭');
+
+    await runScenario(validationReportFixture({ originalUnchanged: false }), /原任务已变化（originalUnchanged=false），禁止放行执行/);
+    assert.doesNotMatch(html, /class="msg ok"[^>]*>验收通过/);
+
+    await runScenario(validationReportFixture({ targetModel: 'model-mismatch' }), /报告目标与当前队列项不一致，不可放行执行/);
+});
+
+test('队列目标变化使旧报告失效且 approve 失败显示错误', async () => {
+    await mountValidationQueue();
+    validationMock = async () => validationReportFixture();
+    byAria('副本验收 sub-wait').onClick();
+    render();
+    await buttonExact('开始副本验收').onClick();
+    await tick();
+    await tick();
+    dialogCloseButtons()[0].onClick();
+    render();
+    assert.equal(rowApproveButton().disabled, false);
+
+    queue.queue.items[0].targetModel = 'model-new';
+    events['auto-repair-changed']?.();
+    await tick();
+    await tick();
+    assert.equal(rowApproveButton().disabled, true, '队列 targetModel 变化后旧报告不得复用');
+    await rowApproveButton().onClick();
+    assert.equal(callArgs('approve_subagent_migration').length, 0);
+
+    queue.queue.items[0].targetModel = 'model-x';
+    events['auto-repair-changed']?.();
+    await tick();
+    assert.equal(rowApproveButton().disabled, false);
+
+    const apiCore = mocks['@tauri-apps/api/core'];
+    const originalInvoke = apiCore.invoke;
+    apiCore.invoke = async (cmd, args) => {
+        if (cmd === 'approve_subagent_migration') {
+            calls.push({ cmd, args });
+            throw 'approve-denied';
+        }
+        return originalInvoke(cmd, args);
+    };
+    try {
+        await rowApproveButton().onClick();
+        await tick();
+        assert.equal(callArgs('approve_subagent_migration').length, 1);
+        assert.match(html, /approve-denied/);
+        assert.equal(callArgs('execute_auto_repair_now').length, 0);
+    } finally {
+        apiCore.invoke = originalInvoke;
+    }
+});
+
+test('AboutPage macOS 需手动下载提供 release_url 入口且失败信息为错误样式', async () => {
+    const AboutPage = loadTsModule(path.join(__dirname, 'pages/AboutPage.tsx')).default;
+    const urls = [];
+    const baseProps = {
+        busy: false, onCheck: () => {}, onDownload: () => {}, onInstall: () => {},
+        onOpenExternal: (url) => urls.push(url), compatReport: null, compatBusy: false,
+        compatCopied: false, onRunCompatCheck: () => {}, onCopyCompatSummary: () => {}, section: 'about',
+    };
+    const appInfo = {
+        version: '1.2.0', product: 'Codex Switch', repository: 'weyham/cx-switch',
+        update_source: 'GitHub Releases', update_status: '需手动下载', update_note: '当前平台需要从 Release 页面手动下载。',
+        available_version: '1.3.0', release_url: 'https://github.com/weyham/cx-switch/releases/tag/v1.3.0',
+    };
+    await renderElement(() => react.createElement(AboutPage, {
+        ...baseProps, appInfo, message: '当前平台需要从 Release 页面手动下载。',
+    }));
+    assert.match(html, /class="msg ok"/);
+    button('前往 Release 页面手动下载').onClick();
+    assert.deepEqual(urls, ['https://github.com/weyham/cx-switch/releases/tag/v1.3.0']);
+
+    resetAppHarness();
+    await renderElement(() => react.createElement(AboutPage, {
+        ...baseProps, appInfo: { ...appInfo, update_status: '检查失败' }, message: '下载更新失败：校验不通过',
+    }));
+    assert.match(html, /class="msg err"/);
+    assert.doesNotMatch(html, /class="msg ok"/);
+
+    resetAppHarness();
+    await renderElement(() => react.createElement(AboutPage, {
+        ...baseProps, appInfo: { ...appInfo, update_status: '检查失败', update_note: '校验失败详情' }, message: '更新链路未完成或校验失败，已安全停止。',
+    }));
+    assert.match(html, /class="msg err"/);
+});
+
+test('reasoning 字段经配置行转换、导入导出与默认回退不丢失', () => {
+    const types = loadTsModule(path.join(__dirname, 'types.ts'));
+    const cfg = {
+        listen: '127.0.0.1:8788', log_level: 'info', log_file: '', orphan_header: true,
+        entry_order: ['b', 'a'],
+        entries: {
+            a: { display_name: 'A', enabled: true, upstream: 'https://a.example/v1', models: [], compat: {} },
+            b: {
+                display_name: 'B', enabled: true, upstream: 'https://b.example/v1', compat: {},
+                models: [
+                    { id: 'm1', context_window: 128000, supported_reasoning_levels: ['max', 'low'], default_reasoning_level: 'max', input_modalities: ['text', 'image'] },
+                    { id: 'm2', supported_reasoning_levels: ['low', 'medium'], default_reasoning_level: 'ultra' },
+                ],
+            },
+        },
+    };
+    const rows = types.toEntryRows(cfg);
+    assert.deepEqual(rows.map((r) => r.key), ['b', 'a']);
+    assert.deepEqual(rows[0].models[0].supported_reasoning_levels, ['max', 'low']);
+    assert.deepEqual(rows[0].models[0].input_modalities, ['text', 'image']);
+    const roundtrip = types.toConfig(rows, cfg);
+    const saved = roundtrip.entries.b.models;
+    assert.deepEqual(saved[0].supported_reasoning_levels, ['low', 'max']);
+    assert.equal(saved[0].default_reasoning_level, 'max');
+    assert.equal(saved[1].default_reasoning_level, 'medium');
+    const exported = types.exportRoutesPayload(rows);
+    assert.ok(!/api_key|apiKey/i.test(exported));
+    const imported = types.parseRoutesImport(exported);
+    assert.deepEqual(imported.b.models[0].supported_reasoning_levels, ['low', 'max']);
+    assert.deepEqual(imported.b.models[0].input_modalities, ['text', 'image']);
+});
+
+test('严重程度纯函数 critical/warning/null 优先级与边界', () => {
+    const { taskSeverity } = loadTsModule(path.join(__dirname, 'repairSeverity.ts'));
+    const base = {
+        lineageBreaksCount: 0, providerMismatch: null, modelMismatch: null, cwdExists: true,
+        staleRootsCount: 0, oversizedImages: 0, hasComplexCheckpoint: false, isParentOfOthers: false,
+    };
+    assert.equal(taskSeverity({ ...base }), null);
+    assert.equal(taskSeverity({ ...base, lineageBreaksCount: 1 }), 'critical');
+    assert.equal(taskSeverity({ ...base, providerMismatch: 'custom' }), 'critical');
+    assert.equal(taskSeverity({ ...base, modelMismatch: 'old' }), 'critical');
+    assert.equal(taskSeverity({ ...base, cwdExists: false }), 'critical');
+    assert.equal(taskSeverity({ ...base, staleRootsCount: 1 }), 'warning');
+    assert.equal(taskSeverity({ ...base, oversizedImages: 1 }), 'warning');
+    assert.equal(taskSeverity({ ...base, hasComplexCheckpoint: true }), 'warning');
+    assert.equal(taskSeverity({ ...base, isParentOfOthers: true }), 'warning');
+    assert.equal(taskSeverity({ ...base, providerMismatch: 'custom', staleRootsCount: 3, cwdExists: false }), 'critical');
+});
+
+test('诊断行严重程度配色与当前筛选摘要（深扫为空不回退盘点计数）', async () => {
+    resetAppHarness();
+    const base = {
+        project: 'demo', projectSource: 'assignment', cwdExists: true, archived: false, source: 'normal',
+        modelProvider: 'openai', modelMismatch: null, providerMismatch: null,
+        staleRootsCount: 0, lineageBreaksCount: 0, oversizedImages: 0,
+        hasComplexCheckpoint: false, isParentOfOthers: false,
+    };
+    inventoryTasks = [
+        { ...base, threadId: 'r-prov', title: '仅提供商冲突', modelProvider: 'custom', providerMismatch: 'custom' },
+        { ...base, threadId: 'r-model', title: '模型失效项', modelMismatch: 'old-model' },
+        { ...base, threadId: 'r-lineage', title: '血缘断链项', lineageBreaksCount: 2 },
+        { ...base, threadId: 'r-cwd', title: '目录不存在项', cwdExists: false },
+        { ...base, threadId: 'r-both', title: '混合冲突项', modelProvider: 'custom', providerMismatch: 'custom', staleRootsCount: 1 },
+        { ...base, threadId: 'w-img', title: '图片项', oversizedImages: 2 },
+        { ...base, threadId: 'w-roots', title: '失效根项', staleRootsCount: 1 },
+        { ...base, threadId: 'w-complex', title: '复杂检查点项', hasComplexCheckpoint: true },
+        { ...base, threadId: 'w-parent', title: '被引用项', isParentOfOthers: true },
+        { ...base, threadId: 'n-ok', title: '正常任务' },
+        { ...base, threadId: 'arch-prov', title: '归档提供商冲突', modelProvider: 'custom', providerMismatch: 'custom', archived: true },
+    ];
+    tasks = [];
+    render();
+    await tick();
+    navigate('任务');
+    await tick();
+    await button('深度诊断').onClick();
+    await tick();
+    const rowHtml = (title) => {
+        const row = nodes.find(e => e.type === 'div' && typeof e.props.className === 'string' &&
+            e.props.className.split(' ')[0] === 'tc-row' && ssr(e).includes(title));
+        assert.ok(row, 'missing row ' + title);
+        return ssr(row);
+    };
+    assert.match(rowHtml('仅提供商冲突'), /tc-row tc-row-critical/);
+    assert.match(rowHtml('仅提供商冲突'), /chip error-chip">提供商失效</);
+    assert.match(rowHtml('模型失效项'), /chip error-chip">模型失效</);
+    assert.match(rowHtml('血缘断链项'), /chip error-chip">血缘断链 ×2</);
+    assert.match(rowHtml('目录不存在项'), /chip error-chip">工作目录不存在</);
+    const bothHtml = rowHtml('混合冲突项');
+    assert.match(bothHtml, /tc-row tc-row-critical/);
+    assert.match(bothHtml, /chip error-chip">提供商失效</);
+    assert.match(bothHtml, /chip warn-chip">目录失效</);
+    assert.match(rowHtml('图片项'), /tc-row tc-row-warning/);
+    assert.match(rowHtml('图片项'), /chip warn-chip">图片瘦身 ×2</);
+    assert.match(rowHtml('失效根项'), /tc-row tc-row-warning/);
+    assert.match(rowHtml('失效根项'), /chip warn-chip">目录失效</);
+    assert.match(rowHtml('复杂检查点项'), /chip warn-chip">复杂检查点</);
+    assert.match(rowHtml('被引用项'), /chip warn-chip">被其他任务引用</);
+    assert.match(rowHtml('正常任务').slice(0, 80), /class="tc-row"/);
+    assert.match(html, /当前筛选：独立可修复 0 项 · 需更改提供商 2 项/);
+    assert.doesNotMatch(html, /未发现待修复问题/);
+    assert.doesNotMatch(html, /上次深度诊断.*独立可修复 [1-9]/);
+    assert.match(html, /默认目标模型 selected-model/);
+
+    tasks = [task('r-model', { modelMismatch: 'old-model' })];
+    await button('深度诊断').onClick();
+    await tick();
+    assert.match(html, /当前筛选：独立可修复 1 项 · 需更改提供商 2 项/);
+    assert.equal(box('模型失效项').checked, true);
+    assert.equal(box('模型失效项').disabled, false);
+
+    const provSelect = () => nodes.find(e => e.type === 'select' && e.props['aria-label'] === '提供商筛选').props;
+    provSelect().onChange({ target: { value: 'custom' } });
+    render();
+    assert.match(html, /当前筛选：独立可修复 0 项 · 需更改提供商 2 项/);
+    assert.doesNotMatch(html, /模型失效项/);
+});
+
+async function mountProviderModal(taskList, onSuccess) {
+    const modal = loadTsModule(path.join(__dirname, 'components/ChangeProviderModal.tsx')).default;
+    resetAppHarness();
+    const results = [];
+    await renderElement(() => react.createElement(modal, {
+        tasks: taskList,
+        registeredProviders: [{ id: 'openai', name: 'OpenAI', isActive: true }],
+        defaultProvider: 'openai', codexRunning: false,
+        onClose: () => {},
+        onSuccess: (report, tp) => { results.push({ report, tp }); onSuccess?.(report, tp); },
+    }));
+    return results;
+}
+function mixedTasks(rCount, sCount) {
+    return [
+        ...Array.from({ length: rCount }, (_, i) => ({ threadId: 'r-' + i, title: '普通' + i, source: 'normal' })),
+        ...Array.from({ length: sCount }, (_, i) => ({ threadId: 's-' + i, title: '子' + i, source: 'subagent' })),
+    ];
+}
+async function confirmMixedSubmit() {
+    byAria('单独确认子代理风险', 'input').onChange({ target: { checked: true } });
+    render();
+    const btn = button('按顺序入队');
+    assert.equal(btn.disabled, false);
+    await btn.onClick();
+    await tick();
+    await tick();
+}
+
+test('混合更改提供商确认后严格按普通批到子代理批串行入队并合并一次结果', async () => {
+    const results = await mountProviderModal(mixedTasks(2, 3));
+    assert.match(html, /按顺序入队（普通 2 → 子代理 3）/);
+    enqueueProviderChangeMock = (args) => {
+        assert.equal(args.threadIds.includes('r-0') && args.threadIds.includes('s-0'), false, '绝不混批');
+        if (args.threadIds[0].startsWith('r-')) {
+            return { enqueued: 1, skipped: [{ threadId: 'r-1', reason: '已是目标提供商' }] };
+        }
+        return { enqueued: 3, skipped: [] };
+    };
+    await confirmMixedSubmit();
+    assert.deepEqual(callArgs('enqueue_provider_change').map(c => c.threadIds), [['r-0', 'r-1'], ['s-0', 's-1', 's-2']]);
+    assert.equal(results.length, 1);
+    assert.equal(results[0].tp, 'openai');
+    assert.deepEqual(results[0].report, {
+        enqueued: 4,
+        skipped: [{ threadId: 'r-1', reason: '已是目标提供商' }],
+    });
+    assert.equal(callArgs('approve_subagent_migration').length, 0);
+});
+
+test('普通批 throw 时显示错误并保留弹窗且完全不调用第二批', async () => {
+    const results = await mountProviderModal(mixedTasks(2, 2));
+    enqueueProviderChangeMock = () => Promise.reject('regular-boom');
+    await confirmMixedSubmit();
+    assert.equal(callArgs('enqueue_provider_change').length, 1);
+    assert.deepEqual(callArgs('enqueue_provider_change')[0].threadIds, ['r-0', 'r-1']);
+    assert.equal(results.length, 0);
+    assert.ok(dialog());
+    assert.match(html, /普通任务批入队失败/);
+    assert.match(html, /regular-boom/);
+    assert.equal(callArgs('approve_subagent_migration').length, 0);
+});
+
+test('普通批 enqueued=0 时不提交子代理并把子代理全部标为停止未入队', async () => {
+    const results = await mountProviderModal(mixedTasks(2, 3));
+    enqueueProviderChangeMock = () => ({
+        enqueued: 0,
+        skipped: [{ threadId: 'r-0', reason: '已是目标提供商' }],
+    });
+    await confirmMixedSubmit();
+    assert.equal(callArgs('enqueue_provider_change').length, 1);
+    assert.equal(results.length, 1);
+    assert.equal(results[0].report.enqueued, 0);
+    assert.equal(results[0].report.skipped.length, 4);
+    const subSkipped = results[0].report.skipped.filter(x => x.threadId.startsWith('s-'));
+    assert.deepEqual(subSkipped.map(x => x.threadId), ['s-0', 's-1', 's-2']);
+    for (const item of subSkipped) {
+        assert.equal(item.reason, '普通任务均未入队，已停止后续子代理提交');
+    }
+    assert.equal(callArgs('approve_subagent_migration').length, 0);
+});
+
+test('子代理批 throw 时不重复普通批并把子代理未入队原因合并进报告', async () => {
+    const results = await mountProviderModal(mixedTasks(2, 3));
+    enqueueProviderChangeMock = (args) => {
+        if (args.threadIds[0].startsWith('r-')) return { enqueued: 2, skipped: [] };
+        return Promise.reject('sub-boom');
+    };
+    await confirmMixedSubmit();
+    assert.deepEqual(callArgs('enqueue_provider_change').map(c => c.threadIds), [['r-0', 'r-1'], ['s-0', 's-1', 's-2']]);
+    assert.equal(results.length, 1);
+    assert.equal(results[0].report.enqueued, 2);
+    assert.deepEqual(results[0].report.skipped, [
+        { threadId: 's-0', title: '子0', reason: '未入队：sub-boom' },
+        { threadId: 's-1', title: '子1', reason: '未入队：sub-boom' },
+        { threadId: 's-2', title: '子2', reason: '未入队：sub-boom' },
+    ]);
+    assert.equal(callArgs('approve_subagent_migration').length, 0);
+});
+
+test('行内子代理来源 chip 与项目名继承自父任务可同时展示且不算严重程度', async () => {
+    resetAppHarness();
+    inventoryTasks = [
+        { threadId: 'sub-inherit', title: '子代理继承项', source: 'subagent', project: 'Alpha',
+          projectSource: 'parent', parentThreadId: 'p1', cwdExists: true, archived: false },
+        { threadId: 'normal-ok', title: '普通归属项', source: 'normal', project: 'Alpha',
+          projectSource: 'assignment', cwdExists: true, archived: false },
+    ];
+    render();
+    await tick();
+    navigate('任务');
+    await tick();
+    const rowHtml = (title) => {
+        const row = nodes.find(e => e.type === 'div' && typeof e.props.className === 'string' &&
+            e.props.className.split(' ')[0] === 'tc-row' && ssr(e).includes(title));
+        return ssr(row);
+    };
+    const subRow = rowHtml('子代理继承项');
+    assert.match(subRow, /子代理 \/ fork/);
+    assert.match(subRow, /项目名继承自父任务/);
+    assert.match(subRow.slice(0, 60), /class="tc-row"/);
+    assert.doesNotMatch(subRow, /tc-row-critical|tc-row-warning/);
+    assert.doesNotMatch(rowHtml('普通归属项'), /子代理 \/ fork/);
+});
+
+test('排队任务 checkbox 可选用于归档删除，但禁止重复修复/迁移/图片/cwd 入队', async () => {
+    resetAppHarness();
+    inventoryTasks = [
+        { threadId: 'q-pend', title: '排队普通任务', project: 'demo', projectSource: 'assignment',
+          source: 'normal', modelProvider: 'custom', cwdExists: true, archived: false,
+          oversizedImages: 2, modelMismatch: 'old-a' },
+        { threadId: 'q-val', title: '待验子代理排队', project: 'demo', projectSource: 'assignment',
+          source: 'subagent', modelProvider: 'custom', cwdExists: false, archived: false,
+          oversizedImages: 3, requiresValidation: true },
+    ];
+    queue = {
+        codex_running: false, executing: false,
+        queue: {
+            targetModel: 'selected-model', targetProvider: 'openai',
+            items: [
+                { threadId: 'q-pend', title: '排队普通任务', status: 'pending' },
+                { threadId: 'q-val', title: '待验子代理排队', status: 'pending', requiresValidation: true },
+            ],
+        },
+    };
+    tasks = [];
+    render();
+    await tick();
+    navigate('任务');
+    await tick();
+    await tick();
+
+    assert.ok(box('排队普通任务'), '排队普通任务 checkbox 必须渲染');
+    assert.ok(box('待验子代理排队'), 'requiresValidation 任务 checkbox 必须渲染');
+    assert.equal(box('排队普通任务').disabled, false);
+    assert.equal(box('待验子代理排队').disabled, false);
+
+    toggle('排队普通任务');
+    toggle('待验子代理排队');
+    assert.equal(box('排队普通任务').checked, true);
+    assert.match(html, /已选 2 \/ 2 · 其中排队 2/);
+    assert.equal(button('更改提供商 (0)').disabled, true);
+    button('更改提供商 (0)').onClick();
+    render();
+    assert.equal(dialog(), undefined);
+
+    const repairBtn = buttons('修复所选 (0)')[0];
+    assert.ok(repairBtn, '修复按钮计数应为 0');
+    assert.equal(repairBtn.props.disabled, true);
+    await repairBtn.props.onClick();
+    assert.equal(callArgs('enqueue_unified_repairs').length, 0);
+    assert.equal(buttonExact('图片瘦身预览').disabled, true);
+    buttonExact('图片瘦身预览').onClick();
+    render();
+    assert.equal(dialog(), undefined);
+    assert.equal(callArgs('list_thread_images').length, 0);
+    assert.equal(buttons('修复工作目录').length, 0);
+    assert.equal(callArgs('enqueue_provider_change').length, 0);
+    assert.equal(callArgs('enqueue_image_slim').length, 0);
+    assert.equal(callArgs('enqueue_cwd_repair').length, 0);
+
+    assert.equal(buttonExact('归档').disabled, false);
+    await buttonExact('归档').onClick();
+    await tick();
+    const archiveCalls = callArgs('manage_codex_tasks').filter(c => c.action === 'archive');
+    assert.equal(archiveCalls.length, 1);
+    assert.deepEqual(new Set(archiveCalls[0].threadIds), new Set(['q-pend', 'q-val']));
+
+    assert.equal(buttonExact('删除').disabled, false);
+    buttonExact('删除').onClick();
+    render();
+    assert.ok(dialog());
+    assert.match(html, /其中 2 个任务仍在队列中，删除成功后将同时取消对应队列项；删除失败或中止则保留队列项/);
+    const invBefore = callArgs('list_codex_tasks').length;
+    await buttonExact('确认删除').onClick();
+    await tick();
+    await tick();
+    const deleteCalls = callArgs('manage_codex_tasks').filter(c => c.action === 'delete');
+    assert.equal(deleteCalls.length, 1);
+    assert.deepEqual(new Set(deleteCalls[0].threadIds), new Set(['q-pend', 'q-val']));
+    assert.ok(callArgs('list_codex_tasks').length > invBefore, '删除后必须重新 loadInventory');
+    assert.equal(callArgs('cancel_auto_repair_item').length, 0, 'UI 不得自行取消队列项');
+});
+
+test('全选与项目全选包含排队任务时各动作资格隔离且非排队流程不回归', async () => {
+    resetAppHarness();
+    inventoryTasks = [
+        { threadId: 'q-img', title: '排队图片项', project: 'demo', projectSource: 'assignment',
+          source: 'normal', modelProvider: 'openai', cwdExists: false, archived: false, oversizedImages: 4 },
+        { threadId: 'n-fix', title: '普通修复项', project: 'demo', projectSource: 'assignment',
+          source: 'normal', modelProvider: 'openai', cwdExists: true, archived: false, oversizedImages: 1 },
+        { threadId: 'n-other', title: '普通其他项', project: 'demo', projectSource: 'assignment',
+          source: 'normal', modelProvider: 'openai', cwdExists: true, archived: false, oversizedImages: 0 },
+    ];
+    tasks = [task('n-fix', { modelMismatch: 'old-model', oversizedImages: 1 })];
+    queue = {
+        codex_running: false, executing: false,
+        queue: { targetModel: 'selected-model', items: [{ threadId: 'q-img', title: '排队图片项', status: 'pending' }] },
+    };
+    render();
+    await tick();
+    navigate('任务');
+    await tick();
+    await tick();
+
+    await button('深度诊断').onClick();
+    await tick();
+    byAria('全选项目 demo', 'input').onChange();
+    render();
+    assert.equal(box('排队图片项').checked, true);
+    assert.equal(box('普通修复项').checked, true);
+    assert.match(html, /已选 3 \/ 3 · 其中排队 1/);
+    assert.equal(button('更改提供商 (2)').disabled, false);
+    button('更改提供商 (2)').onClick();
+    render();
+    assert.ok(dialog(), '非排队的 2 个任务可正常打开更改提供商弹窗');
+    assert.match(html, /更改提供商（2 个任务）/);
+    dialog().props.onCancel();
+    render();
+
+    assert.equal(buttonExact('图片瘦身预览').disabled, true);
+    assert.equal(buttonExact('图片瘦身预览').title, '图片瘦身需逐任务预览，请每次只选择 1 个任务');
+    buttonExact('图片瘦身预览').onClick();
+    render();
+    assert.equal(dialog(), undefined);
+    assert.equal(callArgs('enqueue_image_slim').length, 0);
+    assert.equal(buttons('修复工作目录').length, 0, '排队任务即使 cwdExists=false 也不进 cwd 修复');
+    assert.equal(buttonExact('删除').disabled, false);
+    assert.equal(buttonExact('归档').disabled, false);
+
+    // 顶部全选切换：取消全选再全选均正确保留/清除排队项
+    byAria('全选', 'input').onChange();
+    render();
+    assert.equal(box('排队图片项').checked, false);
+    byAria('全选', 'input').onChange();
+    render();
+    assert.equal(box('排队图片项').checked, true);
+    assert.equal(button('修复所选 (1)').disabled, false);
+    await button('修复所选 (1)').onClick();
+    await tick();
+    assert.deepEqual(callArgs('enqueue_unified_repairs').at(-1), { threadIds: ['n-fix'] });
+});
+
+function imgItem(id, extra = {}) {
+    return {
+        imageId: id, shardRef: 'shard-a', timestamp: '2026-10-01T12:00:00Z',
+        mime: 'image/png', byteSize: 131072, width: 1024, height: 768,
+        thumbnailDataUrl: 'data:image/png;base64,' + id, defaultAction: 'slim',
+        writable: true, ...extra,
+    };
+}
+async function mountImageDialog(props = {}) {
+    const modal = loadTsModule(path.join(__dirname, 'components/ImageSlimSelectionDialog.tsx')).default;
+    calls.length = 0;
+    const done = [];
+    let closed = 0;
+    await renderElement(() => react.createElement(modal, {
+        threadId: 'task-img', title: '图片任务', shardFormat: '.jsonl',
+        onClose: () => { closed += 1; },
+        onDone: (r) => done.push(r),
+        ...props,
+    }));
+    await tick();
+    return { done, closedCount: () => closed };
+}
+const submitImageBtn = () => buttonExact('确认入队（不自动执行）');
+
+test('图片分页 12 张、跨页保留选择、稀疏 overrides 与缩略图字段渲染', async () => {
+    const p1 = Array.from({ length: 12 }, (_, i) => imgItem('img-' + i, {
+        defaultAction: i < 6 ? 'slim' : 'keep',
+        writable: i !== 6,
+    }));
+    const p2 = [imgItem('img-12', { defaultAction: 'slim' }), imgItem('img-13', { defaultAction: 'keep' })];
+    imageListMock = (args) => args.cursor === 'cursor-2'
+        ? { threadId: args.threadId, items: p2, nextCursor: null, sourceFingerprint: 'fp-2', writable: true }
+        : { threadId: args.threadId, items: p1, nextCursor: 'cursor-2', sourceFingerprint: 'fp-1', writable: true };
+    const ctx = await mountImageDialog();
+    assert.deepEqual(callArgs('list_thread_images')[0], { threadId: 'task-img', cursor: null, pageSize: 12 });
+    assert.equal(nodes.filter(e => e.props && e.props['data-image-id']).length, 12);
+    assert.match(html, /data:image\/png;base64,img-0/);
+    assert.match(html, /128\.0 KB/);
+    assert.match(html, /2026-10-01T12:00:00Z/);
+    assert.match(html, /1024×768/);
+    assert.match(html, /默认：瘦身/);
+    assert.match(html, /默认：保留/);
+    assert.match(html, /只读/);
+    assert.equal(byAria('瘦身图片 img-6', 'button').disabled, true);
+    assert.match(html, /第 1 页/);
+    assert.match(html, /还有下一页/);
+    assert.match(html, /共选择瘦身 6 \/ 保留 6/);
+
+    byAria('保留图片 img-1', 'button').onClick();
+    render();
+    assert.match(html, /共选择瘦身 5 \/ 保留 7/);
+    byAria('瘦身图片 img-1', 'button').onClick();
+    render();
+    assert.match(html, /共选择瘦身 6 \/ 保留 6/);
+    byAria('保留图片 img-1', 'button').onClick();
+    byAria('瘦身图片 img-6', 'button').onClick();
+    render();
+    assert.equal(callArgs('enqueue_image_slim_selection').length, 0);
+
+    buttonExact('下一步').onClick();
+    await tick();
+    await tick();
+    assert.deepEqual(callArgs('list_thread_images')[1], { threadId: 'task-img', cursor: 'cursor-2', pageSize: 12 });
+    assert.match(html, /第 2 页/);
+    assert.match(html, /没有下一页/);
+    assert.equal(buttonExact('下一步').disabled, true);
+    assert.match(html, /共选择瘦身 6 \/ 保留 8/);
+    byAria('保留图片 img-12', 'button').onClick();
+    render();
+    assert.match(html, /共选择瘦身 5 \/ 保留 9/);
+
+    buttonExact('上一步').onClick();
+    await tick();
+    await tick();
+    assert.equal(byAria('保留图片 img-1', 'button').disabled, false);
+    assert.match(html, /共选择瘦身 5 \/ 保留 9/);
+    assert.match(html, /data-image-id="img-1" data-action="keep"/);
+    buttonExact('下一步').onClick();
+    await tick();
+    await tick();
+    assert.match(html, /data-image-id="img-12" data-action="keep"/);
+
+    await submitImageBtn().onClick();
+    await tick();
+    const enq = callArgs('enqueue_image_slim_selection');
+    assert.equal(enq.length, 1);
+    assert.equal(enq[0].threadId, 'task-img');
+    assert.equal(enq[0].sourceFingerprint, 'fp-2');
+    assert.deepEqual(enq[0].overrides, [
+        { imageId: 'img-1', action: 'keep' },
+        { imageId: 'img-12', action: 'keep' },
+    ]);
+    assert.equal(ctx.done.length, 1);
+    assert.equal(ctx.done[0].enqueued, 1);
+});
+
+test('页面级全部保留/恢复默认/全部瘦身与仅写 slim 才可提交', async () => {
+    imageListMock = (args) => args.cursor === 'c2'
+        ? { threadId: 'task-img', items: [imgItem('b1', { defaultAction: 'slim' })],
+            nextCursor: null, sourceFingerprint: 'fp-b', writable: true }
+        : { threadId: 'task-img', items: [
+            imgItem('a1', { defaultAction: 'slim' }), imgItem('a2', { defaultAction: 'slim' }),
+            imgItem('a3', { defaultAction: 'keep' }), imgItem('ro', { defaultAction: 'keep', writable: false }),
+        ], nextCursor: 'c2', sourceFingerprint: 'fp-a', writable: true };
+    await mountImageDialog();
+    buttonExact('本页全部保留').onClick();
+    render();
+    assert.match(html, /共选择瘦身 0 \/ 保留 4/);
+    assert.equal(submitImageBtn().disabled, true);
+    assert.match(html, /当前没有可写且最终选择「瘦身」的图片/);
+    byAria('保留图片 ro', 'button').onClick();
+    render();
+    assert.equal(byAria('保留图片 ro', 'button').disabled, true);
+
+    buttonExact('恢复本页默认').onClick();
+    render();
+    assert.match(html, /共选择瘦身 2 \/ 保留 2/);
+    assert.equal(submitImageBtn().disabled, false);
+    buttonExact('下一步').onClick();
+    await tick();
+    await tick();
+    buttonExact('本页全部保留').onClick();
+    render();
+    assert.match(html, /共选择瘦身 2 \/ 保留 3/);
+    assert.equal(submitImageBtn().disabled, false, '跨页仍有 slim 项应保持可提交');
+    await submitImageBtn().onClick();
+    await tick();
+    assert.deepEqual(callArgs('enqueue_image_slim_selection')[0].overrides, [{ imageId: 'b1', action: 'keep' }]);
+
+    const ctx2 = await mountImageDialog();
+    assert.ok(ctx2);
+    buttonExact('本页全部瘦身').onClick();
+    render();
+    await submitImageBtn().onClick();
+    await tick();
+    assert.deepEqual(callArgs('enqueue_image_slim_selection').at(-1).overrides, [{ imageId: 'a3', action: 'slim' }]);
+});
+
+test('只读 .zst、writable=false、无图片、加载失败状态明确且不可误提交', async () => {
+    imageListMock = () => ({ threadId: 'task-img', items: [imgItem('z1')], nextCursor: null, sourceFingerprint: 'fp-z', writable: true });
+    await mountImageDialog({ shardFormat: '.jsonl.zst' });
+    assert.match(html, /\.zst 压缩分片为只读预览/);
+    assert.equal(byAria('瘦身图片 z1', 'button').disabled, true);
+    assert.equal(byAria('保留图片 z1', 'button').disabled, true);
+    assert.equal(submitImageBtn().disabled, true);
+    await submitImageBtn().onClick();
+    assert.equal(callArgs('enqueue_image_slim_selection').length, 0);
+
+    imageListMock = () => ({ threadId: 'task-img', items: [imgItem('r1', { writable: false, defaultAction: 'slim' })],
+        nextCursor: null, sourceFingerprint: 'fp-r', writable: false });
+    await mountImageDialog();
+    assert.match(html, /只读（writable=false）|只读预览/);
+    assert.equal(submitImageBtn().disabled, true);
+    await submitImageBtn().onClick();
+    assert.equal(callArgs('enqueue_image_slim_selection').length, 0);
+
+    imageListMock = () => ({ threadId: 'task-img', items: [], nextCursor: null, sourceFingerprint: 'fp-e', writable: true });
+    await mountImageDialog();
+    assert.match(html, /没有可预览的图片/);
+    assert.equal(submitImageBtn().disabled, true);
+
+    let attempt = 0;
+    imageListMock = () => {
+        attempt += 1;
+        if (attempt === 1) throw new Error('预览读取失败');
+        return { threadId: 'task-img', items: [imgItem('ok1')], nextCursor: null, sourceFingerprint: 'fp-ok', writable: true };
+    };
+    await mountImageDialog();
+    assert.match(html, /加载图片预览失败/);
+    assert.match(html, /预览读取失败/);
+    assert.equal(submitImageBtn().disabled, true);
+    buttonExact('重试加载').onClick();
+    await tick();
+    await tick();
+    assert.equal(submitImageBtn().disabled, false);
+    assert.equal(callArgs('enqueue_image_slim_selection').length, 0);
+
+    resetAppHarness();
+    imageListMock = () => ({ threadId: 't-close', items: [imgItem('c1')], nextCursor: null, sourceFingerprint: 'fp-c', writable: true });
+    inventoryTasks = [{ threadId: 't-close', title: '关闭测试项', project: 'demo', projectSource: 'assignment',
+        source: 'normal', modelProvider: 'openai', cwdExists: true, archived: false, oversizedImages: 3 }];
+    render();
+    await tick();
+    navigate('任务');
+    await tick();
+    byAria('图片瘦身预览 t-close').onClick();
+    await tick();
+    assert.ok(dialog());
+    assert.equal(callArgs('list_thread_images').length, 1);
+    dialog().props.onCancel();
+    render();
+    assert.equal(dialog(), undefined);
+    assert.equal(callArgs('enqueue_image_slim_selection').length, 0);
+    byAria('图片瘦身预览 t-close').onClick();
+    await tick();
+    assert.ok(dialog());
+    assert.equal(callArgs('list_thread_images').length, 2, '重新打开必须重新加载预览');
+    assert.equal(callArgs('enqueue_image_slim').length, 0);
+});
+
+test('指纹变化提示重新预览且不自动重试，成功后入队不执行并防重复点击', async () => {
+    resetAppHarness();
+    let fpVersion = 1;
+    imageListMock = () => ({
+        threadId: 't-fp', items: [imgItem('fp-img')], nextCursor: null,
+        sourceFingerprint: 'fp-v' + fpVersion, writable: true,
+    });
+    let submitAttempts = 0;
+    let finishSubmit;
+    imageSlimSubmitMock = () => {
+        submitAttempts += 1;
+        if (submitAttempts === 1) return Promise.reject('source fingerprint changed 指纹变化');
+        return new Promise(resolve => { finishSubmit = resolve; });
+    };
+    inventoryTasks = [{ threadId: 't-fp', title: '指纹测试项', project: 'demo', projectSource: 'assignment',
+        source: 'normal', modelProvider: 'openai', cwdExists: true, archived: false, oversizedImages: 2 }];
+    render();
+    await tick();
+    navigate('任务');
+    await tick();
+    byAria('图片瘦身预览 t-fp').onClick();
+    await tick();
+    await tick();
+    await submitImageBtn().onClick();
+    await tick();
+    assert.equal(submitAttempts, 1, '指纹报错后不得自动重试写队列');
+    assert.ok(dialog());
+    assert.match(html, /任务内容或图片指纹已变化/);
+    assert.match(html, /重新预览/);
+    assert.equal(submitImageBtn().disabled, true);
+
+    fpVersion = 2;
+    buttonExact('重新预览').onClick();
+    await tick();
+    await tick();
+    assert.equal(submitAttempts, 1, '重新预览只读加载不应调用入队');
+    assert.equal(submitImageBtn().disabled, false);
+
+    const beforeAutoExec = callArgs('execute_auto_repair_now').length;
+    const beforeQueueFetch = callArgs('get_auto_repair_queue').length;
+    submitImageBtn().onClick();
+    submitImageBtn().onClick();
+    await tick();
+    assert.equal(submitAttempts, 2, '提交中重复点击必须防重入');
+    finishSubmit({ enqueued: 1, skipped: [] });
+    await tick();
+    await tick();
+    const enqCalls = callArgs('enqueue_image_slim_selection');
+    assert.equal(enqCalls.length, 2);
+    assert.deepEqual(enqCalls[1], { threadId: 't-fp', sourceFingerprint: 'fp-v2', overrides: [] });
+    assert.equal(dialog(), undefined, '入队交付后关闭预览窗口');
+    assert.match(html, /仅入队未执行/);
+    assert.match(html, /队列与迁移/);
+    assert.equal(callArgs('execute_auto_repair_now').length, beforeAutoExec, '入队后不得自动执行');
+    assert.ok(callArgs('get_auto_repair_queue').length > beforeQueueFetch, '入队后刷新队列');
+});
+
+test('批量图片瘦身预览与行入口同一预览窗且严格单任务可用', async () => {
+    resetAppHarness();
+    imageListMock = (args) => ({
+        threadId: args.threadId, items: [imgItem('one-' + args.threadId)],
+        nextCursor: null, sourceFingerprint: 'fp-' + args.threadId, writable: true,
+    });
+    inventoryTasks = [
+        { threadId: 'img-a', title: '图A任务', project: 'demo', projectSource: 'assignment',
+          source: 'normal', modelProvider: 'openai', cwdExists: true, archived: false, oversizedImages: 2 },
+        { threadId: 'img-b', title: '图B任务', project: 'demo', projectSource: 'assignment',
+          source: 'normal', modelProvider: 'openai', cwdExists: true, archived: false, oversizedImages: 2 },
+    ];
+    render();
+    await tick();
+    navigate('任务');
+    await tick();
+
+    toggle('图A任务');
+    toggle('图B任务');
+    const multiBtn = buttonExact('图片瘦身预览');
+    assert.equal(multiBtn.disabled, true);
+    assert.equal(multiBtn.title, '图片瘦身需逐任务预览，请每次只选择 1 个任务');
+    multiBtn.onClick();
+    render();
+    assert.equal(dialog(), undefined);
+    assert.doesNotMatch(html, /确认历史图片瘦身/);
+    assert.equal(callArgs('list_thread_images').length, 0);
+
+    toggle('图B任务');
+    const singleBtn = buttonExact('图片瘦身预览');
+    assert.equal(singleBtn.disabled, false);
+    singleBtn.onClick();
+    await tick();
+    assert.match(html, /选择图片瘦身 · 图A任务/);
+    assert.equal(callArgs('list_thread_images').at(-1).threadId, 'img-a');
+    dialog().props.onCancel();
+    render();
+
+    byAria('图片瘦身预览 img-a').onClick();
+    await tick();
+    assert.match(html, /选择图片瘦身 · 图A任务/);
+    assert.equal(callArgs('list_thread_images').at(-1).threadId, 'img-a');
+    dialog().props.onCancel();
+    render();
+    assert.equal(callArgs('enqueue_image_slim').length, 0);
+    assert.equal(callArgs('enqueue_image_slim_selection').length, 0);
+});
+
+async function mountEntryEditor(initialRow, onSaveSpy, extraProps = {}) {
+    const EntryModal = loadTsModule(path.join(__dirname, 'components/EntryEditorModal.tsx')).default;
+    await renderElement(() => react.createElement(EntryModal, {
+        initial: initialRow,
+        existingKeys: initialRow.isNew ? [] : [initialRow.key],
+        retiredKeys: [],
+        onRefreshKeys: () => {},
+        onSave: onSaveSpy,
+        onClose: () => {},
+        ...extraProps,
+    }));
+    await tick();
+}
+function blankPoolRow(keyVal, isNew) {
+    return {
+        key: keyVal, isNew, display_name: keyVal || '', enabled: true, preset: 'generic',
+        upstream: 'https://pool.example/v1', models: [],
+        web_search: 'note', web_search_note_max: '', multi_image_tool_mode: '',
+        image_slim_threshold_mb: '', image_slim_keep_recent: '', strip_encrypted_reasoning: false, balance: null,
+    };
+}
+
+test('默认单 Key 配置转换兼容、元数据剥离明文且不迁移旧 kimi2', () => {
+    const types = loadTsModule(path.join(__dirname, 'types.ts'));
+    const legacy = {
+        listen: '127.0.0.1:8788', log_level: 'info', log_file: '', orphan_header: true,
+        entries: {
+            kimi: { display_name: 'Kimi', enabled: true, upstream: 'https://k.example/v1', models: [], compat: {} },
+            kimi2: { display_name: 'Kimi2', enabled: true, upstream: 'https://k2.example/v1', models: [], compat: {} },
+        },
+    };
+    const legacyRows = types.toEntryRows(legacy);
+    assert.equal(legacyRows[0].keys, undefined);
+    assert.equal(legacyRows[1].keys, undefined);
+    assert.deepEqual(types.effectiveEntryKeys(undefined), [{ id: 'default', label: '默认 Key', enabled: true, priority: 0 }]);
+    const legacySaved = types.toConfig(legacyRows, legacy);
+    assert.equal('keys' in legacySaved.entries.kimi, false);
+    assert.equal(legacySaved.entries.kimi.upstream, legacy.entries.kimi.upstream);
+    assert.equal(legacySaved.entries.kimi.display_name, legacy.entries.kimi.display_name);
+    assert.equal(types.nextKeyPoolId(['default']), 'key-2');
+    assert.equal(types.nextKeyPoolId(['default', 'key-2']), 'key-3');
+
+    const poisoned = {
+        ...legacyRows[0],
+        keys: [{ id: 'key-2', label: '副号', enabled: true, priority: 2, apiKey: 'sk-SHOULD-NEVER-EXPORT' }],
+    };
+    const cleanCfg = types.toConfig([poisoned, { ...legacyRows[1], keys: [{ id: 'default', label: '二号主', enabled: true, priority: 0 }] }], legacy);
+    assert.deepEqual(cleanCfg.entries.kimi.keys, [{ id: 'key-2', label: '副号', enabled: true, priority: 2 }]);
+    assert.deepEqual(cleanCfg.entries.kimi2.keys, [{ id: 'default', label: '二号主', enabled: true, priority: 0 }]);
+    assert.ok(!JSON.stringify(cleanCfg).includes('SHOULD-NEVER-EXPORT'));
+    assert.equal(cleanCfg.entries.kimi.keys.length, 1);
+    assert.equal(cleanCfg.entries.kimi2.keys.length, 1);
+    const exported = types.exportRoutesPayload([poisoned]);
+    assert.ok(!/api_key|apiKey|SHOULD-NEVER-EXPORT/i.test(exported));
+    const imported = types.parseRoutesImport(JSON.stringify({
+        kind: 'halcyon-routes', version: 2,
+        entries: { kimi: { ...legacy.entries.kimi, keys: [{ id: 'key-2', label: '导入副号', enabled: true, priority: 1, apiKey: 'sk-IMPORT-LEAK' }] } },
+    }));
+    assert.deepEqual(imported.kimi.keys, [{ id: 'key-2', label: '导入副号', enabled: true, priority: 1 }]);
+});
+
+test('新入口未保存禁止写 secret，保存入口后独立 IPC 设密钥且元数据保存不含明文', async () => {
+    resetAppHarness();
+    const savedCalls = [];
+    await mountEntryEditor(blankPoolRow('pool-entry', true), async (row, pendingApiKey) => {
+        const cfg = loadTsModule(path.join(__dirname, 'types.ts')).toConfig([row], {});
+        savedCalls.push({ row, pendingApiKey, cfg });
+        return null;
+    });
+    assert.match(html, /API Key 池/);
+    assert.ok(html.includes('月额度重置优先，5h/周用于调控；活跃会话稳定，空闲30分钟后重选；仅明确配额错误且未输出时切换一次。'));
+    assert.match(html, /新入口需先点击底部「保存」/);
+
+    const secretInput = byAria('密钥输入 default', 'input');
+    secretInput.onChange({ target: { value: 'sk-new-secret-1111' } });
+    render();
+    byAria('设置 Key default', 'button').onClick();
+    await tick();
+    assert.equal(callArgs('set_entry_api_key').length, 0, '新入口未保存绝不能写 secret');
+    assert.equal(callArgs('save_config').length, 0);
+    assert.match(html, /请先保存入口/);
+
+    buttonExact('+ 添加 Key').onClick();
+    render();
+    buttonExact('+ 添加 Key').onClick();
+    render();
+    assert.ok(nodes.find(e => e.props && e.props['data-key-id'] === 'key-2'));
+    assert.ok(nodes.find(e => e.props && e.props['data-key-id'] === 'key-3'));
+    byAria('备注名 key-2', 'input').onChange({ target: { value: '主备二号' } });
+    byAria('优先级 key-2', 'input').onChange({ target: { value: 5 } });
+    render();
+
+    await buttonExact('保存').onClick();
+    await tick();
+    assert.equal(savedCalls.length, 1);
+    assert.equal(savedCalls[0].pendingApiKey, '', '底部保存入口不应携带密钥明文参数');
+    assert.equal(savedCalls[0].row.keys.length, 3);
+    assert.deepEqual(savedCalls[0].row.keys[1], { id: 'key-2', label: '主备二号', enabled: true, priority: 5 });
+    assert.ok(!JSON.stringify(savedCalls[0].cfg).includes('sk-new-secret-1111'));
+    assert.equal(callArgs('set_entry_api_key').length, 0, '底部保存不自动写入密码草稿');
+    assert.match(html, /入口已保存|已保存，现在可设置/);
+
+    byAria('密钥输入 key-2', 'input').onChange({ target: { value: 'sk-key-two-2222' } });
+    render();
+    await byAria('设置 Key key-2', 'button').onClick();
+    await tick();
+    await tick();
+    assert.deepEqual(callArgs('set_entry_api_key'), [{ entryKey: 'pool-entry', keyId: 'key-2', apiKey: 'sk-key-two-2222' }]);
+    assert.equal(callArgs('save_config').length, 0, '设置密钥只走独立 IPC 不调 save_config');
+    assert.equal(savedCalls.length, 1, '设置密钥不改入口配置保存次数');
+    assert.match(html, /\*\*\*2222/);
+    assert.doesNotMatch(html, /sk-key-two-2222/, '界面不回显明文');
+});
+
+test('删除 Key 走独立 IPC，删除失败显示错误且不移除元数据行', async () => {
+    resetAppHarness();
+    secretPoolStore = { 'pool-entry::key-2': '***9999', 'pool-entry::default': '***1111' };
+    const initial = {
+        ...blankPoolRow('pool-entry', false),
+        keys: [
+            { id: 'default', label: '默认 Key', enabled: true, priority: 0 },
+            { id: 'key-2', label: '备用二号', enabled: true, priority: 1 },
+        ],
+    };
+    const savedCalls = [];
+    await mountEntryEditor(initial, async (row, pending) => { savedCalls.push({ row, pending }); return null; });
+    assert.match(html, /\*\*\*9999/);
+    assert.deepEqual(callArgs('get_entry_key_statuses')[0], { entryKey: 'pool-entry' });
+
+    deleteKeyFailIds.add('key-2');
+    await byAria('删除 Key key-2', 'button').onClick();
+    await tick();
+    assert.deepEqual(callArgs('delete_entry_api_key'), [{ entryKey: 'pool-entry', keyId: 'key-2' }]);
+    assert.ok(nodes.find(e => e.props && e.props['data-key-id'] === 'key-2'), '删除失败元数据行必须保留');
+    assert.match(html, /删除 Key.*失败/);
+    assert.equal(savedCalls.length, 0);
+
+    deleteKeyFailIds.delete('key-2');
+    await byAria('删除 Key key-2', 'button').onClick();
+    await tick();
+    assert.equal(callArgs('delete_entry_api_key').length, 2);
+    assert.equal(nodes.find(e => e.props && e.props['data-key-id'] === 'key-2'), undefined, '删除成功后移除行');
+    assert.equal(savedCalls.length, 0, '删除密钥本身不调 onSave/save_config');
+
+    await buttonExact('保存').onClick();
+    await tick();
+    assert.equal(savedCalls.length, 1);
+    assert.deepEqual(savedCalls[0].row.keys.map(k => k.id), ['default']);
+    assert.equal(savedCalls[0].pending, '');
+});
+
+test('多 Key 用量分组独立展示不汇总、cooldown/未知状态与单 Key 回归', async () => {
+    resetAppHarness();
+    const UsagePage = loadTsModule(path.join(__dirname, 'pages/UsagePage.tsx')).default;
+    const now = Date.now();
+    const mkRow = (label, pct) => ({ label, pct, reset: null, reset_at_ms: now + 3600_000, detail: null, text: '' });
+    const refreshed = [];
+    const balances = [
+        {
+            name: 'multi-e', display_name: '多 Key 入口', preset: 'kimi', has_key: true,
+            status: 'ok', fetched_at_ms: now,
+            rows: [{ label: '不应出现的汇总窗口', pct: 99, reset: null, reset_at_ms: null, detail: null, text: '' }],
+            keys: [
+                { keyId: 'default', label: '主号 A', enabled: true, priority: 0, configured: true,
+                  masked: 'sk-...a111', rows: [mkRow('5小时', 20), mkRow('月额度', 40)], status: 'ok', fetchedAtMs: now - 60_000 },
+                { keyId: 'key-2', label: '备用 B', enabled: false, priority: 1, configured: true,
+                  masked: 'sk-...b222', rows: [mkRow('5小时', 70)], status: 'ok', cooldownUntilMs: now + 120_000 },
+                { keyId: 'key-3', label: '未知用量 C', enabled: true, priority: 2, configured: true,
+                  masked: 'sk-...c333', rows: null, status: '未知套餐额度' },
+                { keyId: 'key-4', label: '未配置 D', enabled: true, priority: 3, configured: false,
+                  masked: null, rows: null, status: '未配置 API Key' },
+            ],
+        },
+        {
+            name: 'single-e', display_name: '单 Key 入口', preset: 'glm', has_key: true,
+            status: 'ok', rows: [mkRow('周额度', 33)],
+        },
+    ];
+    await renderElement(() => react.createElement(UsagePage, {
+        status: null, balances, entryOrder: ['multi-e', 'single-e'], usageDisplay: 'used',
+        onChangeDisplay: () => {}, onRefreshAll: () => {},
+        onRefreshEntry: async (key) => { refreshed.push(key); }, onGoSettings: () => {},
+    }));
+    await tick();
+    const groups = nodes.filter(e => e.props && e.props.className === 'usage-key-group');
+    assert.equal(groups.length, 4);
+    const groupHtml = (keyId) => ssr(groups.find(g => g.props['data-key-id'] === keyId));
+    const gA = groupHtml('default');
+    assert.match(gA, /主号 A/);
+    assert.match(gA, /20%/);
+    assert.match(gA, /40%/);
+    assert.match(gA, /sk-\.\.\.a111/);
+    assert.match(gA, /启用/);
+    assert.ok(gA.indexOf('5小时') !== gA.lastIndexOf('月额度'), '不同窗口分行展示');
+    const gB = groupHtml('key-2');
+    assert.match(gB, /备用 B/);
+    assert.match(gB, /已停用/);
+    assert.match(gB, /冷却中/);
+    assert.match(gB, /70%/);
+    assert.doesNotMatch(gB, /20%|40%/);
+    assert.match(groupHtml('key-3'), /未知套餐额度/);
+    assert.match(groupHtml('key-4'), /未配置/);
+    assert.doesNotMatch(html, /不应出现的汇总窗口/, '多 Key 不把外层或彼此额度加成展示');
+    assert.match(html, /周额度/);
+    assert.match(html, /33%/);
+    const refreshBtns = nodes.filter(e => e.type === 'button' && e.props.children === '刷新');
+    await refreshBtns[0].props.onClick();
+    await tick();
+    assert.deepEqual(refreshed, ['multi-e']);
+});
+
+test('提供商/模型诊断 chip 新文案与回退、无 chip 场景及修复语义不回归', async () => {
+    resetAppHarness();
+    const base = {
+        project: 'demo', projectSource: 'assignment', cwdExists: true, archived: false, source: 'normal',
+        modelProvider: 'openai', modelMismatch: null, providerMismatch: null,
+        staleRootsCount: 0, lineageBreaksCount: 0, oversizedImages: 0,
+        hasComplexCheckpoint: false, isParentOfOthers: false,
+    };
+    inventoryTasks = [
+        { ...base, threadId: 'p-missing', title: '缺失提供商项', providerMismatch: 'gone-p', providerIssueKind: 'missing', modelMismatch: 'also-bad' },
+        { ...base, threadId: 'p-unavail', title: '失效提供商项', providerMismatch: 'p2', providerIssueKind: 'unavailable' },
+        { ...base, threadId: 'p-undef', title: '缺省类型项', providerMismatch: 'p3' },
+        { ...base, threadId: 'p-null', title: '空类型项', providerMismatch: 'p4', providerIssueKind: null },
+        { ...base, threadId: 'm-only', title: '纯模型失效项', modelMismatch: 'old-m' },
+        { ...base, threadId: 'halcyon-ok', title: '合法Halcyon项', modelProvider: 'halcyon' },
+    ];
+    tasks = [task('m-only', { modelMismatch: 'old-m' })];
+    render();
+    await tick();
+    navigate('任务');
+    await tick();
+    await button('深度诊断').onClick();
+    await tick();
+    const rowHtml = (title) => {
+        const row = nodes.find(e => e.type === 'div' && typeof e.props.className === 'string' &&
+            e.props.className.split(' ')[0] === 'tc-row' && ssr(e).includes(title));
+        assert.ok(row, 'missing row ' + title);
+        return ssr(row);
+    };
+    const miss = rowHtml('缺失提供商项');
+    assert.match(miss, /tc-row tc-row-critical/);
+    assert.match(miss, /chip error-chip">提供商不存在</);
+    assert.doesNotMatch(miss, /模型失效|提供商失效</);
+    assert.match(rowHtml('失效提供商项'), /chip error-chip">提供商失效</);
+    assert.doesNotMatch(rowHtml('失效提供商项'), /提供商不存在/);
+    assert.match(rowHtml('缺省类型项'), /chip error-chip">提供商失效</);
+    assert.match(rowHtml('空类型项'), /chip error-chip">提供商失效</);
+
+    const modelRow = rowHtml('纯模型失效项');
+    assert.match(modelRow, /chip error-chip">模型失效</);
+    assert.doesNotMatch(modelRow, /提供商失效|提供商不存在/);
+    assert.equal(box('纯模型失效项').checked, true);
+    assert.equal(box('纯模型失效项').disabled, false);
+
+    const okRow = rowHtml('合法Halcyon项');
+    assert.match(okRow.slice(0, 60), /class="tc-row"/);
+    assert.doesNotMatch(okRow, /提供商失效|提供商不存在|模型失效/);
+    assert.doesNotMatch(html, /提供商不一致|>模型不匹配</);
+    assert.equal(button('修复所选 (1)').disabled, false);
+    await button('修复所选 (1)').onClick();
+    await tick();
+    assert.deepEqual(callArgs('enqueue_unified_repairs').at(-1), { threadIds: ['m-only'] });
+    const Drawer = loadTsModule(path.join(__dirname, 'components/TaskDetailDrawer.tsx')).default;
+    const drawerHtml = ssr(react.createElement(Drawer, {
+        detail: {
+            summary: {
+                threadId: 'drawer-m', title: '抽屉项', project: 'demo', projectSource: 'assignment',
+                cwd: null, cwdExists: true, modelProvider: 'openai', model: 'old-m', reasoningEffort: null,
+                source: 'normal', archived: false, createdAt: null, updatedAt: null, rolloutPath: null,
+                shardFormat: '.jsonl', shardCount: 1, totalBytes: 10, hasComplexCheckpoint: false,
+                providerMismatch: null, modelMismatch: 'old-m', canMigrate: true, migrateBlockReason: null,
+                staleRootsCount: 0, lineageBreaksCount: 0, oversizedImages: 0, isParentOfOthers: false,
+            },
+            shardFiles: [], staleRoots: [], lineageBreaks: [], replayError: null,
+        },
+        loading: false, error: null, codexRunning: false, actionBusy: false,
+        onClose: () => {}, onScanSingle: () => {}, onPreviewSingle: () => {},
+        onOpenChangeProvider: () => {}, onRename: async () => {}, onArchiveToggle: async () => {},
+        onOpenFolder: async () => {}, onRequestDelete: () => {},
+    }));
+    assert.match(drawerHtml, /模型失效/);
+    assert.doesNotMatch(drawerHtml, /模型不匹配/);
 });

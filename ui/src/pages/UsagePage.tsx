@@ -6,9 +6,11 @@ import QuotaMeter, {
   formatLocalReset,
 } from "../components/QuotaMeter";
 import {
+  hasMultiKeyPool,
   PRESET_META,
   type BalanceRow,
   type Preset,
+  type RouteKeyBalance,
   type RouteBalance,
   type Status,
   type UsageDisplay,
@@ -75,6 +77,93 @@ export default function UsagePage({
     }
   };
 
+  const renderBalanceRows = (rows: BalanceRow[], balanceHero: boolean) => {
+    const isBalance = balanceHero || rows.every((r) => r.pct == null);
+    if (isBalance) {
+      return (
+        <div className="usage-balance-hero">
+          {rows.map((r, i) => {
+            const parsed = parseBalanceDisplay(r);
+            return (
+              <div className="usage-balance-item" key={i}>
+                <span className="hint">{r.label}</span>
+                <div className="usage-balance-figure">{parsed.amount}</div>
+                <span className={`pill ${parsed.available ? "pill-ok" : "pill-warn"}`}>
+                  {parsed.available ? "可用" : "不可用"}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      );
+    }
+    return (
+      <div className="usage-plan-table">
+        <div className="usage-plan-row usage-plan-header">
+          <span>窗口</span>
+          <span>进度与节奏线</span>
+          <span className="usage-col-pct">{usageDisplay === "left" ? "剩余" : "已用"}</span>
+          <span className="usage-col-detail">明细</span>
+          <span className="usage-col-reset">倒计时 · 重置</span>
+        </div>
+        {rows.map((r, i) => {
+          const metrics = computeQuotaMetrics(r, usageDisplay, nowMs);
+          const countdown = formatCountdown(r.reset_at_ms, nowMs);
+          const resetText = formatLocalReset(r.reset_at_ms, r.reset);
+          return (
+            <div className="usage-plan-row" key={i}>
+              <span className="usage-col-label">{r.label}</span>
+              <div className="usage-col-meter">
+                {metrics ? (
+                  <QuotaMeter row={r} display={usageDisplay} nowMs={nowMs} />
+                ) : (
+                  <span className="hint">—</span>
+                )}
+              </div>
+              <span className={`usage-col-pct ${metrics ? `qm-text-${metrics.tone}` : ""}`}>
+                {metrics ? `${metrics.shownPct}%` : "—"}
+              </span>
+              <span className="usage-col-detail">{r.detail ?? "—"}</span>
+              <span className="usage-col-reset">
+                {countdown ? <strong>{countdown}</strong> : null}
+                {countdown && resetText ? " · " : ""}
+                {resetText ?? (!countdown ? "—" : "")}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
+  const renderKeyGroup = (k: RouteKeyBalance) => {
+    const age = formatFetchedAge(nowMs, k.fetchedAtMs);
+    const cooldownActive = k.cooldownUntilMs != null && k.cooldownUntilMs > nowMs;
+    return (
+      <div className="usage-key-group" key={k.keyId} data-key-id={k.keyId}>
+        <div className="usage-key-head">
+          <strong>{k.label || k.keyId}</strong>
+          <span className={`pill ${k.enabled ? "pill-ok" : "pill-muted"}`}>{k.enabled ? "启用" : "已停用"}</span>
+          <span className="hint">优先级 {k.priority}</span>
+          <span className="hint mono">{k.configured ? (k.masked ?? "***") : "未配置 Key"}</span>
+          {cooldownActive && (
+            <span className="pill pill-warn">冷却中 · {formatCountdown(k.cooldownUntilMs, nowMs)}</span>
+          )}
+        </div>
+        <div className="usage-key-meta hint">
+          <span>{age ? `更新于 ${age}` : '尚无更新时间'}</span>
+          {k.status && k.status !== "ok" && <span className="usage-key-status">状态：{k.status}</span>}
+        </div>
+        <div className="usage-key-rows">
+          {k.rows && k.rows.length > 0 ? (
+            renderBalanceRows(k.rows, false)
+          ) : (
+            <div className="usage-status">{k.status ?? (k.configured ? "未知用量" : "未配置 API Key")}</div>
+          )}
+        </div>
+      </div>
+    );
+  };
   return (
     <div className="page-body">
       <div className="page-head">
@@ -162,7 +251,9 @@ export default function UsagePage({
                 </button>
               </div>
 
-              {missingKey ? (
+              {hasMultiKeyPool(b) ? (
+                <div className="usage-key-groups">{b.keys!.map((k) => renderKeyGroup(k))}</div>
+              ) : missingKey ? (
                 <div className="usage-entry-empty">
                   <span className="hint">未配置受控 API Key，暂不查询上游用量。</span>
                   <button className="link-btn" onClick={onGoSettings}>
@@ -170,58 +261,7 @@ export default function UsagePage({
                   </button>
                 </div>
               ) : isOk ? (
-                isBalance ? (
-                  <div className="usage-balance-hero">
-                    {b.rows!.map((r, i) => {
-                      const parsed = parseBalanceDisplay(r);
-                      return (
-                        <div className="usage-balance-item" key={i}>
-                          <span className="hint">{r.label}</span>
-                          <div className="usage-balance-figure">{parsed.amount}</div>
-                          <span className={`pill ${parsed.available ? "pill-ok" : "pill-warn"}`}>
-                            {parsed.available ? "可用" : "不可用"}
-                          </span>
-                        </div>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <div className="usage-plan-table">
-                    <div className="usage-plan-row usage-plan-header">
-                      <span>窗口</span>
-                      <span>进度与节奏线</span>
-                      <span className="usage-col-pct">{usageDisplay === "left" ? "剩余" : "已用"}</span>
-                      <span className="usage-col-detail">明细</span>
-                      <span className="usage-col-reset">倒计时 · 重置</span>
-                    </div>
-                    {b.rows!.map((r, i) => {
-                      const metrics = computeQuotaMetrics(r, usageDisplay, nowMs);
-                      const countdown = formatCountdown(r.reset_at_ms, nowMs);
-                      const resetText = formatLocalReset(r.reset_at_ms, r.reset);
-                      return (
-                        <div className="usage-plan-row" key={i}>
-                          <span className="usage-col-label">{r.label}</span>
-                          <div className="usage-col-meter">
-                            {metrics ? (
-                              <QuotaMeter row={r} display={usageDisplay} nowMs={nowMs} />
-                            ) : (
-                              <span className="hint">—</span>
-                            )}
-                          </div>
-                          <span className={`usage-col-pct ${metrics ? `qm-text-${metrics.tone}` : ""}`}>
-                            {metrics ? `${metrics.shownPct}%` : "—"}
-                          </span>
-                          <span className="usage-col-detail">{r.detail ?? "—"}</span>
-                          <span className="usage-col-reset">
-                            {countdown ? <strong>{countdown}</strong> : null}
-                            {countdown && resetText ? " · " : ""}
-                            {resetText ?? (!countdown ? "—" : "")}
-                          </span>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )
+                renderBalanceRows(b.rows!, isBalance)
               ) : isFailed ? (
                 <div className="usage-entry-empty">
                   <span className="msg err inline-msg">{b.status}</span>

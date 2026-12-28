@@ -34,6 +34,7 @@ function newBlankEntry(): EntryRow {
     image_slim_keep_recent: "",
     strip_encrypted_reasoning: false,
     balance: null,
+    keys: undefined,
   };
 }
 
@@ -182,7 +183,7 @@ export default function SettingsPage({
 
     if (pendingApiKey) {
       try {
-        await invoke("set_entry_api_key", { key: normalized.key, apiKey: pendingApiKey });
+        await invoke("set_entry_api_key", { entryKey: normalized.key, keyId: "default", apiKey: pendingApiKey });
         onRefreshKeys();
         setMessage({
           kind: "ok",

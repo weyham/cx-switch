@@ -66,6 +66,65 @@ pub(crate) fn is_slimmable_image_line(line: &str, payload: &Value) -> bool {
         && line.len() > crate::codex_paths::MIN_SLIMMABLE_IMAGE_LINE_BYTES
 }
 
+/// 分片短身份（仅取文件名 SHA-256 前 8 字节 hex，不含目录或本机路径）。
+pub(crate) fn shard_short_ref(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    hex::encode(&Sha256::digest(name.as_bytes())[..8])
+}
+
+/// 稳定的单张图片 opaque id：分片短身份 + 物理行号 + `output` 数组下标。
+pub(crate) fn image_id_for(shard_ref: &str, line_idx: usize, part_idx: usize) -> String {
+    format!("{shard_ref}:{line_idx}:{part_idx}")
+}
+
+/// 若是含 `input_image` 的 `response_item` 行，返回 `(payload, timestamp)`（只解析一次 JSON）。
+pub(crate) fn image_entry_of_line(line: &str) -> Option<(Value, Option<String>)> {
+    if !line.contains("\"response_item\"") {
+        return None;
+    }
+    let record = serde_json::from_str::<Value>(line).ok()?;
+    if record.get("type").and_then(Value::as_str) != Some("response_item") {
+        return None;
+    }
+    let ts = record
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let payload = record.get("payload")?.clone();
+    if crate::rewrite::is_image_output(&payload) {
+        Some((payload, ts))
+    } else {
+        None
+    }
+}
+
+/// 计算一组分片的内容指纹（文件名 + 原始字节 SHA-256，按文件名排序汇总）。
+pub(crate) fn hash_shard_files(files: &[PathBuf]) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut ordered: Vec<&PathBuf> = files.iter().collect();
+    ordered.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    let mut outer = Sha256::new();
+    for p in ordered {
+        let mut f = std::fs::File::open(p).map_err(|_| "读取分片失败".to_string())?;
+        let mut inner = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = f.read(&mut buf).map_err(|_| "读取分片失败".to_string())?;
+            if n == 0 {
+                break;
+            }
+            inner.update(&buf[..n]);
+        }
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        outer.update((name.len() as u64).to_le_bytes());
+        outer.update(name.as_bytes());
+        outer.update(inner.finalize());
+    }
+    Ok(hex::encode(outer.finalize()))
+}
+
 /// 读取分片的首行文本（自动支持 `.jsonl` 与 `.jsonl.zst`）。
 pub fn read_shard_first_line(path: &Path) -> Result<String, String> {
     use std::io::{BufRead, Read};
@@ -393,6 +452,38 @@ pub fn slim_thread_images(
     roots: &[PathBuf],
     keep_recent: usize,
 ) -> Result<SlimImagesReport, String> {
+    slim_thread_images_inner(thread_id, roots, SlimTarget::KeepRecent(keep_recent))
+}
+
+/// 按显式 `image_id` 集合执行离线图片瘦身：仅改写选中的图片部分。
+/// 执行前复核分片内容指纹与预览一致；不一致或空选择均不改写任何文件。
+pub fn slim_thread_images_selected(
+    thread_id: &str,
+    roots: &[PathBuf],
+    selected_ids: &std::collections::BTreeSet<String>,
+    expected_fingerprint: &str,
+) -> Result<SlimImagesReport, String> {
+    if selected_ids.is_empty() {
+        return Ok(SlimImagesReport::default());
+    }
+    let all_files = collect_thread_files(roots, thread_id);
+    if hash_shard_files(&all_files)? != expected_fingerprint {
+        return Err("分片内容在入队后已变化，请重新预览后提交".to_string());
+    }
+    slim_thread_images_inner(thread_id, roots, SlimTarget::Explicit(selected_ids))
+}
+
+#[derive(Clone, Copy)]
+enum SlimTarget<'a> {
+    KeepRecent(usize),
+    Explicit(&'a std::collections::BTreeSet<String>),
+}
+
+fn slim_thread_images_inner(
+    thread_id: &str,
+    roots: &[PathBuf],
+    target: SlimTarget<'_>,
+) -> Result<SlimImagesReport, String> {
     let mut report = SlimImagesReport::default();
     let files: Vec<PathBuf> = collect_thread_files(roots, thread_id)
         .into_iter()
@@ -402,39 +493,74 @@ pub fn slim_thread_images(
         return Err(format!("找不到 {thread_id} 对应的可写 rollout 文件"));
     }
 
-    // 第一遍：按全局顺序（父→子、行序）收集图片条目，确定保留集。
-    // 保留集 = 全局最后 keep_recent 个（file_idx, line_idx）。
+    // 第一遍：读取分片文本并确定要替换的位置集合（不触碰未命中的行）。
     struct ImgEntry {
         file: usize,
         line: usize,
     }
     let mut entries: Vec<ImgEntry> = Vec::new();
+    let mut explicit_parts: std::collections::HashMap<
+        (usize, usize),
+        std::collections::BTreeSet<usize>,
+    > = std::collections::HashMap::new();
     let mut file_lines: Vec<Vec<String>> = Vec::with_capacity(files.len());
-    for path in &files {
+    let shard_refs: Vec<String> = files.iter().map(|p| shard_short_ref(p)).collect();
+    for (f_idx, path) in files.iter().enumerate() {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("读取失败 {}: {e}", path.display()))?;
         let lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
         for (i, line) in lines.iter().enumerate() {
-            let Some(payload) = payload_of(line) else {
+            if let Some(ids) = match target {
+                SlimTarget::Explicit(ids) => Some(ids),
+                SlimTarget::KeepRecent(_) => None,
+            } {
+                if let Some((payload, _)) = image_entry_of_line(line) {
+                    if let Some(parts) = payload.get("output").and_then(Value::as_array) {
+                        for (out_idx, part) in parts.iter().enumerate() {
+                            if part.get("type").and_then(Value::as_str) != Some("input_image") {
+                                continue;
+                            }
+                            let id = image_id_for(&shard_refs[f_idx], i, out_idx);
+                            if ids.contains(&id) {
+                                explicit_parts
+                                    .entry((f_idx, i))
+                                    .or_default()
+                                    .insert(out_idx);
+                            }
+                        }
+                    }
+                }
                 continue;
-            };
-            if is_slimmable_image_line(line, &payload) {
-                entries.push(ImgEntry {
-                    file: file_lines.len(),
-                    line: i,
-                });
+            }
+            if let Some(payload) = payload_of(line) {
+                if is_slimmable_image_line(line, &payload) {
+                    entries.push(ImgEntry {
+                        file: file_lines.len(),
+                        line: i,
+                    });
+                }
             }
         }
         file_lines.push(lines);
     }
-    let slimmable = entries.len().saturating_sub(keep_recent);
-    if slimmable == 0 {
-        return Ok(report);
-    }
-    let to_slim: std::collections::HashSet<(usize, usize)> = entries[..slimmable]
-        .iter()
-        .map(|e| (e.file, e.line))
-        .collect();
+    let to_slim_lines: std::collections::HashSet<(usize, usize)> = match target {
+        SlimTarget::KeepRecent(keep_recent) => {
+            let slimmable = entries.len().saturating_sub(keep_recent);
+            if slimmable == 0 {
+                return Ok(report);
+            }
+            entries[..slimmable]
+                .iter()
+                .map(|e| (e.file, e.line))
+                .collect()
+        }
+        SlimTarget::Explicit(_) => {
+            if explicit_parts.is_empty() {
+                return Ok(report);
+            }
+            std::collections::HashSet::new()
+        }
+    };
 
     // 第二遍：逐分片改写（只有命中的分片才动盘），随后做血缘回填。
     for (file_idx, path) in files.iter().enumerate() {
@@ -443,19 +569,36 @@ pub fn slim_thread_images(
         let mut changed = 0usize;
         let before: u64 = lines.iter().map(|l| l.len() as u64).sum();
         for (i, line) in lines.iter().enumerate() {
-            let Some(payload) = payload_of(line) else {
+            let replacement = match target {
+                SlimTarget::KeepRecent(_) => {
+                    if !to_slim_lines.contains(&(file_idx, i)) {
+                        None
+                    } else {
+                        payload_of(line)
+                            .map(|payload| (crate::rewrite::slim_image_output(&payload), 1usize))
+                    }
+                }
+                SlimTarget::Explicit(_) => {
+                    let Some(parts) = explicit_parts.get(&(file_idx, i)) else {
+                        out.push(line.clone());
+                        continue;
+                    };
+                    let Some((payload, _)) = image_entry_of_line(line) else {
+                        out.push(line.clone());
+                        continue;
+                    };
+                    Some(crate::rewrite::slim_image_output_parts(&payload, parts))
+                }
+            };
+            let Some((new_payload, replaced_n)) = replacement else {
                 out.push(line.clone());
                 continue;
             };
-            if !to_slim.contains(&(file_idx, i)) {
-                out.push(line.clone());
-                continue;
-            }
             let mut record: Value =
                 serde_json::from_str(line.trim_end()).map_err(|e| e.to_string())?;
-            record["payload"] = crate::rewrite::slim_image_output(&payload);
+            record["payload"] = new_payload;
             out.push(serde_json::to_string(&record).map_err(|e| e.to_string())? + "\n");
-            changed += 1;
+            changed += replaced_n;
         }
         if changed == 0 {
             continue;
@@ -829,6 +972,11 @@ pub fn collect_thread_files(roots: &[PathBuf], thread_id: &str) -> Vec<PathBuf> 
             }
         }
     }
-    matches.sort_by_key(|p| p.metadata().and_then(|m| m.modified()).ok());
+    matches.sort_by_key(|p| {
+        (
+            p.metadata().and_then(|m| m.modified()).ok(),
+            p.file_name().map(|n| n.to_os_string()),
+        )
+    });
     matches
 }

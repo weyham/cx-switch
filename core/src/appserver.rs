@@ -4,6 +4,7 @@
 //! `codex.exe app-server`，initialize 握手后顺序收发请求，用毕即关。
 //! 协议行为以官方 app-server 实际响应为准（匿名读取公开仓 Releases）。
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -61,6 +62,7 @@ pub struct AppServerClient {
     child: Child,
     stdin: ChildStdin,
     inbox: Receiver<Value>,
+    pending: VecDeque<Value>,
     next_id: u64,
 }
 
@@ -74,12 +76,68 @@ impl AppServerClient {
 
     /// spawn `codex.exe app-server --listen stdio://` 并启动读循环。
     pub fn spawn(codex_exe: &Path, cwd: &Path) -> Result<Self, String> {
+        Self::spawn_with_env(codex_exe, cwd, &[])
+    }
+
+    /// 与 [`Self::spawn`] 相同，但向子进程注入显式环境变量（如隔离 `CODEX_HOME`）。
+    /// 调用方传入的键值仅作用于该子进程，不影响当前进程环境。
+    pub fn spawn_with_env(
+        codex_exe: &Path,
+        cwd: &Path,
+        envs: &[(String, String)],
+    ) -> Result<Self, String> {
+        Self::spawn_with_args(codex_exe, cwd, envs, &[])
+    }
+
+    /// 与 [`Self::spawn_with_env`] 相同，并透传 `app-server` 额外 CLI 参数（如 `--disable` 特性）。
+    pub fn spawn_with_args(
+        codex_exe: &Path,
+        cwd: &Path,
+        envs: &[(String, String)],
+        extra_args: &[&str],
+    ) -> Result<Self, String> {
+        Self::spawn_with_prefix_args(codex_exe, cwd, envs, &[], extra_args)
+    }
+
+    /// 以指定 `model_provider` 启动 app-server：在 `app-server` 子命令前传 `-c model_provider="..."`。
+    /// 官方 `thread/resume` 校验任务持久化 provider 与进程当前 `model_provider`（而非 RPC `modelProvider`），
+    /// 全局默认 provider 与任务不一致时必须用此方式才能官方恢复同提供商模型切换。
+    pub fn spawn_for_provider(
+        codex_exe: &Path,
+        cwd: &Path,
+        envs: &[(String, String)],
+        provider: &str,
+    ) -> Result<Self, String> {
+        let provider = provider.trim();
+        if provider.is_empty()
+            || !provider
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err("提供商标识不合法".to_string());
+        }
+        let cli_value = format!("model_provider=\"{provider}\"");
+        Self::spawn_with_prefix_args(codex_exe, cwd, envs, &["-c", cli_value.as_str()], &[])
+    }
+
+    fn spawn_with_prefix_args(
+        codex_exe: &Path,
+        cwd: &Path,
+        envs: &[(String, String)],
+        prefix_args: &[&str],
+        extra_args: &[&str],
+    ) -> Result<Self, String> {
         let mut cmd = Command::new(codex_exe);
-        cmd.args(["app-server", "--listen", "stdio://"])
+        cmd.args(prefix_args)
+            .args(["app-server", "--listen", "stdio://"])
+            .args(extra_args.iter())
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
         let mut child = cmd
@@ -106,6 +164,7 @@ impl AppServerClient {
             child,
             stdin,
             inbox: rx,
+            pending: VecDeque::new(),
             next_id: 0,
         };
         client.initialize()?;
@@ -138,10 +197,20 @@ impl AppServerClient {
 
     /// 发送请求并等待匹配 id 的响应；期间的通知按需回调收集。
     fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.request_with_timeout(method, params, REQUEST_TIMEOUT)
+    }
+
+    /// 发送请求并等待对应 id 响应；期间到达的通知缓存到 `pending`，供后续通知等待读取。
+    pub fn request_with_timeout(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         self.next_id += 1;
         let id = self.next_id;
         self.write(&json!({ "method": method, "params": params, "id": id }))?;
-        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         loop {
             let remain = deadline.saturating_duration_since(Instant::now());
             if remain.is_zero() {
@@ -152,7 +221,13 @@ impl AppServerClient {
                 .recv_timeout(remain)
                 .map_err(|_| format!("app-server 请求超时: {method}"))?;
             if msg.get("id").and_then(Value::as_u64) != Some(id) {
-                // 通知或其他连接的响应：修复场景无需处理，丢弃。
+                // 缓存通知供 turn/completed 等异步完成通知读取；限制上限防无限增长。
+                if msg.get("method").is_some() {
+                    if self.pending.len() >= 1024 {
+                        self.pending.pop_front();
+                    }
+                    self.pending.push_back(msg);
+                }
                 continue;
             }
             if let Some(error) = msg.get("error") {
@@ -174,9 +249,22 @@ impl AppServerClient {
         provider: Option<&str>,
         cwd: Option<&str>,
     ) -> Result<(), String> {
-        let result = self.request(
+        self.resume_with_overrides_timeout(thread_id, model, provider, cwd, REQUEST_TIMEOUT)
+    }
+
+    /// 与 [`Self::resume_with_overrides`] 相同，使用显式超时并返回结果一致性校验。
+    pub fn resume_with_overrides_timeout(
+        &mut self,
+        thread_id: &str,
+        model: Option<&str>,
+        provider: Option<&str>,
+        cwd: Option<&str>,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let result = self.request_with_timeout(
             "thread/resume",
             resume_params(thread_id, model, provider, cwd),
+            timeout,
         )?;
         if result.pointer("/thread/id").and_then(Value::as_str) != Some(thread_id)
             || model.is_some_and(|m| result.get("model").and_then(Value::as_str) != Some(m))
@@ -185,7 +273,75 @@ impl AppServerClient {
         {
             return Err("app-server 返回的任务、提供商或模型与目标不一致".into());
         }
+        if let Some(expected) = cwd {
+            let actual = result
+                .get("cwd")
+                .or_else(|| result.pointer("/thread/cwd"))
+                .and_then(Value::as_str);
+            let matches = actual
+                .and_then(|actual| Path::new(actual).canonicalize().ok())
+                .zip(Path::new(expected).canonicalize().ok())
+                .is_some_and(|(a, b)| a == b);
+            if !matches {
+                return Err("app-server 返回的工作目录与目标不一致".into());
+            }
+        }
         Ok(())
+    }
+
+    /// 官方 `turn/start` 发送最小测试指令并等待对应 `turn/completed` 且 `status == "completed"`。
+    /// 只验证本地协议完成状态，不返回也不记录模型回复内容。
+    pub fn run_turn_and_wait(
+        &mut self,
+        thread_id: &str,
+        prompt: &str,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let start = self.request_with_timeout(
+            "turn/start",
+            json!({
+                "threadId": thread_id,
+                "input": [{ "type": "text", "text": prompt, "text_elements": [] }]
+            }),
+            timeout.min(Duration::from_secs(30)),
+        )?;
+        let turn_id = start
+            .pointer("/turn/id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let deadline = Instant::now() + timeout;
+        loop {
+            let next = self.pending.pop_front().map(Ok).unwrap_or_else(|| {
+                let remain = deadline.saturating_duration_since(Instant::now());
+                if remain.is_zero() {
+                    return Err("等待官方 turn/completed 超时".to_string());
+                }
+                self.inbox
+                    .recv_timeout(remain)
+                    .map_err(|_| "等待官方 turn/completed 超时".to_string())
+            })?;
+            if next.get("method").and_then(Value::as_str) != Some("turn/completed") {
+                continue;
+            }
+            let params = &next["params"];
+            if params.get("threadId").and_then(Value::as_str) != Some(thread_id) {
+                continue;
+            }
+            if let Some(expected) = turn_id.as_deref() {
+                if params.pointer("/turn/id").and_then(Value::as_str) != Some(expected) {
+                    continue;
+                }
+            }
+            let status = params
+                .pointer("/turn/status")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            return if status == "completed" {
+                Ok(())
+            } else {
+                Err(format!("官方 turn 未完成（状态：{status}）"))
+            };
+        }
     }
 
     /// 官方 `thread/archive`：`{"threadId": "<string>"}`。

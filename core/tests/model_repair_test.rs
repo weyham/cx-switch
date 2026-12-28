@@ -19,12 +19,29 @@ fn model_info() -> ModelInfo {
     }
 }
 
+fn ensure_custom_registered(dir: &Path) {
+    let home = if dir.file_name().is_some_and(|n| n == "sessions") {
+        dir.parent().unwrap_or(dir)
+    } else {
+        dir
+    };
+    let cfg = home.join("config.toml");
+    if !cfg.exists() {
+        std::fs::write(
+            cfg,
+            "model_provider = \"custom\"\nmodel = \"glm-5.3\"\n\n[model_providers.custom]\nname = \"Custom\"\nbase_url = \"http://127.0.0.1:9999/v1\"\n",
+        )
+        .unwrap();
+    }
+}
+
 fn write_real_shape_rollout(
     dir: &TempDir,
     thread_id: &str,
     model: &str,
     include_id: bool,
 ) -> PathBuf {
+    ensure_custom_registered(dir.path());
     let path = dir.path().join(format!("rollout-real-{thread_id}.jsonl"));
     let mut file = std::fs::File::create(&path).unwrap();
 
@@ -571,6 +588,7 @@ fn write_model_shard(
     applied: Option<&str>,
     turn_ctx: Option<&str>,
 ) -> PathBuf {
+    ensure_custom_registered(dir);
     let path = dir.join(file_name);
     let mut file = std::fs::File::create(&path).unwrap();
     let meta = json!({
@@ -766,12 +784,10 @@ fn provider_uses_last_valid_setting_without_rewriting_history() {
     );
     let before = std::fs::read(&path).unwrap();
     let tasks = scan_model_mismatches(&sessions, &model_info());
-    assert_eq!(tasks.len(), 1);
-    assert_eq!(tasks[0].provider_mismatch.as_deref(), Some("openai"));
-    assert_eq!(tasks[0].to_json()["provider_mismatch"], "openai");
-    assert_eq!(tasks[0].current_model, "glm-5.3");
-    assert_eq!(tasks[0].mismatch_count, 0);
-    assert_eq!(tasks[0].unparseable_authority, 1);
+    assert!(
+        tasks.is_empty(),
+        "最后有效设置 provider=openai 已登记且模型在目录中，不应因与全局 custom 不同而报问题: {tasks:?}"
+    );
     assert_eq!(
         thread_provider_mismatch(&sessions, tid, "custom"),
         Some("openai".into())
@@ -846,10 +862,15 @@ fn either_authoritative_source_can_block_resume_even_with_valid_model() {
     let mut target = model_info();
     target.default_provider = "openai".into();
     let tasks = scan_model_mismatches(&sessions, &target);
-    assert_eq!(tasks.len(), 2);
+    // 只读扫描按 DB model_provider 优先：db-conflict 的 custom 未登记 -> 提供商不存在；
+    // file-conflict 的 DB provider=openai 已登记且模型合法 -> 不报扫描问题；
+    // 但执行前目标复核 thread_provider_mismatch 对两者仍识别 rollout/DB 冲突（不回归）。
+    assert_eq!(tasks.len(), 1);
+    let task = tasks.iter().find(|t| t.thread_id == "db-conflict").unwrap();
+    assert_eq!(task.provider_mismatch.as_deref(), Some("custom"));
+    assert_eq!(task.provider_issue_kind.as_deref(), Some("missing"));
+    assert!(task.model_mismatch.is_none());
     for tid in ["db-conflict", "file-conflict"] {
-        let task = tasks.iter().find(|t| t.thread_id == tid).unwrap();
-        assert_eq!(task.provider_mismatch.as_deref(), Some("custom"));
         assert_eq!(
             thread_provider_mismatch(&sessions, tid, "openai"),
             Some("custom".into())
@@ -900,9 +921,10 @@ fn active_path_beats_newer_history_and_recheck_reads_fresh_authority() {
     .unwrap();
     drop(conn);
     let tasks = scan_model_mismatches(&sessions, &model_info());
-    assert_eq!(tasks.len(), 1);
-    assert_eq!(tasks[0].provider_mismatch.as_deref(), Some("openai"));
-    assert_eq!(tasks[0].current_model, "glm-5.3");
+    assert!(
+        tasks.is_empty(),
+        "rollout 权威 provider=openai 已登记且模型合法，不再按与全局 custom 不同报问题"
+    );
     assert_eq!(
         thread_provider_mismatch(&sessions, tid, "custom"),
         Some("openai".into())
@@ -937,7 +959,7 @@ fn stale_path_and_damaged_record_do_not_mask_later_provider() {
     drop(file);
     let tasks = scan_model_mismatches(&sessions, &model_info());
     assert_eq!(tasks.len(), 1);
-    assert_eq!(tasks[0].provider_mismatch.as_deref(), Some("other"));
+    assert_eq!(tasks[0].provider_mismatch.as_deref(), Some("custom"));
     assert_eq!(
         thread_provider_mismatch(&sessions, tid, "custom"),
         Some("other".into())
@@ -972,9 +994,12 @@ fn wrong_db_path_and_partial_id_match_cannot_hide_conflict() {
         Some("openai".into())
     );
     let tasks = scan_model_mismatches(&sessions, &model_info());
-    assert_eq!(tasks.len(), 1);
-    assert_eq!(tasks[0].thread_id, "sample");
-    assert_eq!(tasks[0].provider_mismatch.as_deref(), Some("openai"));
+    let sample = tasks
+        .iter()
+        .find(|t| t.thread_id == "sample")
+        .expect("DB provider=custom 未登记的 sample 必须被标出");
+    assert_eq!(sample.provider_mismatch.as_deref(), Some("custom"));
+    assert_eq!(sample.provider_issue_kind.as_deref(), Some("missing"));
 }
 
 /// 只读真实验收探针。设置 CRS_MODEL_REPAIR_PROBE_HOME 后运行：

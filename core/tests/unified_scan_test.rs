@@ -21,6 +21,11 @@ fn info(model: &str) -> ModelInfo {
 fn fake_home(dir: &TempDir) -> std::path::PathBuf {
     let home = dir.path().join("codex-home");
     std::fs::create_dir_all(home.join("sessions")).unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        "model_provider = \"custom\"\nmodel = \"shared\"\n\n[model_providers.custom]\nname = \"Custom\"\nbase_url = \"http://127.0.0.1:9999/v1\"\n\n[model_providers.halcyon]\nname = \"Halcyon\"\nbase_url = \"http://127.0.0.1:8788/v1\"\n",
+    )
+    .unwrap();
     home
 }
 
@@ -272,9 +277,9 @@ fn unified_scan_separates_provider_only_model_only_and_combined_issues() {
     let mut target = info("shared");
     target.default_provider = "openai".into();
     for (tid, provider, model) in [
-        ("valid", "custom", Some("shared")),
-        ("missing", "custom", None),
-        ("both", "custom", Some("retired")),
+        ("valid", "legacy_unregistered", Some("shared")),
+        ("missing", "legacy_unregistered", None),
+        ("both", "legacy_unregistered", Some("retired")),
         ("model", "openai", Some("retired")),
     ] {
         write_rollout(
@@ -302,7 +307,11 @@ fn unified_scan_separates_provider_only_model_only_and_combined_issues() {
     assert!(!tasks.iter().any(|t| t.thread_id == "valid"));
     assert!(!tasks.iter().any(|t| t.thread_id == "missing"));
     let both = get("both");
-    assert_eq!(both.provider_mismatch.as_deref(), Some("custom"));
+    assert_eq!(
+        both.provider_mismatch.as_deref(),
+        Some("legacy_unregistered")
+    );
+    assert_eq!(both.provider_issue_kind.as_deref(), Some("missing"));
     assert!(
         both.model_mismatch.is_none(),
         "跨提供商任务不应误报模型不匹配"

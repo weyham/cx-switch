@@ -9,11 +9,14 @@ pub mod codex_paths;
 pub mod config;
 pub mod data_dir;
 pub mod global_state;
+pub mod image_slim;
+pub mod key_pool;
 pub mod logging;
 pub mod migration;
 pub mod migration_history;
 pub mod model_fetch;
 pub mod model_repair;
+pub mod reasoning;
 pub mod repair;
 pub mod rewrite;
 pub mod roots_repair;
@@ -22,7 +25,12 @@ pub mod server;
 pub mod task_center;
 pub mod unified_scan;
 pub mod update;
+pub mod validation;
 pub mod velopack_runtime;
+
+/// 测试内串行化对迁移模块进程级 `MIGRATION` try_lock 的访问，避免并行单测互相抢锁抖动。
+#[cfg(test)]
+pub(crate) static MIGRATION_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 pub(crate) mod test_util {
