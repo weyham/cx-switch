@@ -100,3 +100,140 @@ fn oversized_64mib_first_line_must_not_silently_skip_and_allow_delete() {
         .as_deref()
         .is_some_and(|e| e.contains("首行")));
 }
+#[test]
+fn p1f_invalid_json_missing_owner_and_non_dir_root_fail_closed_preserving_unrelated() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let sessions = home.join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let a = sessions.join(format!("rollout-a-{TID}.jsonl"));
+    let b = sessions.join(format!("rollout-b-{TID}.jsonl"));
+    write_rollout_with_first_line(&a, TID, 16);
+    // 明确无关节点：备份文件、非 jsonl 文件、空子目录均不得导致误报错，也不得混入索引。
+    std::fs::write(sessions.join("rollout-old.jsonl.bak-slim"), b"not json\n").unwrap();
+    std::fs::write(sessions.join("notes.txt"), b"hello\n").unwrap();
+    std::fs::create_dir_all(sessions.join("2026").join("01").join("02")).unwrap();
+
+    assert_eq!(
+        index_shard_paths_by_owner(home)
+            .unwrap()
+            .get(TID)
+            .map(|v| v.len()),
+        Some(1)
+    );
+
+    // 1) 首行 JSON 非法：不得静默跳过。
+    std::fs::write(&b, b"{not-valid-json\n").unwrap();
+    assert!(index_shard_paths_by_owner(home).is_err());
+    assert!(collect_thread_shard_paths(home, TID).is_err());
+
+    // 2) JSON 合法但缺少可归属 owner：不得静默跳过。
+    std::fs::write(
+        &b,
+        format!(
+            "{}\n",
+            json!({"type": "session_meta", "payload": {"cwd": "C:/work"}})
+        ),
+    )
+    .unwrap();
+    assert!(index_shard_paths_by_owner(home).is_err());
+    std::fs::write(
+        &b,
+        format!(
+            "{}\n",
+            json!({"type": "session_meta", "payload": {"id": "   "}})
+        ),
+    )
+    .unwrap();
+    assert!(index_shard_paths_by_owner(home).is_err());
+
+    // 3) 恢复正常分片后：嵌套目录里的合法分片同样完整索引。
+    write_rollout_with_first_line(&b, TID, 16);
+    let other_tid = "22345678-1234-4234-8234-123456789abc";
+    let nested = sessions
+        .join("2026")
+        .join("01")
+        .join("02")
+        .join(format!("rollout-c-{other_tid}.jsonl"));
+    write_rollout_with_first_line(&nested, other_tid, 8);
+    let index = index_shard_paths_by_owner(home).unwrap();
+    assert_eq!(index.get(TID).map(|v| v.len()), Some(2));
+    assert_eq!(index.get(other_tid).map(|v| v.len()), Some(1));
+
+    // 4) sessions 路径存在但不是目录：I/O 拓扑异常显式 Err，不当空目录放行。
+    let dir2 = tempfile::tempdir().unwrap();
+    std::fs::write(dir2.path().join("sessions"), b"not a directory").unwrap();
+    assert!(index_shard_paths_by_owner(dir2.path()).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn p1f_locked_shard_share_mode_zero_fails_index_and_zero_delete() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let sessions = home.join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let a = sessions.join(format!("rollout-a-{TID}.jsonl"));
+    let b = sessions.join(format!("rollout-b-{TID}.jsonl"));
+    write_rollout_with_first_line(&a, TID, 32);
+    write_rollout_with_first_line(&b, TID, 64);
+
+    assert_eq!(
+        index_shard_paths_by_owner(home)
+            .unwrap()
+            .get(TID)
+            .map(|v| v.len()),
+        Some(2),
+        "锁定前两份分片均能索引"
+    );
+
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&b)
+        .expect("以 share_mode(0) 独占锁定第二份分片");
+
+    let err = index_shard_paths_by_owner(home)
+        .expect_err("被独占锁定的分片不可读时必须整体 Err，不得返回残缺 indexed=1");
+    assert!(
+        err.contains("不可读") || err.contains("索引"),
+        "错误信息说明不可读分片: {err}"
+    );
+    assert!(collect_thread_shard_paths(home, TID).is_err());
+
+    let delete_calls = Cell::new(0);
+    let data_dir = home.join("data");
+    let outcomes = run_batch_with_probe(
+        &[TID.to_string()],
+        || false,
+        |id| {
+            let index = index_shard_paths_by_owner(home)?;
+            let shards = index.get(id).cloned().unwrap_or_default();
+            let _backup = backup_thread_shards(&data_dir, home, id, &shards)?;
+            delete_calls.set(delete_calls.get() + 1);
+            Ok(None)
+        },
+    );
+    assert_eq!(delete_calls.get(), 0, "分片被锁不可读时删除闭包必须零调用");
+    assert_eq!(outcomes[0].status, BatchItemStatus::Failed);
+    let backups_root = data_dir.join("deleted-backups");
+    assert!(
+        !backups_root.exists()
+            || std::fs::read_dir(&backups_root)
+                .map(|mut i| i.next().is_none())
+                .unwrap_or(true),
+        "索引失败时不得产生任何删前备份目录"
+    );
+
+    drop(lock);
+    assert_eq!(
+        index_shard_paths_by_owner(home)
+            .unwrap()
+            .get(TID)
+            .map(|v| v.len()),
+        Some(2),
+        "解除锁定后索引恢复正常"
+    );
+}

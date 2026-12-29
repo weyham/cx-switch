@@ -212,7 +212,8 @@ pub fn get_task_detail_with_data_dir(
 }
 
 /// 只读建立 owner → 全部物理分片路径索引（供删前备份与目录定位用）。
-/// 任一 rollout 分片首行超过安全上限无法完整解析时显式 `Err`，绝不返回静默漏片的残缺索引。
+/// 索引必须完整：目录读取失败、分片首行不可读/超限/非合法 JSON 或缺少有效归属 ID 时显式 `Err`，
+/// 绝不返回静默漏片的残缺索引放行删除；不存在的根目录、非分片备份文件（如 `.bak`/非 `.jsonl`）等明确无关节点正常跳过。
 pub fn index_shard_paths_by_owner(
     codex_home: &Path,
 ) -> Result<HashMap<String, Vec<PathBuf>>, String> {
@@ -222,45 +223,84 @@ pub fn index_shard_paths_by_owner(
         crate::codex_paths::sessions_dir(codex_home),
         crate::codex_paths::archived_sessions_dir(codex_home),
     ] {
-        if root.is_dir() {
-            stack.push(root);
+        match fs::metadata(&root) {
+            Ok(m) if m.is_dir() => stack.push(root),
+            Ok(_) => {
+                return Err(
+                    "会话目录路径存在但不是目录，无法完整建立备份分片索引，已中止删除".to_string(),
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                return Err(
+                    "读取会话目录信息失败，无法完整建立备份分片索引，已中止删除".to_string()
+                );
+            }
         }
     }
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
+        let entries = fs::read_dir(&dir).map_err(|_| {
+            let name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            format!("读取会话目录失败，无法完整建立备份分片索引，已中止删除：{name}")
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|_| {
+                "遍历会话目录项失败，无法完整建立备份分片索引，已中止删除".to_string()
+            })?;
+            let ft = entry.file_type().map_err(|_| {
+                format!(
+                    "读取目录项类型失败，无法完整建立备份分片索引，已中止删除：{}",
+                    entry.file_name().to_string_lossy()
+                )
+            })?;
             let p = entry.path();
-            if p.is_dir() {
+            if ft.is_dir() {
                 stack.push(p);
-            } else if is_rollout_shard(&p) {
-                let first = match crate::repair::read_shard_first_line_strict(&p) {
-                    Ok(first) => first,
-                    Err(crate::repair::FirstLineReadError::TooLong) => {
-                        let fname = p
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        return Err(format!(
-                            "会话分片首行超过 {} MiB 安全上限，无法完整建立备份分片索引，已中止以防漏备删除：{fname}",
-                            crate::codex_paths::MAX_LINE_BYTES / (1024 * 1024)
-                        ));
-                    }
-                    Err(crate::repair::FirstLineReadError::Unreadable) => continue,
-                };
-                let Ok(record) = serde_json::from_str::<Value>(&first) else {
-                    continue;
-                };
-                let owner = record
-                    .get("payload")
-                    .and_then(|pl| pl.get("id").or_else(|| pl.get("session_id")))
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                if let Some(owner) = owner {
-                    map.entry(owner).or_default().push(p);
-                }
+                continue;
             }
+            if !is_rollout_shard(&p) {
+                continue;
+            }
+            let fname = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let first = crate::repair::read_shard_first_line_strict(&p).map_err(|e| match e {
+                crate::repair::FirstLineReadError::TooLong => format!(
+                    "会话分片首行超过 {} MiB 安全上限，无法完整建立备份分片索引，已中止以防漏备删除：{fname}",
+                    crate::codex_paths::MAX_LINE_BYTES / (1024 * 1024)
+                ),
+                crate::repair::FirstLineReadError::Unreadable => format!(
+                    "会话分片不可读或首行非完整 UTF-8，无法完整建立备份分片索引，已中止以防漏备删除：{fname}"
+                ),
+            })?;
+            let record: Value = serde_json::from_str(&first).map_err(|_| {
+                format!("会话分片首行 JSON 无法解析，无法确认归属，已中止以防漏备删除：{fname}")
+            })?;
+            let owner = record
+                .get("payload")
+                .and_then(|pl| {
+                    pl.get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            pl.get("session_id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })
+                })
+                .map(str::to_string);
+            let Some(owner) = owner else {
+                return Err(format!(
+                    "会话分片首行缺少有效任务归属 ID，无法确认归属，已中止以防漏备删除：{fname}"
+                ));
+            };
+            map.entry(owner).or_default().push(p);
         }
     }
     for paths in map.values_mut() {
