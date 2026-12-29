@@ -804,9 +804,10 @@ apply 三个入口都是 async，不阻塞 UI 线程。
   进程内共享快照池。`get_balances` 在每个路由原有字段（含旧 `rows`）之外新增 `keys` 数组：
   `[{ keyId, label, enabled, priority, configured, masked, rows, status, fetchedAtMs, cooldownUntilMs, windows }]`。
   旧无 `keys` 单 Key 路由的顶层 `rows` / `status` 与原先完全一致；代理路由只读同一共享快照做选择，绝不自行发起额度请求。
-  凭据实际增改删（`ServerHandle::set_entry_key_secret` / `configure_pool` 收敛，重复设置同一凭据不失效）按 `(entry, keyId)`
-  代次失效该槽位旧快照与冷却（其它 Key 的快照/冷却、粘性映射与历史 Key 备注不受影响）；轮询发起前捕获代次并在写回时条件校验，
-  在途旧轮询结果在代次不符时丢弃。暂时失败仅在同一凭据同一查询上下文下保留已知窗口/rows/seq。
+  凭据实际增改删（有代理句柄经 `ServerHandle::set_entry_key_secret`，无句柄 IPC 直接对共享池对应槽位）失效该槽位旧快照与冷却；
+  同一凭据重复设置不失效。新 handle 首次 `configure_pool` 绑定已有共享池（含重启原样配置）不清空代次/快照/冷却，同 handle 二次重配置只失效实际变化槽位。
+  其它 Key 的快照/冷却、粘性映射与历史 Key 备注不受影响；轮询发起前捕获代次并在写回时条件校验，在途旧轮询结果在代次不符时丢弃；
+  每次上游尝试（含备用）亦先捕获代次，配额错误写冷却与切换备用前、备用成功提交粘性映射前均在同一池锁内校验代次未变，在途旧凭据结果可回传客户端但不写旧冷却/粘性状态。暂时失败仅在同一凭据同一查询上下文下保留已知窗口/rows/seq。
 - **结构化窗口状态**：只从结构化 `QuotaRow` 的 `pct`（已用百分比）、`window_secs` / 标签映射与 `reset_at_ms` 生成
   `{ kind:"5h"|"week"|"month"|"month-code", remainingRatio, resetAtMs, exhausted, fetchedAtMs }`，绝不反推格式化 `reset` 文本。
   `remainingRatio` 为 `(100 - pct)/100`（未知 `pct` 为 null，不当 0）；`pct >= 100` 或剩余比例为 0 记 `exhausted=true`。

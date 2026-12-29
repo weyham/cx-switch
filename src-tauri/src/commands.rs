@@ -346,6 +346,50 @@ pub fn get_entry_api_key_statuses(app: AppHandle) -> Value {
     json!({ "statuses": statuses })
 }
 
+/// 统一更新 SecretsStore 与运行中代理凭据（IPC 命令共用路径）。
+/// 仅当凭据实际变化（或清除已有凭据）且存储写入成功后失效对应槽位：
+/// 有 handle 走 `set_entry_key_secret`（内部代次失效），无 handle 直接对共享快照池失效槽位。
+fn apply_ipc_entry_key_secret(
+    secrets: &std::sync::Mutex<halcyon_core::secrets::SecretsStore>,
+    server: &std::sync::Mutex<Option<halcyon_core::server::ServerHandle>>,
+    key_pool: &halcyon_core::key_pool::SharedKeyPool,
+    entry: &str,
+    kid: &str,
+    new_secret: Option<&str>,
+) -> Result<halcyon_core::secrets::ApiKeyStatus, String> {
+    let (status, changed) = {
+        let mut s = secrets.lock().unwrap();
+        match new_secret {
+            Some(plain) => {
+                let old = s.get_plaintext_for_key(entry, kid).ok().flatten();
+                let changed = old.as_deref() != Some(plain.trim());
+                (s.set_for_key(entry, kid, plain)?, changed)
+            }
+            None => {
+                let changed = s.get_plaintext_for_key(entry, kid).ok().flatten().is_some();
+                (s.clear_for_key(entry, kid)?, changed)
+            }
+        }
+    };
+    let cleaned: Option<String> = new_secret.and_then(|p| {
+        let t = p.trim().to_string();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t)
+        }
+    });
+    let server_guard = server.lock().unwrap();
+    if let Some(handle) = server_guard.as_ref() {
+        handle.set_entry_key_secret(entry, kid, cleaned);
+    } else {
+        drop(server_guard);
+        if changed {
+            key_pool.lock().unwrap().invalidate_credential(entry, kid);
+        }
+    }
+    Ok(status)
+}
 /// 设置/更新受控 API Key（独立于 save_config，绝不回显明文）。
 /// 兼容旧调用 `{ key, apiKey }`（映射 default 槽位）与新契约 `{ entryKey, keyId, apiKey }`。
 #[tauri::command]
@@ -375,14 +419,14 @@ pub fn set_entry_api_key(
         return Err("Key id 不合法（仅支持字母、数字、-、_）".to_string());
     }
     let state = app.state::<ShimState>();
-    let status = state
-        .secrets
-        .lock()
-        .unwrap()
-        .set_for_key(&entry, &kid, &api_key)?;
-    if let Some(handle) = state.server.lock().unwrap().as_ref() {
-        handle.set_entry_key_secret(&entry, &kid, Some(api_key.trim().to_string()));
-    }
+    let status = apply_ipc_entry_key_secret(
+        &state.secrets,
+        &state.server,
+        &state.key_pool,
+        &entry,
+        &kid,
+        Some(&api_key),
+    )?;
     if let Some(tx) = state.balance_refresh.lock().unwrap().clone() {
         let _ = tx.send(());
     }
@@ -403,10 +447,14 @@ pub fn clear_entry_api_key(app: AppHandle, key: String) -> Result<Value, String>
         return Err(format!("入口 key 不合法：{key}"));
     }
     let state = app.state::<ShimState>();
-    let status = state.secrets.lock().unwrap().clear(trimmed)?;
-    if let Some(handle) = state.server.lock().unwrap().as_ref() {
-        handle.set_entry_secret(trimmed, None);
-    }
+    let status = apply_ipc_entry_key_secret(
+        &state.secrets,
+        &state.server,
+        &state.key_pool,
+        trimmed,
+        "default",
+        None,
+    )?;
     log::info!("入口 {trimmed} 的受控 API Key 已清除");
     Ok(serde_json::to_value(status).unwrap_or_else(|_| json!({ "configured": false })))
 }
@@ -432,10 +480,14 @@ pub fn delete_entry_api_key(
         return Err("Key id 不合法".to_string());
     }
     let state = app.state::<ShimState>();
-    let status = state.secrets.lock().unwrap().clear_for_key(&entry, &kid)?;
-    if let Some(handle) = state.server.lock().unwrap().as_ref() {
-        handle.set_entry_key_secret(&entry, &kid, None);
-    }
+    let status = apply_ipc_entry_key_secret(
+        &state.secrets,
+        &state.server,
+        &state.key_pool,
+        &entry,
+        &kid,
+        None,
+    )?;
     if let Some(tx) = state.balance_refresh.lock().unwrap().clone() {
         let _ = tx.send(());
     }
@@ -2287,6 +2339,168 @@ mod key_pool_ipc_tests {
                 None,
                 "provider={provider:?} model={model:?} 不得猜测或跨入口显示 label"
             );
+        }
+    }
+    #[test]
+    fn p1k_ipc_key_changes_without_or_with_handle_invalidate_slot() {
+        let tmp = TmpDir::new();
+        let secrets = std::sync::Mutex::new(halcyon_core::secrets::SecretsStore::empty(
+            tmp.path().join("secrets.json"),
+        ));
+        let key_pool = halcyon_core::key_pool::KeyPoolState::shared();
+        let server: std::sync::Mutex<Option<halcyon_core::server::ServerHandle>> =
+            std::sync::Mutex::new(None);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let seed_pool = |kid: &str| {
+            let mut p = key_pool.lock().unwrap();
+            p.put_snapshot(
+                "e",
+                kid,
+                vec![halcyon_core::balance::QuotaRow {
+                    label: "5h 额度".to_string(),
+                    pct: Some(30),
+                    reset: None,
+                    reset_at_ms: Some(now + 3_600_000),
+                    window_secs: Some(18_000),
+                    detail: None,
+                }],
+                "ok".to_string(),
+                Some(now),
+                halcyon_core::balance::Provider::Glm,
+                now,
+            );
+            p.record_quota_cooldown("e", kid, halcyon_core::key_pool::WindowKind::FiveHour, now);
+        };
+
+        apply_ipc_entry_key_secret(
+            &secrets,
+            &server,
+            &key_pool,
+            "e",
+            "default",
+            Some("sk-old-default-1111"),
+        )
+        .unwrap();
+        apply_ipc_entry_key_secret(
+            &secrets,
+            &server,
+            &key_pool,
+            "e",
+            "k2",
+            Some("sk-old-k2-22222"),
+        )
+        .unwrap();
+        seed_pool("default");
+        seed_pool("k2");
+
+        apply_ipc_entry_key_secret(
+            &secrets,
+            &server,
+            &key_pool,
+            "e",
+            "default",
+            Some("sk-new-default-3333"),
+        )
+        .unwrap();
+        {
+            let p = key_pool.lock().unwrap();
+            assert!(
+                p.snapshot("e", "default").is_none(),
+                "无 handler 改 Key 必须失效旧快照"
+            );
+            assert!(
+                !p.key_has_active_cooldown("e", "default", now),
+                "无 handler 改 Key 必须失效旧冷却"
+            );
+            assert!(
+                p.snapshot("e", "k2").is_some() && p.key_has_active_cooldown("e", "k2", now),
+                "无 handler 改 default 不得影响其它槽位 k2"
+            );
+        }
+
+        apply_ipc_entry_key_secret(&secrets, &server, &key_pool, "e", "k2", None).unwrap();
+        assert!(key_pool.lock().unwrap().snapshot("e", "k2").is_none());
+        apply_ipc_entry_key_secret(
+            &secrets,
+            &server,
+            &key_pool,
+            "e",
+            "default",
+            Some("sk-again-default-444"),
+        )
+        .unwrap();
+        seed_pool("default");
+        apply_ipc_entry_key_secret(&secrets, &server, &key_pool, "e", "default", None).unwrap();
+        assert!(key_pool.lock().unwrap().snapshot("e", "default").is_none());
+        assert!(!key_pool
+            .lock()
+            .unwrap()
+            .key_has_active_cooldown("e", "default", now));
+
+        apply_ipc_entry_key_secret(
+            &secrets,
+            &server,
+            &key_pool,
+            "e",
+            "default",
+            Some("sk-same-55555"),
+        )
+        .unwrap();
+        seed_pool("default");
+        let g_before = key_pool.lock().unwrap().key_generation("e", "default");
+        apply_ipc_entry_key_secret(
+            &secrets,
+            &server,
+            &key_pool,
+            "e",
+            "default",
+            Some("sk-same-55555"),
+        )
+        .unwrap();
+        {
+            let p = key_pool.lock().unwrap();
+            assert_eq!(p.key_generation("e", "default"), g_before);
+            assert!(p.snapshot("e", "default").is_some());
+        }
+
+        let mut initial = std::collections::HashMap::new();
+        initial.insert("e".to_string(), "sk-same-55555".to_string());
+        let cfg = config::ResolvedConfig::try_from(config::Config {
+            listen: "127.0.0.1:0".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let handle = halcyon_core::server::start_with_secrets(cfg, None, initial).unwrap();
+        let mut ps = std::collections::HashMap::new();
+        ps.insert(
+            ("e".to_string(), "default".to_string()),
+            "sk-same-55555".to_string(),
+        );
+        handle.configure_pool(key_pool.clone(), ps);
+        let g0 = key_pool.lock().unwrap().key_generation("e", "default");
+        let server2: std::sync::Mutex<Option<halcyon_core::server::ServerHandle>> =
+            std::sync::Mutex::new(Some(handle));
+        apply_ipc_entry_key_secret(
+            &secrets,
+            &server2,
+            &key_pool,
+            "e",
+            "default",
+            Some("sk-after-handle-666"),
+        )
+        .unwrap();
+        assert_eq!(
+            key_pool.lock().unwrap().key_generation("e", "default"),
+            g0 + 1,
+            "有 handler 时 IPC 凭据变化只递增一次代次"
+        );
+        assert!(key_pool.lock().unwrap().snapshot("e", "default").is_none());
+        let taken = server2.lock().unwrap().take();
+        if let Some(h) = taken {
+            h.shutdown();
         }
     }
 }

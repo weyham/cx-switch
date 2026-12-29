@@ -873,3 +873,243 @@ fn p1k_replacing_key_clears_old_cooldown_snapshot_and_preserves_other_slots() {
     assert!(pool.lock().unwrap().snapshot("pool", "default").is_none());
     handle.shutdown();
 }
+#[test]
+fn p1k_inflight_429_after_key_rotation_no_old_cooldown_new_session_200() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let old_started = Arc::new(AtomicBool::new(false));
+    let release_old = Arc::new(AtomicBool::new(false));
+    let old_started_bg = old_started.clone();
+    let release_old_bg = release_old.clone();
+    let mock = start_mock(move |req| {
+        if req.authorization.as_deref() == Some(format!("Bearer {KEY_A}").as_str()) {
+            old_started_bg.store(true, Ordering::SeqCst);
+            let t0 = std::time::Instant::now();
+            while !release_old_bg.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(10) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            MockReply::json(429, &quota_429_body("old key A monthly quota exhausted"))
+        } else if req.authorization.as_deref() == Some(format!("Bearer {KEY_B}").as_str()) {
+            MockReply::json(200, r#"{"servedBy":"B"}"#)
+        } else {
+            MockReply::json(401, r#"{"error":"unexpected key"}"#)
+        }
+    });
+    let cfg = build_cfg(mock.addr, vec![kmeta("default", 0)], Preset::Generic);
+    let mut initial = HashMap::new();
+    initial.insert("pool".to_string(), KEY_A.to_string());
+    let handle = server::start_with_secrets(cfg, None, initial).unwrap();
+    let pool = KeyPoolState::shared();
+    let mut ps = HashMap::new();
+    ps.insert(
+        ("pool".to_string(), "default".to_string()),
+        KEY_A.to_string(),
+    );
+    handle.configure_pool(pool.clone(), ps);
+
+    let addr = handle.addr();
+    let body_old = serde_json::json!({"model":"hcy-pool/m","prompt_cache_key":"p1k-inflight-old","input":"ping"});
+    let t_old = thread::spawn(move || http_post_proxy(addr, &body_old, &[]));
+
+    let t0 = std::time::Instant::now();
+    while !old_started.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        old_started.load(Ordering::SeqCst),
+        "旧 Key 上游请求已进入等待"
+    );
+
+    // 在途期间替换 default 凭据 A -> B。
+    handle.set_entry_key_secret("pool", "default", Some(KEY_B.to_string()));
+    release_old.store(true, Ordering::SeqCst);
+    let (s_inflight, _, _) = t_old.join().unwrap();
+    assert_eq!(s_inflight, 429, "在途旧请求可回传原 429 结果");
+
+    assert!(
+        !pool
+            .lock()
+            .unwrap()
+            .key_has_active_cooldown("pool", "default", now_ms()),
+        "凭据已变更后，旧请求返回的配额 429 不得写入旧冷却"
+    );
+
+    let body_new = serde_json::json!({"model":"hcy-pool/m","prompt_cache_key":"p1k-inflight-new","input":"ping"});
+    let (s_new, _, b_new) = http_post_proxy(handle.addr(), &body_new, &[]);
+    assert_eq!(
+        s_new,
+        200,
+        "换 Key 后新会话应 200（不被旧请求迟到 429 冷却封锁）: {}",
+        String::from_utf8_lossy(&b_new)
+    );
+    assert_eq!(
+        mock.responses().len(),
+        2,
+        "旧上游 1 次 + 新会话真实打上游 1 次"
+    );
+    assert_eq!(
+        mock.responses()
+            .last()
+            .and_then(|r| r.authorization.as_deref()),
+        Some(format!("Bearer {KEY_B}").as_str())
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn p1k_inflight_backup_200_after_backup_rotation_no_commit_mapping() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const KEY_B_NEW: &str = "sk-key-b2-eeeeeeeeeeee";
+    let k2_started = Arc::new(AtomicBool::new(false));
+    let release_k2 = Arc::new(AtomicBool::new(false));
+    let k2_started_bg = k2_started.clone();
+    let release_k2_bg = release_k2.clone();
+    let mock = start_mock(move |req| {
+        if req.authorization.as_deref() == Some(format!("Bearer {KEY_A}").as_str()) {
+            MockReply::json(429, &quota_429_body("k1 monthly quota exhausted"))
+        } else if req.authorization.as_deref() == Some(format!("Bearer {KEY_B}").as_str()) {
+            k2_started_bg.store(true, Ordering::SeqCst);
+            let t0 = std::time::Instant::now();
+            while !release_k2_bg.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(10) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            MockReply::json(200, r#"{"servedBy":"B"}"#)
+        } else {
+            MockReply::json(401, r#"{"error":"unexpected key"}"#)
+        }
+    });
+    let keys = vec![kmeta("k1", 0), kmeta("k2", 1)];
+    let cfg = build_cfg(mock.addr, keys, Preset::Generic);
+    let mut initial = HashMap::new();
+    initial.insert("pool".to_string(), KEY_A.to_string());
+    let handle = server::start_with_secrets(cfg, None, initial).unwrap();
+    let pool = KeyPoolState::shared();
+    let mut ps = HashMap::new();
+    ps.insert(("pool".to_string(), "k1".to_string()), KEY_A.to_string());
+    ps.insert(("pool".to_string(), "k2".to_string()), KEY_B.to_string());
+    handle.configure_pool(pool.clone(), ps);
+
+    let addr = handle.addr();
+    let body = serde_json::json!({"model":"hcy-pool/m","prompt_cache_key":"p1k-backup-commit","input":"ping"});
+    let body_cb = body.clone();
+    let t_req = thread::spawn(move || http_post_proxy(addr, &body_cb, &[]));
+
+    let t0 = std::time::Instant::now();
+    while !k2_started.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(k2_started.load(Ordering::SeqCst), "备用 k2 上游请求已在途");
+
+    // 备用 Key k2 自身在途期间换凭据：其响应不得提交旧 k2 的粘性映射。
+    handle.set_entry_key_secret("pool", "k2", Some(KEY_B_NEW.to_string()));
+    release_k2.store(true, Ordering::SeqCst);
+    let (s, _, _) = t_req.join().unwrap();
+    assert_eq!(s, 200, "在途备用请求本身返回 200 可回传客户端");
+    assert_eq!(
+        pool.lock()
+            .unwrap()
+            .current_mapping("pool", &body, "m")
+            .as_deref(),
+        Some("k1"),
+        "备用尝试期间凭据已变，不得 commit_mapping 覆盖粘性映射"
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn p1k_configure_pool_first_bind_restart_and_same_handle_reconfigure() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let pool = KeyPoolState::shared();
+    {
+        let mut p = pool.lock().unwrap();
+        let row = halcyon_core::balance::QuotaRow {
+            label: "5h 额度".to_string(),
+            pct: Some(20),
+            reset: None,
+            reset_at_ms: Some(now_ms() + 3_600_000),
+            window_secs: Some(18_000),
+            detail: None,
+        };
+        for kid in ["default", "k2"] {
+            p.put_snapshot(
+                "pool",
+                kid,
+                vec![row.clone()],
+                "ok".to_string(),
+                Some(now_ms()),
+                halcyon_core::balance::Provider::Glm,
+                now_ms(),
+            );
+            p.record_quota_cooldown(
+                "pool",
+                kid,
+                halcyon_core::key_pool::WindowKind::FiveHour,
+                now_ms(),
+            );
+        }
+    }
+    let gen_before = pool.lock().unwrap().key_generation("pool", "k2");
+    let cfg1 = build_cfg(
+        addr,
+        vec![kmeta("default", 0), kmeta("k2", 1)],
+        Preset::Generic,
+    );
+    let cfg2 = build_cfg(
+        addr,
+        vec![kmeta("default", 0), kmeta("k2", 1)],
+        Preset::Generic,
+    );
+    let mut default_map = HashMap::new();
+    default_map.insert("pool".to_string(), KEY_A.to_string());
+    let mut pool_map = HashMap::new();
+    pool_map.insert(
+        ("pool".to_string(), "default".to_string()),
+        KEY_A.to_string(),
+    );
+    pool_map.insert(("pool".to_string(), "k2".to_string()), KEY_B.to_string());
+
+    // 首次启动绑定共享池：不改动代次/冷却/快照。
+    let h1 = server::start_with_secrets(cfg1, None, default_map.clone()).unwrap();
+    h1.configure_pool(pool.clone(), pool_map.clone());
+    {
+        let p = pool.lock().unwrap();
+        assert_eq!(p.key_generation("pool", "k2"), gen_before);
+        assert!(p.key_has_active_cooldown("pool", "k2", now_ms()));
+        assert!(p.snapshot("pool", "k2").is_some());
+    }
+
+    // restart_server：新 handle 首次 configure_pool 原样配置，跨重启代次与冷却保持。
+    h1.shutdown();
+    let h2 = server::start_with_secrets(cfg2, None, default_map).unwrap();
+    h2.configure_pool(pool.clone(), pool_map.clone());
+    {
+        let p = pool.lock().unwrap();
+        assert_eq!(
+            p.key_generation("pool", "k2"),
+            gen_before,
+            "新 handle 首次绑定原样配置不得把 k2 代次 +1"
+        );
+        assert!(
+            p.key_has_active_cooldown("pool", "k2", now_ms()),
+            "重启原样配置不得清空 k2 冷却"
+        );
+        assert!(p.snapshot("pool", "k2").is_some());
+        assert!(p.snapshot("pool", "default").is_some());
+    }
+
+    // 同 handle 二次 configure_pool 且 k2 凭据实际变化：仅失效 k2，保留 default。
+    let mut changed_map = pool_map.clone();
+    changed_map.insert(
+        ("pool".to_string(), "k2".to_string()),
+        "sk-k2-new-9999999999".to_string(),
+    );
+    h2.configure_pool(pool.clone(), changed_map);
+    {
+        let p = pool.lock().unwrap();
+        assert_ne!(p.key_generation("pool", "k2"), gen_before);
+        assert!(!p.key_has_active_cooldown("pool", "k2", now_ms()));
+        assert!(p.snapshot("pool", "k2").is_none());
+        assert!(p.snapshot("pool", "default").is_some());
+    }
+    h2.shutdown();
+}

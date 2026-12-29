@@ -905,6 +905,12 @@ fn forward_pool_request(
 
     let mut switched = false;
     loop {
+        // 每次上游尝试（含备用 Key）先捕获当前槽位凭据代次，再读密钥：
+        // set_entry_key_secret 先换密钥后递增代次，保证若读取间发生换 Key，此处捕获的代次必为旧代次。
+        let attempt_gen = shared_pool
+            .lock()
+            .unwrap()
+            .key_generation(&route.name, &chosen);
         let plain_key: Option<String> = ctx
             .entry_key_secrets
             .lock()
@@ -939,30 +945,47 @@ fn forward_pool_request(
                 .read_to_end(&mut body_bytes);
             if crate::key_pool::is_quota_exhausted_error(status, &body_bytes) {
                 let now_ms = now_epoch_ms();
-                let backup = {
+                // 在同一 KeyPool 锁内完成代次复核与冷却写入/备用选择，杜绝检查与写入间换 Key。
+                let (generation_current, backup) = {
                     let mut pool = shared_pool.lock().unwrap();
-                    let snap = pool.snapshot(&route.name, &chosen).cloned();
-                    let kind = crate::key_pool::infer_quota_window_kind(
-                        &body_bytes,
-                        provider,
-                        snap.as_ref(),
-                        now_ms,
-                    );
-                    pool.record_quota_cooldown(&route.name, &chosen, kind, now_ms);
-                    let exclude: HashSet<String> = [chosen.clone()].into_iter().collect();
-                    pool.select_backup(
-                        &SelectParams {
-                            entry_key: &route.name,
-                            real_model,
+                    if pool.key_generation(&route.name, &chosen) != attempt_gen {
+                        (false, None)
+                    } else {
+                        let snap = pool.snapshot(&route.name, &chosen).cloned();
+                        let kind = crate::key_pool::infer_quota_window_kind(
+                            &body_bytes,
                             provider,
-                            keys_meta: &keys_meta,
-                            configured_key_ids: &configured_key_ids,
-                            body: parsed_body,
+                            snap.as_ref(),
                             now_ms,
-                        },
-                        &exclude,
-                    )
+                        );
+                        pool.record_quota_cooldown(&route.name, &chosen, kind, now_ms);
+                        let exclude: HashSet<String> = [chosen.clone()].into_iter().collect();
+                        let b = pool.select_backup(
+                            &SelectParams {
+                                entry_key: &route.name,
+                                real_model,
+                                provider,
+                                keys_meta: &keys_meta,
+                                configured_key_ids: &configured_key_ids,
+                                body: parsed_body,
+                                now_ms,
+                            },
+                            &exclude,
+                        );
+                        (true, b)
+                    }
                 };
+                if !generation_current {
+                    // 在途旧凭据的配额错误：可回传原结果给本次客户端，但不得写旧冷却、不触发切换或写粘性状态。
+                    log::info!(
+                        "配额错误返回时凭据已变更，跳过冷却与切换 route={} key_id={}",
+                        route.name,
+                        chosen
+                    );
+                    return send_buffered_body(
+                        stream, req, ctx, route, status, resp_hdrs, body_bytes,
+                    );
+                }
                 if let Some(backup_id) = backup {
                     log::info!(
                         "配额耗尽切换备用 Key route={} from_key_id={} to_key_id={}",
@@ -998,14 +1021,17 @@ fn forward_pool_request(
             return send_buffered_body(stream, req, ctx, route, status, resp_hdrs, body_bytes);
         }
         if switched && status < 400 {
-            // 备用成功后才更新粘性映射。
-            shared_pool.lock().unwrap().commit_mapping(
-                &route.name,
-                real_model,
-                parsed_body,
-                &chosen,
-                now_epoch_ms(),
-            );
+            // 备用成功后才更新粘性映射；同一锁内核验本次备用尝试的凭据代次未变化。
+            let mut pool = shared_pool.lock().unwrap();
+            if pool.key_generation(&route.name, &chosen) == attempt_gen {
+                pool.commit_mapping(
+                    &route.name,
+                    real_model,
+                    parsed_body,
+                    &chosen,
+                    now_epoch_ms(),
+                );
+            }
         }
         record_recent_key_label(
             ctx,
@@ -1328,6 +1354,8 @@ pub struct ServerHandle {
     entry_key_secrets: EntryKeySecrets,
     key_pool: Arc<Mutex<crate::key_pool::SharedKeyPool>>,
     recent_key_usage: RecentKeyUsageSlot,
+    /// 本 handle 是否已完成首次 `configure_pool` 绑定：区分新实例绑定已有共享池与同实例真重配置。
+    pool_bound: std::sync::atomic::AtomicBool,
 }
 
 impl ServerHandle {
@@ -1395,6 +1423,23 @@ impl ServerHandle {
         secrets: HashMap<(String, String), String>,
     ) {
         *self.key_pool.lock().unwrap() = pool.clone();
+        let first_bind = !self
+            .pool_bound
+            .swap(true, std::sync::atomic::Ordering::SeqCst);
+        if first_bind {
+            // 新 handle 首次绑定已有共享池（含重启原样配置）：代次/快照/冷却存于共享池，跨重启保持，绝不清空。
+            let mut legacy = self.entry_secrets.lock().unwrap();
+            let mut map = self.entry_key_secrets.lock().unwrap();
+            map.clear();
+            for ((entry, kid), plain) in secrets {
+                if kid == "default" {
+                    legacy.insert(entry.clone(), plain.clone());
+                }
+                map.entry(entry).or_default().insert(kid, plain);
+            }
+            return;
+        }
+        // 同 handle 真重配置：只失效值实际变化/新增/移除的槽位，未变化槽位保持不动。
         let changed_slots: Vec<(String, String)> = {
             let mut legacy = self.entry_secrets.lock().unwrap();
             let mut map = self.entry_key_secrets.lock().unwrap();
@@ -1577,6 +1622,7 @@ pub fn start_with_secrets(
         entry_key_secrets,
         key_pool,
         recent_key_usage,
+        pool_bound: std::sync::atomic::AtomicBool::new(false),
     })
 }
 
