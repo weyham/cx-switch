@@ -3262,3 +3262,78 @@ test('P1-1 列表中 inventory 的 project/projectSource/cwdExists 为 null 时�
     assert.ok(!oldGroup || !ssr(oldGroup).includes('归属测试项'));
     assert.doesNotMatch(p11RowByTitle('归属测试项'), /工作目录不存在/, 'cwdExists=null 不得回退旧 diag false');
 });
+test('P1-1 图片补口：kinds.images done 后 oversizedImages 回退当前 inventory 而非旧 diag 或武断清零', () => {
+    const merge = loadTsModule(path.join(__dirname, 'taskMerge.ts'));
+    const kinds = new Map([['img-t', { images: true }], ['img-fail', { images: true }]]);
+    const tasks = [
+        task('img-t', { oversizedImages: 4 }),
+        task('img-fail', { oversizedImages: 4 }),
+        task('img-supp', { oversizedImages: 4 }),
+    ];
+    const next = merge.applyBatchOutcomesToTasks(tasks, [
+        { threadId: 'img-t', title: null, project: null, outcome: 'done', details: [] },
+        { threadId: 'img-fail', title: null, project: null, outcome: 'failed', details: ['boom'] },
+    ], kinds);
+
+    const inv1 = [p11Inv('img-t', '剩余1图', { oversizedImages: 1 }), p11Inv('img-fail', '图片失败', { oversizedImages: 4 })];
+    const rows1 = merge.mergeInventoryAndDiag(inv1, next);
+    const r1 = rows1.find(r => r.threadId === 'img-t');
+    assert.equal(r1.oversizedImages, 1, 'done 后必须采用新 inventory 剩余 1，不能保留旧 diag=4 或清零为 0');
+
+    const inv0 = [p11Inv('img-t', '全部瘦身完成', { oversizedImages: 0 }), p11Inv('img-fail', '图片失败', { oversizedImages: 4 })];
+    const rows0 = merge.mergeInventoryAndDiag(inv0, next);
+    assert.equal(rows0.find(r => r.threadId === 'img-t').oversizedImages, 0, '新 inventory 为 0 时显示 0');
+    assert.equal(rows0.find(r => r.threadId === 'img-fail').oversizedImages, 4, '失败项保留旧待处理计数');
+
+    const supp = rows0.find(r => r.threadId === 'img-supp');
+    assert.ok(supp, '补充行保留');
+    assert.equal(supp.fromInventory, false);
+    assert.equal(supp.oversizedImages, 4, 'fromInventory:false 无新 inventory 事实时不得凭空清零');
+});
+
+test('P1-1 图片补口集成：图片批次 done 后行 chip 与严重级别随新 inventory 剩余数更新', async () => {
+    resetAppHarness();
+    queue = { ...queue, codex_running: true, executing: false };
+    inventoryTasks = [p11Inv('img-ui', '图片瘦身任务', { oversizedImages: 4 })];
+    tasks = [p11Diag('img-ui', '图片瘦身任务', { oversizedImages: 4 })];
+    render();
+    await tick();
+    navigate('任务');
+    await tick();
+    await scan();
+    assert.match(p11RowByTitle('图片瘦身任务'), /图片瘦身 ×4/);
+
+    await setQueue([{
+        threadId: 'img-ui', status: 'pending',
+        kinds: { model: false, roots: false, lineage: false, migration: false, images: true, cwd: false },
+    }], true);
+    await tick();
+
+    inventoryTasks = [p11Inv('img-ui', '图片瘦身任务', { oversizedImages: 1 })];
+    queue = { ...queue, queue: { targetModel: 'selected-model', items: [] } };
+    events['auto-repair-batch-finished']?.({
+        payload: {
+            done: 1, failed: 0, skipped: 0, remaining: 0, elapsedMs: 50, paused: false,
+            items: [{ threadId: 'img-ui', title: '图片瘦身任务', project: 'demo', outcome: 'done', details: ['部分图片已瘦身'] }],
+        },
+    });
+    await tick();
+    await tick();
+    await tick();
+
+    assert.match(p11RowByTitle('图片瘦身任务'), /chip warn-chip">图片瘦身 ×1/, '用户保留部分图片后必须显示真实剩余 1');
+    assert.doesNotMatch(p11RowByTitle('图片瘦身任务'), /图片瘦身 ×4/);
+
+    inventoryTasks = [p11Inv('img-ui', '图片瘦身任务', { oversizedImages: 0 })];
+    events['auto-repair-batch-finished']?.({
+        payload: {
+            done: 1, failed: 0, skipped: 0, remaining: 0, elapsedMs: 40, paused: false,
+            items: [{ threadId: 'img-ui', title: '图片瘦身任务', project: 'demo', outcome: 'done', details: ['剩余图片已处理'] }],
+        },
+    });
+    await tick();
+    await tick();
+    await tick();
+    assert.doesNotMatch(p11RowByTitle('图片瘦身任务'), /chip warn-chip">图片瘦身/, '新 inventory 剩余 0 时不再显示图片 chip');
+    assert.doesNotMatch(p11RowByTitle('图片瘦身任务'), /tc-row-warning/);
+});

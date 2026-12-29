@@ -70,7 +70,7 @@ export function mergeInventoryAndDiag(
       modelMismatch: diag ? (diag.modelMismatch ?? null) : (inv.modelMismatch ?? null),
       staleRootsCount: diag ? diag.staleRoots.length : inv.staleRootsCount,
       lineageBreaksCount: diag ? diag.lineageBreaks.length : inv.lineageBreaksCount,
-      oversizedImages: diag ? diag.oversizedImages : inv.oversizedImages,
+      oversizedImages: diag && !diag.oversizedImagesFromInventory ? diag.oversizedImages : inv.oversizedImages,
       fromInventory: true,
       diag,
       inv,
@@ -111,7 +111,7 @@ export function mergeInventoryAndDiag(
 /**
  * 按批次实际结算结果（而非仅 threadIds）更新深扫快照：
  * - 仅 outcome === "done" 且非入队跳过的项视为执行成功；
- * - 按入队时记录的 kinds 只清理对应已成功修复门类，避免误清未执行/未请求的门类；
+ * - 按入队时记录的 kinds 只清理对应已成功修复门类，避免误清未执行/未请求的门类；图片门类 done 时标记回退当前 inventory 计数而非武断清零；
  * - 失败、跳过、未执行、未知 kinds 的项保守保留原诊断，也不删除任何深扫条目（保留补充行）。
  */
 export function applyBatchOutcomesToTasks(
@@ -135,7 +135,8 @@ export function applyBatchOutcomesToTasks(
     const clearProvider = Boolean(kinds.migration);
     const clearRoots = Boolean(kinds.roots);
     const clearLineage = Boolean(kinds.lineage);
-    if (!clearModel && !clearProvider && !clearRoots && !clearLineage) return t;
+    const imagesFallbackToInventory = Boolean(kinds.images);
+    if (!clearModel && !clearProvider && !clearRoots && !clearLineage && !imagesFallbackToInventory) return t;
     changed = true;
     return {
       ...t,
@@ -143,6 +144,7 @@ export function applyBatchOutcomesToTasks(
       ...(clearProvider ? { providerMismatch: undefined, providerIssueKind: null } : {}),
       ...(clearRoots ? { staleRoots: [] } : {}),
       ...(clearLineage ? { lineageBreaks: [] } : {}),
+      ...(imagesFallbackToInventory ? { oversizedImagesFromInventory: true } : {}),
     };
   });
   return changed ? next : tasks;

@@ -524,6 +524,8 @@ export interface UnifiedTask {
   staleRoots: StaleRoot[];
   lineageBreaks: LineageBreak[];
   oversizedImages: number;
+  /** UI 批次后本地标记：图片瘦身已成功执行，展示计数回退当前 inventory（下次深扫新对象自然清除）。 */
+  oversizedImagesFromInventory?: boolean;
 }
 
 export interface UnifiedScanReport {
