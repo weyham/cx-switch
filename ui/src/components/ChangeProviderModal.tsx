@@ -55,7 +55,10 @@ export default function ChangeProviderModal({
         setTargetModel(opts.defaultModel ?? opts.candidateModels[0] ?? "");
       })
       .catch((e) => {
-        if (!cancelled) setError(`${e}`);
+        if (!cancelled) {
+          setError(`${e}`);
+          setTargetModel("");
+        }
       })
       .finally(() => {
         if (!cancelled) setLoadingOpts(false);
@@ -77,6 +80,11 @@ export default function ChangeProviderModal({
   const regularTasks = tasks.filter((task) => task.source !== "subagent");
   const mixedSubagentSelection = subagentTasks.length > 0 && regularTasks.length > 0;
   const needsSubagentConfirm = subagentTasks.length > 0 && !subagentRiskConfirmed;
+  const activeOptions = options?.targetProvider === targetProvider ? options : null;
+  const closeSafely = () => {
+    if (submittingRef.current) return;
+    onClose();
+  };
 
   const enqueueBatch = (ids: string[], model: string) =>
     invoke<ProviderChangeReport>("enqueue_provider_change", {
@@ -89,6 +97,10 @@ export default function ChangeProviderModal({
     subagentTasks.map((task) => ({ threadId: task.threadId, title: task.title ?? null, reason }));
 
   const handleConfirm = async () => {
+    if (!activeOptions || activeOptions.targetProvider !== targetProvider) {
+      setError("目标提供商候选尚未加载完成，请稍后重试");
+      return;
+    }
     const model = targetModel.trim();
     if (!targetProvider.trim() || !model) {
       setError("请选择或输入目标模型");
@@ -164,10 +176,10 @@ export default function ChangeProviderModal({
     }
   };
 
-  const modelOptions: MigrationModelOption[] = options
-    ? options.candidateModelOptions && options.candidateModelOptions.length > 0
-      ? options.candidateModelOptions
-      : options.candidateModels.map((m) => ({
+  const modelOptions: MigrationModelOption[] = activeOptions
+    ? activeOptions.candidateModelOptions && activeOptions.candidateModelOptions.length > 0
+      ? activeOptions.candidateModelOptions
+      : activeOptions.candidateModels.map((m) => ({
           id: m,
           displayName: m,
           group: null,
@@ -195,11 +207,14 @@ export default function ChangeProviderModal({
       ref={dialog}
       className="modal migration-preview change-provider-modal"
       aria-labelledby="change-provider-title"
-      onCancel={onClose}
+      onCancel={(e) => {
+        if (submittingRef.current) e.preventDefault();
+        else closeSafely();
+      }}
     >
       <div className="page-head">
         <h2 id="change-provider-title">更改提供商（{tasks.length} 个任务）</h2>
-        <button onClick={onClose}>关闭</button>
+        <button disabled={submitting} onClick={closeSafely}>关闭</button>
       </div>
 
       {unregisteredSources.length > 0 && (
@@ -251,6 +266,7 @@ export default function ChangeProviderModal({
                 checked={targetProvider === p.id}
                 onChange={() => {
                   setTargetProvider(p.id);
+                  setTargetModel("");
                   setSubagentRiskConfirmed(false);
                 }}
               />
@@ -300,9 +316,9 @@ export default function ChangeProviderModal({
             onChange={(e) => setTargetModel(e.target.value)}
           />
         )}
-        {options?.sourceNote && <p className="hint">{options.sourceNote}</p>}
-        {options?.missingKeyWarning && (
-          <div className="msg err">{options.missingKeyWarning}</div>
+        {activeOptions?.sourceNote && <p className="hint">{activeOptions.sourceNote}</p>}
+        {activeOptions?.missingKeyWarning && (
+          <div className="msg err">{activeOptions.missingKeyWarning}</div>
         )}
       </div>
 
@@ -314,10 +330,10 @@ export default function ChangeProviderModal({
       {error && <div className="msg err" role="alert">{error}</div>}
 
       <div className="dialog-actions">
-        <button disabled={submitting} onClick={onClose}>取消</button>
+        <button disabled={submitting} onClick={closeSafely}>取消</button>
         <button
           className="primary"
-          disabled={submitting || loadingOpts || !targetModel.trim() || needsSubagentConfirm}
+          disabled={submitting || loadingOpts || !activeOptions || !targetModel.trim() || needsSubagentConfirm}
           onClick={() => void handleConfirm()}
         >
           {submitting

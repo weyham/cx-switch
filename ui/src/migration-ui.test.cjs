@@ -23,6 +23,7 @@ let hold;
 let resolvePreview;
 let nextEnqueueCount;
 let enqueueProviderChangeMock = null;
+let migrationOptionsMock = null;
 let validationMock = null;
 let imageListMock = null;
 let imageSlimSubmitMock = null;
@@ -109,7 +110,9 @@ const mocks = {
                 };
                 case 'export_tasks_report': return 'report.json';
                 case 'get_codex_task_detail': return { summary: inventoryTasks.find((t) => t.threadId === args?.threadId) ?? inventoryTasks[0], shardFiles: [], staleRoots: [], lineageBreaks: [], replayError: null };
-                case 'get_migration_target_options': return { targetProvider: args?.targetProvider ?? target, defaultModel: 'selected-model', candidateModels: ['selected-model'], missingKeyWarning: null, sourceNote: '' };
+                case 'get_migration_target_options':
+                    if (migrationOptionsMock) return migrationOptionsMock(args);
+                    return { targetProvider: args?.targetProvider ?? target, defaultModel: 'selected-model', candidateModels: ['selected-model'], missingKeyWarning: null, sourceNote: '' };
                 case 'validate_subagent_migration':
                     if (validationMock) return validationMock(args);
                     return { threadId: args.threadId, targetProvider: args.targetProvider, targetModel: args.targetModel, status: 'failed', canApprove: false, originalUnchanged: true, startedAt: '2026-01-01 10:00:00', finishedAt: '2026-01-01 10:00:01', steps: [] };
@@ -203,6 +206,7 @@ function resetAppHarness() {
     nextEnqueueCount = undefined;
     rootOverride = null;
     enqueueProviderChangeMock = null;
+    migrationOptionsMock = null;
     validationMock = null;
     imageListMock = null;
     imageSlimSubmitMock = null;
@@ -2450,4 +2454,121 @@ test('提供商/模型诊断 chip 新文案与回退、无 chip 场景及修复�
     }));
     assert.match(drawerHtml, /模型失效/);
     assert.doesNotMatch(drawerHtml, /模型不匹配/);
+});
+test('S1 切换目标提供商拉取失败不残留旧候选或缺Key提示，错误候选不可提交', async () => {
+    resetAppHarness();
+    migrationOptionsMock = async ({ targetProvider }) => {
+        if (targetProvider === 'openai') {
+            return {
+                targetProvider: 'openai', defaultModel: 'gpt-a', candidateModels: ['gpt-a'],
+                missingKeyWarning: 'openai-缺Key提示', sourceNote: 'openai-来源说明',
+            };
+        }
+        throw '目标提供商无可用 Key';
+    };
+    const Modal = loadTsModule(path.join(__dirname, 'components/ChangeProviderModal.tsx')).default;
+    let closeCount = 0;
+    const results = [];
+    await renderElement(() => react.createElement(Modal, {
+        tasks: [{ threadId: 't-reg', title: '普通任务', source: 'normal', modelProvider: 'custom' }],
+        registeredProviders: [
+            { id: 'openai', name: 'OpenAI', isActive: true },
+            { id: 'halcyon', name: 'Codex Switch', isActive: false },
+        ],
+        defaultProvider: 'openai', codexRunning: false,
+        onClose: () => { closeCount += 1; },
+        onSuccess: (report, tp) => { results.push({ report, tp }); },
+    }));
+    await tick();
+    await tick();
+    assert.equal(byAria('目标模型', 'select').value, 'gpt-a');
+    assert.match(html, /openai-缺Key提示/);
+    assert.match(html, /openai-来源说明/);
+
+    const targetRadio = (id) => nodes.find(e => e.type === 'input' && e.props.type === 'radio' && e.props.value === id).props;
+    targetRadio('halcyon').onChange();
+    render();
+    await tick();
+    await tick();
+
+    assert.equal(callArgs('enqueue_provider_change').length, 0);
+    assert.doesNotMatch(html, /gpt-a/);
+    assert.doesNotMatch(html, /openai-缺Key提示/);
+    assert.doesNotMatch(html, /openai-来源说明/);
+    assert.match(html, /目标提供商无可用 Key/);
+    assert.equal(byAria('目标模型', 'input').value, '');
+    const submitBtn = button('确认入队');
+    assert.equal(submitBtn.disabled, true);
+    await submitBtn.onClick();
+    await tick();
+    assert.equal(callArgs('enqueue_provider_change').length, 0);
+    assert.equal(results.length, 0);
+
+    // 非提交中仍可正常关闭
+    buttonExact('关闭').onClick();
+    assert.equal(closeCount, 1);
+});
+
+test('S1 两批提交中禁用顶部关闭与 Esc 取消且不在关窗后继续，未提交关闭不受影响', async () => {
+    resetAppHarness();
+    migrationOptionsMock = async ({ targetProvider }) => ({
+        targetProvider, defaultModel: 'model-x', candidateModels: ['model-x'], missingKeyWarning: null, sourceNote: '',
+    });
+    const Modal = loadTsModule(path.join(__dirname, 'components/ChangeProviderModal.tsx')).default;
+    let releaseRegular;
+    const regularGate = new Promise(r => { releaseRegular = r; });
+    let enqueueCall = 0;
+    enqueueProviderChangeMock = async ({ threadIds }) => {
+        enqueueCall += 1;
+        if (enqueueCall === 1) await regularGate;
+        return { enqueued: threadIds.length, skipped: [] };
+    };
+    let closeCount = 0;
+    const results = [];
+    const mount = () => renderElement(() => react.createElement(Modal, {
+        tasks: [
+            { threadId: 'r-1', title: '普通', source: 'normal' },
+            { threadId: 's-1', title: '子代理', source: 'subagent' },
+        ],
+        registeredProviders: [{ id: 'openai', name: 'OpenAI', isActive: true }],
+        defaultProvider: 'openai', codexRunning: false,
+        onClose: () => { closeCount += 1; },
+        onSuccess: (report, tp) => { results.push({ report, tp }); },
+    }));
+    await mount();
+    await tick();
+    await tick();
+
+    // 未提交时 Esc 取消正常关闭
+    let preventedIdle = false;
+    dialog().props.onCancel({ preventDefault: () => { preventedIdle = true; } });
+    assert.equal(preventedIdle, false);
+    assert.equal(closeCount, 1);
+    closeCount = 0;
+
+    await mount();
+    await tick();
+    await tick();
+    byAria('单独确认子代理风险', 'input').onChange({ target: { checked: true } });
+    render();
+    const startClick = button('按顺序入队').onClick;
+    void startClick();
+    await tick();
+    assert.deepEqual(callArgs('enqueue_provider_change').map(c => c.threadIds), [['r-1']]);
+
+    assert.equal(buttonExact('取消').disabled, true);
+    assert.equal(buttonExact('关闭').disabled, true);
+    // 即便程序化触发关闭回调或 Esc，也必须被守卫拦截
+    buttonExact('关闭').onClick();
+    let preventedBusy = false;
+    dialog().props.onCancel({ preventDefault: () => { preventedBusy = true; } });
+    assert.equal(preventedBusy, true);
+    assert.equal(closeCount, 0);
+
+    releaseRegular();
+    for (let i = 0; i < 5; i += 1) await tick();
+    assert.deepEqual(callArgs('enqueue_provider_change').map(c => c.threadIds), [['r-1'], ['s-1']]);
+    assert.equal(closeCount, 0);
+    assert.equal(results.length, 1);
+    assert.equal(results[0].report.enqueued, 2);
 });
