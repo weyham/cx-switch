@@ -89,29 +89,99 @@ pub fn poll_entry(app: &AppHandle, entry_key: &str) -> Option<RouteBalance> {
         .iter()
         .find(|r| r.name == entry_key && r.enabled)
         .cloned()?;
-    let result = poll_route_snapshot(&route, &state.secrets, &state.key_pool, &|url, auth| {
-        balance::fetch_json(url, auth)
-    });
-    state
-        .balance_rows
-        .lock()
-        .unwrap()
-        .insert(route.name.clone(), result.clone());
-    let _ = app.emit(
-        "balance-updated",
-        serde_json::json!({ "entry_key": route.name }),
+    let outcome =
+        poll_route_snapshot_with_outcome(&route, &state.secrets, &state.key_pool, &|url, auth| {
+            balance::fetch_json(url, auth)
+        });
+    let result = apply_poll_outcome_to_cache(
+        &mut state.balance_rows.lock().unwrap(),
+        &route.name,
+        &outcome,
     );
+    if outcome.accepted {
+        let _ = app.emit(
+            "balance-updated",
+            serde_json::json!({ "entry_key": route.name }),
+        );
+    }
     Some(result)
 }
 
-/// 轮询核心（可注入 mock 取数函数测试，不依赖 Tauri AppHandle）：
-/// 轮询入口下所有启用 Key 写共享快照，并返回供旧 `balance_rows` 使用的单入口结果。
+/// 整轮轮询结果：供 UI `balance_rows` 使用的单入口结果，以及该轮是否被采纳发布。
+pub(crate) struct PollRoundOutcome {
+    pub balance: RouteBalance,
+    pub accepted: bool,
+}
+
+/// 仅采纳已接受的轮次写入 `balance_rows`；旧轮被拒绝时不写缓存并返回当前缓存值。
+fn apply_poll_outcome_to_cache(
+    cache: &mut std::collections::HashMap<String, RouteBalance>,
+    entry_key: &str,
+    outcome: &PollRoundOutcome,
+) -> RouteBalance {
+    if outcome.accepted {
+        cache.insert(entry_key.to_string(), outcome.balance.clone());
+        return outcome.balance.clone();
+    }
+    cache
+        .get(entry_key)
+        .cloned()
+        .unwrap_or_else(|| outcome.balance.clone())
+}
+
+fn top_route_balance(
+    route: &halcyon_core::config::Route,
+    per_key: &[(halcyon_core::config::EntryKeyMeta, RouteBalance)],
+) -> RouteBalance {
+    if route.keys.is_empty() {
+        per_key
+            .iter()
+            .next()
+            .map(|(_, r)| r.clone())
+            .unwrap_or(RouteBalance {
+                rows: Vec::new(),
+                status: "未配置 API Key".to_string(),
+                raw: None,
+                fetched_at_ms: None,
+            })
+    } else {
+        let chosen = per_key
+            .iter()
+            .find(|(km, _)| km.id == "default")
+            .or_else(|| per_key.first());
+        match chosen {
+            Some((_, r)) => r.clone(),
+            None => RouteBalance {
+                rows: Vec::new(),
+                status: "无启用 Key".to_string(),
+                raw: None,
+                fetched_at_ms: None,
+            },
+        }
+    }
+}
+
+/// 测试兼容包装：返回本轮结果对象（生产 `poll_entry` 使用带 `accepted` 的 `poll_route_snapshot_with_outcome`）。
+#[cfg(test)]
 pub(crate) fn poll_route_snapshot(
     route: &halcyon_core::config::Route,
     secrets: &std::sync::Mutex<halcyon_core::secrets::SecretsStore>,
     key_pool: &halcyon_core::key_pool::SharedKeyPool,
     fetch: &dyn Fn(&str, &str) -> Result<serde_json::Value, String>,
 ) -> RouteBalance {
+    poll_route_snapshot_with_outcome(route, secrets, key_pool, fetch).balance
+}
+
+/// 轮询核心（可注入 mock 取数函数测试，不依赖 Tauri AppHandle）：
+/// 网络在锁外逐 Key 获取，整轮在单次池锁内按入口 `round_id` 与逐槽凭据代次双重条件提交。
+pub(crate) fn poll_route_snapshot_with_outcome(
+    route: &halcyon_core::config::Route,
+    secrets: &std::sync::Mutex<halcyon_core::secrets::SecretsStore>,
+    key_pool: &halcyon_core::key_pool::SharedKeyPool,
+    fetch: &dyn Fn(&str, &str) -> Result<serde_json::Value, String>,
+) -> PollRoundOutcome {
+    // 轮询开始时即分配递增轮次号（短暂持锁后释放，网络查询在锁外进行）。
+    let round_id = key_pool.lock().unwrap().begin_poll_round(&route.name);
     let query = balance::resolve_query(route);
     let provider = balance::route_provider(route);
     let keys_meta = halcyon_core::key_pool::effective_keys_for_route(route);
@@ -122,11 +192,8 @@ pub(crate) fn poll_route_snapshot(
         query_tag: Option<String>,
         res: RouteBalance,
     }
-    // 网络与解析全部在 key_pool 锁外完成：按入口收集本轮全部启用 Key 结果后，再在同一锁内一次性发布，
-    // 避免首轮 Key1 先成功而 Key2 在途时半轮证据提前暴露给路由并转正临时映射。
     let mut fetched: Vec<KeyPollItem> = Vec::new();
     for km in keys_meta.iter().filter(|km| km.enabled) {
-        // 逐槽发起前捕获凭据代次：在途期间某槽换 Key 只拒绝该槽过期写回，不影响其他健康槽位发布。
         let gen_at_start = key_pool.lock().unwrap().key_generation(&route.name, &km.id);
         let secret = secrets
             .lock()
@@ -149,88 +216,78 @@ pub(crate) fn poll_route_snapshot(
         });
     }
 
-    let mut per_key: Vec<(halcyon_core::config::EntryKeyMeta, RouteBalance)> = Vec::new();
-    {
+    let mut slot_wrote = vec![false; fetched.len()];
+    let mut slot_last: Vec<Option<(Vec<halcyon_core::balance::QuotaRow>, Option<i64>)>> =
+        vec![None; fetched.len()];
+    let accepted = {
         let mut pool = key_pool.lock().unwrap();
-        for item in fetched {
-            let km = item.km;
-            let res = item.res;
-            if !item.write_to_pool {
-                // 未配置 API Key 或关闭用量查询：不写失败快照/覆盖已有快照状态。
-                per_key.push((km, res));
-                continue;
-            }
-            let observed = res.fetched_at_ms.unwrap_or_else(now_ms);
-            let wrote = pool.put_snapshot_if_generation(
-                &route.name,
-                &km.id,
-                item.gen_at_start,
-                res.rows.clone(),
-                res.status.clone(),
-                res.fetched_at_ms,
-                provider,
-                observed,
-                item.query_tag.as_deref(),
-            );
-            if !wrote {
-                // 在途期间该槽位凭据已变更：仅丢弃该槽过期结果，不影响其他槽位本轮发布。
-                per_key.push((
-                    km,
-                    RouteBalance {
-                        rows: Vec::new(),
-                        status: "凭据已更新，等待重新查询".to_string(),
-                        raw: None,
-                        fetched_at_ms: None,
-                    },
-                ));
-                continue;
-            }
-            let entry = if res.fetched_at_ms.is_none() {
-                // 同一凭据同一查询失败时沿用上次成功缓存的额度数据（若有），但保留失败 status 供 UI 区分。
-                let last = pool
-                    .snapshot(&route.name, &km.id)
-                    .map(|s| (s.rows.clone(), s.fetched_at_ms));
-                match last {
-                    Some((last_rows, last_ts)) if !last_rows.is_empty() => RouteBalance {
-                        rows: last_rows,
-                        status: res.status.clone(),
-                        raw: res.raw.clone(),
-                        fetched_at_ms: last_ts,
-                    },
-                    _ => res,
+        pool.commit_poll_round(&route.name, round_id, |p| {
+            for (idx, item) in fetched.iter().enumerate() {
+                if !item.write_to_pool {
+                    slot_wrote[idx] = true;
+                    continue;
                 }
-            } else {
-                res
-            };
-            per_key.push((km, entry));
+                let observed = item.res.fetched_at_ms.unwrap_or_else(now_ms);
+                let wrote = p.put_snapshot_if_generation(
+                    &route.name,
+                    &item.km.id,
+                    item.gen_at_start,
+                    item.res.rows.clone(),
+                    item.res.status.clone(),
+                    item.res.fetched_at_ms,
+                    provider,
+                    observed,
+                    item.query_tag.as_deref(),
+                );
+                slot_wrote[idx] = wrote;
+                if wrote && item.res.fetched_at_ms.is_none() {
+                    slot_last[idx] = p
+                        .snapshot(&route.name, &item.km.id)
+                        .map(|s| (s.rows.clone(), s.fetched_at_ms));
+                }
+            }
+        })
+    };
+
+    let mut per_key: Vec<(halcyon_core::config::EntryKeyMeta, RouteBalance)> = Vec::new();
+    for (idx, item) in fetched.into_iter().enumerate() {
+        let km = item.km;
+        let res = item.res;
+        if !item.write_to_pool {
+            per_key.push((km, res));
+            continue;
         }
+        if !slot_wrote[idx] {
+            per_key.push((
+                km,
+                RouteBalance {
+                    rows: Vec::new(),
+                    status: "凭据已更新，等待重新查询".to_string(),
+                    raw: None,
+                    fetched_at_ms: None,
+                },
+            ));
+            continue;
+        }
+        let entry = if res.fetched_at_ms.is_none() {
+            match slot_last[idx].take() {
+                Some((last_rows, last_ts)) if !last_rows.is_empty() => RouteBalance {
+                    rows: last_rows,
+                    status: res.status.clone(),
+                    raw: res.raw.clone(),
+                    fetched_at_ms: last_ts,
+                },
+                _ => res,
+            }
+        } else {
+            res
+        };
+        per_key.push((km, entry));
     }
 
-    if route.keys.is_empty() {
-        per_key
-            .into_iter()
-            .next()
-            .map(|(_, r)| r)
-            .unwrap_or(RouteBalance {
-                rows: Vec::new(),
-                status: "未配置 API Key".to_string(),
-                raw: None,
-                fetched_at_ms: None,
-            })
-    } else {
-        let chosen = per_key
-            .iter()
-            .find(|(km, _)| km.id == "default")
-            .or_else(|| per_key.first());
-        match chosen {
-            Some((_, r)) => r.clone(),
-            None => RouteBalance {
-                rows: Vec::new(),
-                status: "无启用 Key".to_string(),
-                raw: None,
-                fetched_at_ms: None,
-            },
-        }
+    PollRoundOutcome {
+        balance: top_route_balance(route, &per_key),
+        accepted,
     }
 }
 
@@ -682,6 +739,10 @@ mod tests {
     }
 
     fn start_loopback_upstream() -> LoopbackUpstream {
+        start_loopback_upstream_mode(false)
+    }
+
+    fn start_loopback_upstream_mode(ka_quota_429: bool) -> LoopbackUpstream {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -708,6 +769,7 @@ mod tests {
                                 return;
                             }
                             let mut content_len = 0usize;
+                            let mut conn_auth = String::new();
                             loop {
                                 line.clear();
                                 if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
@@ -718,7 +780,9 @@ mod tests {
                                     if lk == "content-length" {
                                         content_len = v.trim().parse().unwrap_or(0);
                                     } else if lk == "authorization" {
-                                        auths_c.lock().unwrap().push(v.trim().to_string());
+                                        let val = v.trim().to_string();
+                                        auths_c.lock().unwrap().push(val.clone());
+                                        conn_auth = val;
                                     }
                                 }
                             }
@@ -726,9 +790,18 @@ mod tests {
                             if reader.read_exact(&mut body).is_err() {
                                 return;
                             }
-                            let reply_body = br#"{"ok":true}"#;
+                            let is_ka = conn_auth == "Bearer sk-barrier-key-a-11111111";
+                            let (status_line, reply_body): (&str, &[u8]) = if ka_quota_429 && is_ka
+                            {
+                                (
+                                        "HTTP/1.1 429 Too Many Requests",
+                                        br#"{"error":{"type":"insufficient_quota","code":"insufficient_quota","message":"5h quota exhausted"}}"#,
+                                    )
+                            } else {
+                                ("HTTP/1.1 200 OK", br#"{"servedBy":"ok"}"#)
+                            };
                             let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                 reply_body.len()
                             );
                             if stream.write_all(resp.as_bytes()).is_err()
@@ -1103,5 +1176,311 @@ mod tests {
                 "整轮失败须保持 provisional"
             );
         }
+    }
+    fn glm_5h_body(pct: i64, reset_ms: Option<i64>) -> serde_json::Value {
+        serde_json::json!({
+            "data": { "limits": [
+                { "unit": 3, "percentage": pct, "nextResetTime": reset_ms }
+            ] }
+        })
+    }
+
+    fn five_h_pct(
+        pool: &halcyon_core::key_pool::SharedKeyPool,
+        entry: &str,
+        kid: &str,
+    ) -> Option<i64> {
+        pool.lock()
+            .unwrap()
+            .snapshot(entry, kid)
+            .and_then(|s| s.rows.iter().find(|r| r.label == "5h 额度"))
+            .and_then(|r| r.pct)
+    }
+
+    #[test]
+    fn p1cc_poll_barrier_stale_k1_result_keeps_429_cooldown_new_session_direct_k2() {
+        use halcyon_core::config::{Config, EntryModel, Preset, ResolvedConfig, UpstreamEntry};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let upstream = start_loopback_upstream_mode(true); // KA 对上游请求回 429 配额错误，KB 回 200
+        const KA: &str = "sk-barrier-key-a-11111111";
+        const KB: &str = "sk-barrier-key-b-22222222";
+        let keys = vec![
+            EntryKeyMeta {
+                id: "default".to_string(),
+                label: "KeyA".to_string(),
+                enabled: true,
+                priority: 0,
+            },
+            EntryKeyMeta {
+                id: "k2".to_string(),
+                label: "KeyB".to_string(),
+                enabled: true,
+                priority: 1,
+            },
+        ];
+        let mut entries = std::collections::BTreeMap::new();
+        entries.insert(
+            "pool".to_string(),
+            UpstreamEntry {
+                display_name: "Pool".to_string(),
+                enabled: true,
+                preset: Some(Preset::Glm),
+                upstream: format!("http://{}/v1", upstream.addr),
+                models: vec![EntryModel {
+                    id: "glm-x".to_string(),
+                    ..Default::default()
+                }],
+                keys: Some(keys),
+                balance: Some(BalanceCfg {
+                    url: Some("http://127.0.0.1:1/mock-quota".to_string()),
+                    template: Some("glm".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let resolved = ResolvedConfig::try_from(Config {
+            listen: "127.0.0.1:0".to_string(),
+            entries,
+            ..Default::default()
+        })
+        .unwrap();
+        let route = resolved.routes[0].clone();
+        let tmp = TmpDir::new();
+        let mut store = halcyon_core::secrets::SecretsStore::empty(tmp.0.join("secrets.json"));
+        store.set_for_key("pool", "default", KA).unwrap();
+        store.set_for_key("pool", "k2", KB).unwrap();
+        let secrets = Arc::new(Mutex::new(store));
+        let pool = halcyon_core::key_pool::KeyPoolState::shared();
+        let mut initial = std::collections::HashMap::new();
+        initial.insert("pool".to_string(), KA.to_string());
+        let handle = halcyon_core::server::start_with_secrets(resolved, None, initial).unwrap();
+        let mut ps = std::collections::HashMap::new();
+        ps.insert(("pool".to_string(), "default".to_string()), KA.to_string());
+        ps.insert(("pool".to_string(), "k2".to_string()), KB.to_string());
+        handle.configure_pool(pool.clone(), ps);
+
+        // Round 0：较早一次成功轮询（K1 5h 无 reset）。
+        let fetch_r0 = |_: &str, _: &str| Ok(glm_5h_body(20, None));
+        poll_route_snapshot(&route, &secrets, &pool, &fetch_r0);
+        assert_eq!(five_h_pct(&pool, "pool", "default"), Some(20));
+
+        // Round 1：K1 立即返回较早成功结果暂存，K2 被屏障阻塞。
+        let ka_done = Arc::new(AtomicBool::new(false));
+        let kb_started = Arc::new(AtomicBool::new(false));
+        let release_kb = Arc::new(AtomicBool::new(false));
+        let (ka_c, kb_c, rel_c) = (ka_done.clone(), kb_started.clone(), release_kb.clone());
+        let fetch_r1 = move |_url: &str, auth: &str| -> Result<serde_json::Value, String> {
+            if auth == format!("Bearer {KA}") {
+                let out = Ok(glm_5h_body(20, None));
+                ka_c.store(true, Ordering::SeqCst);
+                out
+            } else if auth == format!("Bearer {KB}") {
+                kb_c.store(true, Ordering::SeqCst);
+                let t0 = std::time::Instant::now();
+                while !rel_c.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(10) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(glm_5h_body(20, None))
+            } else {
+                Err("unexpected auth".to_string())
+            }
+        };
+        let (route_c, secrets_c, pool_c) = (route.clone(), secrets.clone(), pool.clone());
+        let join = std::thread::spawn(move || {
+            poll_route_snapshot(&route_c, &secrets_c, &pool_c, &fetch_r1);
+        });
+        let t0 = std::time::Instant::now();
+        while !(ka_done.load(Ordering::SeqCst) && kb_started.load(Ordering::SeqCst))
+            && t0.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ka_done.load(Ordering::SeqCst) && kb_started.load(Ordering::SeqCst));
+        // 保证 K1 缓冲快照的 fetched_at_ms 严格早于接下来 429 冷却的 set_at_ms（留足毫秒裕量）。
+        std::thread::sleep(Duration::from_millis(50));
+
+        // K1 收到上游 429 → 产生无 reset 冷却并切备用 K2 返回 200。
+        let body0 = serde_json::json!({"model":"hcy-pool/glm-x","prompt_cache_key":uuid::Uuid::new_v4().to_string(),"input":"p"});
+        assert_eq!(http_post_local(handle.addr(), &body0).0, 200);
+        assert!(pool
+            .lock()
+            .unwrap()
+            .key_has_active_cooldown("pool", "default", now_ms()));
+        let ka_hits_before = upstream
+            .auths
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|a| a.as_str() == format!("Bearer {KA}"))
+            .count();
+        assert_eq!(ka_hits_before, 1, "首次请求打 K1 一次返回 429");
+
+        // 放行 K2，Round 1 旧结果原子发布（K1 缓冲快照 seq 前进但 fetched_at_ms 早于 429）。
+        release_kb.store(true, Ordering::SeqCst);
+        join.join().unwrap();
+        assert!(
+            pool.lock()
+                .unwrap()
+                .key_has_active_cooldown("pool", "default", now_ms()),
+            "Round 1 旧成功快照晚发布不得冲掉 K1 在途期间产生的 429 冷却"
+        );
+
+        // 新会话必须直接走 K2，不再打 K1（K1 命中数保持 1）。
+        let body_new = serde_json::json!({"model":"hcy-pool/glm-x","prompt_cache_key":uuid::Uuid::new_v4().to_string(),"input":"p"});
+        assert_eq!(http_post_local(handle.addr(), &body_new).0, 200);
+        assert_eq!(
+            upstream.auths.lock().unwrap().last().cloned(),
+            Some(format!("Bearer {KB}")),
+            "冷却保持时新会话应直接请求 K2"
+        );
+        let ka_hits_after = upstream
+            .auths
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|a| a.as_str() == format!("Bearer {KA}"))
+            .count();
+        assert_eq!(ka_hits_after, 1, "已耗尽冷却中的 K1 不得被新会话再次调用");
+
+        // 下一次更晚的成功轮询（fetched_at_ms 严格晚于冷却 set_at_ms）才解除 K1 冷却。
+        std::thread::sleep(Duration::from_millis(10));
+        let fetch_r2 = |_: &str, _: &str| Ok(glm_5h_body(20, None));
+        poll_route_snapshot(&route, &secrets, &pool, &fetch_r2);
+        assert!(
+            !pool
+                .lock()
+                .unwrap()
+                .key_has_active_cooldown("pool", "default", now_ms()),
+            "下一轮更晚成功快照应解除 K1 冷却"
+        );
+        handle.shutdown();
+    }
+
+    #[test]
+    fn p1cc_nested_poll_stale_outer_round_must_not_overwrite_newer_round() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let tmp = TmpDir::new();
+        let mut store = halcyon_core::secrets::SecretsStore::empty(tmp.0.join("secrets.json"));
+        store
+            .set_for_key("k1", "default", "sk-nest-a-111111")
+            .unwrap();
+        store.set_for_key("k1", "k2", "sk-nest-b-222222").unwrap();
+        let secrets = Arc::new(Mutex::new(store));
+        let keys = vec![
+            EntryKeyMeta {
+                id: "default".to_string(),
+                label: "A".to_string(),
+                enabled: true,
+                priority: 0,
+            },
+            EntryKeyMeta {
+                id: "k2".to_string(),
+                label: "B".to_string(),
+                enabled: true,
+                priority: 1,
+            },
+        ];
+        let route = make_route(keys);
+        let pool = halcyon_core::key_pool::KeyPoolState::shared();
+
+        let outer_k1_done = Arc::new(AtomicBool::new(false));
+        let nested_done = Arc::new(AtomicBool::new(false));
+        let inner_accepted = Arc::new(AtomicBool::new(false));
+        let cache: Arc<Mutex<std::collections::HashMap<String, RouteBalance>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let (ok1, nd, ia) = (
+            outer_k1_done.clone(),
+            nested_done.clone(),
+            inner_accepted.clone(),
+        );
+        let (route_c, secrets_c, pool_c) = (route.clone(), secrets.clone(), pool.clone());
+        let cache_c = cache.clone();
+
+        let inner_fetch = |_: &str, auth: &str| -> Result<serde_json::Value, String> {
+            if auth.contains("sk-nest-a-") {
+                Ok(glm_5h_body(100, Some(now_ms() + 3_600_000)))
+            } else {
+                Ok(glm_5h_body(29, Some(now_ms() + 3_600_000)))
+            }
+        };
+
+        let outer_fetch = move |_: &str, auth: &str| -> Result<serde_json::Value, String> {
+            if auth.contains("sk-nest-a-") {
+                let out = Ok(glm_5h_body(12, Some(now_ms() + 3_600_000)));
+                ok1.store(true, Ordering::SeqCst);
+                out
+            } else {
+                // K2 在途回调内嵌套完成同入口新一轮（K1=100%、K2=29%）。
+                let inner_outcome =
+                    poll_route_snapshot_with_outcome(&route_c, &secrets_c, &pool_c, &inner_fetch);
+                apply_poll_outcome_to_cache(
+                    &mut cache_c.lock().unwrap(),
+                    &route_c.name,
+                    &inner_outcome,
+                );
+                ia.store(inner_outcome.accepted, Ordering::SeqCst);
+                nd.store(true, Ordering::SeqCst);
+                Ok(glm_5h_body(28, Some(now_ms() + 3_600_000)))
+            }
+        };
+
+        let (route_o, secrets_o, pool_o) = (route.clone(), secrets.clone(), pool.clone());
+        let outer_join = std::thread::spawn(move || {
+            poll_route_snapshot_with_outcome(&route_o, &secrets_o, &pool_o, &outer_fetch)
+        });
+        let outer_outcome = outer_join.join().unwrap();
+        assert!(outer_k1_done.load(Ordering::SeqCst) && nested_done.load(Ordering::SeqCst));
+        assert!(inner_accepted.load(Ordering::SeqCst), "内层新轮必须被采纳");
+        assert!(
+            !outer_outcome.accepted,
+            "已被内层新轮取代的外层旧轮必须整轮拒绝"
+        );
+
+        // UI balance_rows 缓存：内层 accepted 已写入 K1=100%；外层 rejected 不写缓存且返回当前缓存。
+        {
+            let mut c = cache.lock().unwrap();
+            let before_outer = c.get(&route.name).unwrap().rows[0].pct;
+            assert_eq!(before_outer, Some(100));
+            let ret_after_outer = apply_poll_outcome_to_cache(&mut c, &route.name, &outer_outcome);
+            assert_eq!(c.get(&route.name).unwrap().rows[0].pct, Some(100));
+            assert_eq!(ret_after_outer.rows[0].pct, Some(100));
+        }
+
+        // 新会话选择仍按内层新轮事实选 K2（K1=100% 耗尽被排除，K2=29% 可选）。
+        let configured: std::collections::HashSet<String> =
+            ["default".to_string(), "k2".to_string()]
+                .into_iter()
+                .collect();
+        let body_new = serde_json::json!({"prompt_cache_key": "post-nested-new-session"});
+        assert_eq!(
+            pool.lock()
+                .unwrap()
+                .select_key(&halcyon_core::key_pool::SelectParams {
+                    entry_key: &route.name,
+                    real_model: "glm-x",
+                    provider: halcyon_core::balance::Provider::Glm,
+                    keys_meta: &route.keys,
+                    configured_key_ids: &configured,
+                    body: &body_new,
+                    now_ms: now_ms(),
+                    quota_expected: true,
+                })
+                .as_deref(),
+            Some("k2"),
+            "旧轮覆盖被拒绝后新会话必须仍选 K2 而非 K1 default"
+        );
+
+        assert_eq!(
+            five_h_pct(&pool, "k1", "default"),
+            Some(100),
+            "外层旧轮 K1=12% 不得覆盖嵌套已完成新轮的 K1=100%"
+        );
+        assert_eq!(
+            five_h_pct(&pool, "k1", "k2"),
+            Some(29),
+            "外层旧轮 K2=28% 不得覆盖嵌套已完成新轮的 K2=29%"
+        );
     }
 }

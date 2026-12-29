@@ -76,6 +76,13 @@ pub struct KeyPoolState {
     mappings: HashMap<String, StickyMapping>,
     seq_counter: u64,
     generations: HashMap<(String, String), u64>,
+    poll_rounds: HashMap<String, PollRoundState>,
+}
+
+#[derive(Default)]
+struct PollRoundState {
+    next_round: u64,
+    completed_round: u64,
 }
 
 pub type SharedKeyPool = Arc<Mutex<KeyPoolState>>;
@@ -190,6 +197,7 @@ impl KeyPoolState {
             mappings: HashMap::new(),
             seq_counter: 0,
             generations: HashMap::new(),
+            poll_rounds: HashMap::new(),
         }
     }
 
@@ -318,6 +326,36 @@ impl KeyPoolState {
         true
     }
 
+    /// 分配该入口下一次轮询的递增轮次号（仅短暂持锁，网络查询在锁外进行）。
+    pub fn begin_poll_round(&mut self, entry_key: &str) -> u64 {
+        let st = self.poll_rounds.entry(entry_key.to_string()).or_default();
+        st.next_round = st.next_round.wrapping_add(1).max(1);
+        st.next_round
+    }
+
+    /// 在调用方持有的同一 `&mut self`（池锁）内原子完成整轮提交条件检查与写入：
+    /// 仅当 `round_id` 大于该入口已完成的最大轮次时执行 `write_fn` 并记录完成轮次返回 `true`；
+    /// 已被更新完成轮次取代的旧轮次直接返回 `false`，不执行 `write_fn`（不写任何槽位）。
+    pub fn commit_poll_round<F>(&mut self, entry_key: &str, round_id: u64, write_fn: F) -> bool
+    where
+        F: FnOnce(&mut Self),
+    {
+        let completed = self
+            .poll_rounds
+            .get(entry_key)
+            .map(|s| s.completed_round)
+            .unwrap_or(0);
+        if round_id <= completed {
+            return false;
+        }
+        self.poll_rounds
+            .entry(entry_key.to_string())
+            .or_default()
+            .completed_round = round_id;
+        write_fn(self);
+        true
+    }
+
     pub fn snapshot(&self, entry_key: &str, key_id: &str) -> Option<&KeyUsageSnapshot> {
         self.snapshots.get(entry_key)?.get(key_id)
     }
@@ -345,9 +383,9 @@ impl KeyPoolState {
         };
         match cd.until_ms {
             Some(until) => until > now_ms,
-            None => self
-                .snap_seq(entry_key, key_id)
-                .is_none_or(|s| s <= cd.snapshot_seq_at_set),
+            None => self.snapshot(entry_key, key_id).is_none_or(|s| {
+                s.seq <= cd.snapshot_seq_at_set || s.fetched_at_ms.is_none_or(|f| f <= cd.set_at_ms)
+            }),
         }
     }
 
@@ -1899,5 +1937,122 @@ mod tests {
         assert!(p2
             .select_key(&spq(Provider::Kimi, &keys, &cfg, &body, T0 + 900, true))
             .is_none());
+    }
+    #[test]
+    fn p1cc_cooldown_no_reset_requires_strictly_later_success_and_seq() {
+        let now = T0 + 1_000_000i64;
+        // 1) Kimi 仅 month 窗口 + 无 reset 冷却：旧观测迟到（seq 前进但 fetched_at_ms 早于冷却）不解除。
+        let mut p = KeyPoolState::new();
+        p.put_snapshot(
+            "e",
+            "k1",
+            vec![row("月总额度", Some(2_592_000), Some(20), None)],
+            "ok".to_string(),
+            Some(now),
+            Provider::Kimi,
+            now,
+        );
+        let set_ms = now + 100;
+        p.record_quota_cooldown("e", "k1", WindowKind::Month, set_ms);
+        assert!(p.key_has_active_cooldown("e", "k1", set_ms + 1));
+
+        // 原子发布晚到的旧观测：fetched_at_ms = now+50 < set_ms，但 seq 从 1 前进到 2 —— 仍必须冷却！
+        p.put_snapshot(
+            "e",
+            "k1",
+            vec![row("月总额度", Some(2_592_000), Some(20), None)],
+            "ok".to_string(),
+            Some(now + 50),
+            Provider::Kimi,
+            set_ms + 1,
+        );
+        assert!(
+            p.key_has_active_cooldown("e", "k1", set_ms + 2),
+            "早于冷却写入时刻的旧快照即使 seq 前进也不得解除冷却"
+        );
+
+        // 同毫秒观测（fetched_at_ms == set_ms）：仍冷却。
+        p.put_snapshot(
+            "e",
+            "k1",
+            vec![row("月总额度", Some(2_592_000), Some(20), None)],
+            "ok".to_string(),
+            Some(set_ms),
+            Provider::Kimi,
+            set_ms + 3,
+        );
+        assert!(
+            p.key_has_active_cooldown("e", "k1", set_ms + 3),
+            "同毫秒成功观测仍须保持冷却（严格 > 才解除）"
+        );
+
+        // 失败快照（fetched_at_ms=None）：不解除。
+        p.put_snapshot(
+            "e",
+            "k1",
+            Vec::new(),
+            "查询失败".to_string(),
+            None,
+            Provider::Kimi,
+            set_ms + 4,
+        );
+        assert!(p.key_has_active_cooldown("e", "k1", set_ms + 5));
+
+        // 严格晚于 set_ms 的成功（Kimi 仅 month）：解除冷却。
+        p.put_snapshot(
+            "e",
+            "k1",
+            vec![row("月总额度", Some(2_592_000), Some(30), None)],
+            "ok".to_string(),
+            Some(set_ms + 1),
+            Provider::Kimi,
+            set_ms + 6,
+        );
+        assert!(
+            !p.key_has_active_cooldown("e", "k1", set_ms + 7),
+            "严格晚于冷却时刻的后续成功快照应解除冷却（Kimi 仅 month 可恢复）"
+        );
+
+        // 2) GLM 仅 5h 窗口后续成功恢复（不受额外窗口限制）。
+        let mut g = KeyPoolState::new();
+        g.put_snapshot(
+            "e",
+            "g1",
+            vec![h5(Some(20), None)],
+            "ok".to_string(),
+            Some(now),
+            Provider::Glm,
+            now,
+        );
+        g.record_quota_cooldown("e", "g1", WindowKind::FiveHour, now + 10);
+        assert!(g.key_has_active_cooldown("e", "g1", now + 11));
+        g.put_snapshot(
+            "e",
+            "g1",
+            vec![h5(Some(30), None)],
+            "ok".to_string(),
+            Some(now + 11),
+            Provider::Glm,
+            now + 12,
+        );
+        assert!(
+            !g.key_has_active_cooldown("e", "g1", now + 13),
+            "GLM 仅 5h 的严格更晚成功快照必须能解除冷却"
+        );
+
+        // 3) reset 到期冷却分支不受因果时间规则影响。
+        let mut r = KeyPoolState::new();
+        r.put_snapshot(
+            "e",
+            "r1",
+            vec![h5(Some(90), Some(now + 50_000))],
+            "ok".to_string(),
+            Some(now),
+            Provider::Glm,
+            now,
+        );
+        r.record_quota_cooldown("e", "r1", WindowKind::FiveHour, now + 1);
+        assert!(r.cooldown_active("e", "r1", WindowKind::FiveHour, now + 100));
+        assert!(!r.cooldown_active("e", "r1", WindowKind::FiveHour, now + 50_001));
     }
 }
