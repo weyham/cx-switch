@@ -18,7 +18,8 @@ import {
 } from "../types";
 import FetchedModelPickerModal from "./FetchedModelPickerModal";
 import ReasoningLevelsEditor from "./ReasoningLevelsEditor";
-import { useModalFocusTrap } from "../focusTrap";
+import { getFocusableElements, useModalFocusTrap } from "../focusTrap";
+import type { FocusTargetLike } from "../focusRestore";
 import { normalizeModelReasoning, REASONING_LEVELS, unknownReasoningLevels } from "../reasoning";
 
 const PRESET_OPTIONS: Array<{ value: Preset | ""; label: string }> = [
@@ -60,6 +61,7 @@ export default function EntryEditorModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const trapContainerRef = useModalFocusTrap(onClose);
+  const fetchModelsBtnRef = useRef<HTMLButtonElement>(null);
 
   // 拉取模型列表状态
   const [fetching, setFetching] = useState(false);
@@ -302,6 +304,12 @@ export default function EntryEditorModal({
     }
   };
 
+  const pickerReturnFocusFallback = (): FocusTargetLike | null => {
+    const btn = fetchModelsBtnRef.current;
+    if (btn && !btn.disabled) return btn;
+    return getFocusableElements(trapContainerRef.current)[0] ?? trapContainerRef.current;
+  };
+
   const modelPrefix = `hcy-${keyTrimmed || "<key>"}/`;
 
   return (
@@ -483,6 +491,7 @@ export default function EntryEditorModal({
               </div>
               <div className="routes-actions">
                 <button
+                  ref={fetchModelsBtnRef}
                   disabled={fetching}
                   onClick={() => {
                     if (fetchedModels && fetchedModels.length > 0) {
@@ -679,6 +688,7 @@ export default function EntryEditorModal({
             setPickerOpen(false);
           }}
           onClose={() => setPickerOpen(false)}
+          returnFocusFallback={pickerReturnFocusFallback}
         />
       )}
     </>

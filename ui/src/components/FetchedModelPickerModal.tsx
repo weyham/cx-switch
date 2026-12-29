@@ -1,5 +1,7 @@
 import { useMemo, useState } from "react";
 import type { FetchedModel } from "../types";
+import type { FocusTargetLike } from "../focusRestore";
+import { useModalFocusTrap } from "../focusTrap";
 
 export default function FetchedModelPickerModal({
   fetched,
@@ -11,6 +13,7 @@ export default function FetchedModelPickerModal({
   onRefresh,
   onApply,
   onClose,
+  returnFocusFallback,
 }: {
   fetched: FetchedModel[];
   urlUsed: string | null;
@@ -21,10 +24,12 @@ export default function FetchedModelPickerModal({
   onRefresh: () => void;
   onApply: (selectedIds: string[]) => void;
   onClose: () => void;
+  returnFocusFallback?: () => FocusTargetLike | null;
 }) {
   const [query, setQuery] = useState("");
   const [onlySelected, setOnlySelected] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(() => new Set(existingIds.map((s) => s.trim()).filter(Boolean)));
+  const trapContainerRef = useModalFocusTrap(onClose, returnFocusFallback);
 
   const fetchedIdSet = useMemo(() => new Set(fetched.map((m) => m.id)), [fetched]);
   const existingIdSet = useMemo(() => new Set(existingIds.map((s) => s.trim()).filter(Boolean)), [existingIds]);
@@ -98,7 +103,7 @@ export default function FetchedModelPickerModal({
 
   return (
     <div className="modal-overlay nested-modal-overlay" role="dialog" aria-modal="true" aria-label="选择上游模型">
-      <div className="modal picker-modal">
+      <div className="modal picker-modal" ref={trapContainerRef} tabIndex={-1}>
         <div className="page-head">
           <div>
             <h2>选择模型</h2>

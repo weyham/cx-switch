@@ -4833,3 +4833,98 @@ test('P2-B UsageDialog 使用共享焦点圈定并在关闭卸载后释放活动
     assert.equal(ft.hasActiveModalTrap(), false, 'UsageDialog 关闭卸载后焦点圈定释放');
     resetAppHarness();
 });
+
+test('P2复审①② 弹窗内焦点滚动计算与闭合 details 保留 summary 键盘可达', () => {
+    const ft = loadTsModule(path.join(__dirname, 'focusTrap.ts'));
+    assert.equal(typeof ft.nextModalScrollTop, 'function', '需提供 nextModalScrollTop 纯函数');
+
+    // 视口容器 0..600：下方不可见控件向下滚，上方不可见控件向上滚，已可见不动，最小不小于 0
+    const cRect = { top: 0, bottom: 600 };
+    assert.ok(ft.nextModalScrollTop(cRect, { top: 800, bottom: 832 }, 0, 8) > 200, '底部溢出增加 scrollTop');
+    assert.ok(ft.nextModalScrollTop(cRect, { top: -40, bottom: -8 }, 300, 8) < 300, '顶部溢出减少 scrollTop');
+    assert.equal(ft.nextModalScrollTop(cRect, { top: 100, bottom: 132 }, 120, 8), 120, '已可见不改 scrollTop');
+    assert.equal(ft.nextModalScrollTop(cRect, { top: -30, bottom: 0 }, 10, 8), 0, 'scrollTop 不小于 0');
+
+    // 闭合 details：summary 可聚焦，折叠正文 input 不可聚焦；展开后正文进入序列，收起后退出
+    const state = { open: false };
+    const detailsObj = {};
+    const summaryEl = {
+        tagName: 'SUMMARY', isConnected: true, focusOpts: [], focus(o) { this.focusOpts.push(o); },
+        getClientRects: () => [1], checkVisibility: () => true, getAttribute: () => null,
+        closest(sel) {
+            if (sel === 'summary') return this;
+            if (sel === 'details:not([open])') return state.open ? null : detailsObj;
+            return null;
+        },
+    };
+    detailsObj.summary = summaryEl;
+    const bodyInput = {
+        tagName: 'INPUT', isConnected: true, focusOpts: [], focus(o) { this.focusOpts.push(o); },
+        getClientRects: () => [1], checkVisibility: () => true, getAttribute: () => null,
+        closest(sel) {
+            if (sel === 'summary') return null;
+            if (sel === 'details:not([open])') return state.open ? null : detailsObj;
+            return null;
+        },
+    };
+    summaryEl.parentElement = detailsObj;
+    bodyInput.parentElement = detailsObj;
+
+    const container = {
+        items: [summaryEl, bodyInput], querySelectorAll: () => [summaryEl, bodyInput],
+        scrollTop: 0, getBoundingClientRect: () => ({ top: 0, bottom: 600 }),
+        focus() {},
+    };
+    assert.deepEqual(ft.getFocusableElements(container), [summaryEl], '闭合 details 只保留 summary');
+
+    // Tab 到 summary（模拟当前焦点在 summary 后一位需先扩列表）验证 handleModalTrapKeyDown 内部滚动目标
+    bodyInput.getBoundingClientRect = () => ({ top: 800, bottom: 832 });
+    summaryEl.getBoundingClientRect = () => ({ top: 40, bottom: 64 });
+    state.open = true;
+    assert.deepEqual(ft.getFocusableElements(container), [summaryEl, bodyInput], '展开后正文控件进入焦点序列');
+    const ev = { key: 'Tab', shiftKey: false, defaultPrevented: false, target: summaryEl, preventDefault() { this.defaultPrevented = true; } };
+    ft.handleModalTrapKeyDown(ev, container, () => {}, summaryEl);
+    assert.equal(bodyInput.focusOpts.at(-1)?.preventScroll, true, '弹窗内聚焦 preventScroll 防滚主页面');
+    assert.ok(container.scrollTop > 0, '弹窗内 Tab 到下方控件时弹窗自身 scrollTop 增加使目标可见');
+
+    state.open = false;
+    assert.deepEqual(ft.getFocusableElements(container), [summaryEl], '收起后正文控件退出序列而 summary 保留');
+});
+
+test('P2复审③ 嵌套焦点圈定注册与恢复目标回退：外层在内层关闭后仍活动，disabled/Body 原目标不硬聚焦', async () => {
+    const ft = loadTsModule(path.join(__dirname, 'focusTrap.ts'));
+    assert.equal(typeof ft.resolveModalRestoreTarget, 'function', '需提供恢复目标解析纯函数');
+    const body = { tagName: 'BODY' };
+    const makeFocusable = (extra = {}) => ({ isConnected: true, disabled: false, focus() {}, ...extra });
+
+    const prevBtn = makeFocusable();
+    const fbBtn = makeFocusable();
+    assert.equal(ft.resolveModalRestoreTarget(prevBtn, fbBtn, body), prevBtn, '原触发按钮可用时优先恢复');
+    assert.equal(ft.resolveModalRestoreTarget(makeFocusable({ disabled: true }), fbBtn, body), fbBtn, '原按钮 disabled 时回退 editor 内可用控件');
+    assert.equal(ft.resolveModalRestoreTarget(body, fbBtn, body), fbBtn, '请求期原按钮 blur 到 BODY 时回退可用控件');
+    assert.equal(ft.resolveModalRestoreTarget(null, null, body), null, '无可用目标返回 null 不硬聚焦');
+
+    resetAppHarness();
+    let setInnerOpen = null;
+    function InnerTrap() {
+        ft.useModalFocusTrap(() => {});
+        return jsx.jsx('div', { className: 'inner-probe' });
+    }
+    function Pair() {
+        const [innerOpen, setOpen] = mocks.react.useState(true);
+        setInnerOpen = setOpen;
+        return jsx.jsx('div', { className: 'outer-probe', children: innerOpen ? jsx.jsx(InnerTrap, {}) : null });
+    }
+    function OuterWithHook() {
+        ft.useModalFocusTrap(() => {});
+        return jsx.jsx(Pair, {});
+    }
+    await renderElement(() => jsx.jsx(OuterWithHook, {}));
+    assert.equal(ft.activeModalTrapCount(), 2, '内外两层 trap 同时注册');
+    setInnerOpen(false);
+    render();
+    assert.equal(ft.activeModalTrapCount(), 1, '内层 picker 卸载只清理内层 token，外层 editor trap 仍活动');
+    assert.equal(ft.hasActiveModalTrap(), true);
+    resetAppHarness();
+    assert.equal(ft.activeModalTrapCount(), 0, '全部卸载后注册清零');
+});
