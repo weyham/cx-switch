@@ -706,7 +706,7 @@ impl AutoRepair {
         let model_info_cache = crate::rewrite::ModelInfoCache::new(codex_home.to_path_buf());
         let live_halcyon_provider = self.live_halcyon_models_provider.clone();
         let fallback_halcyon_models = self.halcyon_models.clone();
-        // 同 provider 模型修复复用 app-server：仅 provider 变化或进入非纯模型分支时释放重建。
+        // 同 provider 模型修复复用 app-server：仅健康存活且同 provider 复用；退出、provider 变化或 resume 出错后释放重建。
         let mut model_client: Option<AppServerClient> = None;
         let mut model_client_tag: Option<String> = None;
         let mut model_spawn_error: Option<String> = None;
@@ -1041,6 +1041,13 @@ impl AutoRepair {
                         model_spawn_error = None;
                         model_client_tag = Some(task_provider.clone());
                     }
+                    let model_client_dead = model_client
+                        .as_mut()
+                        .is_some_and(|c| !matches!(c.try_wait(), Ok(None)));
+                    if model_client_dead {
+                        model_client = None;
+                        active_child_pid.store(0, std::sync::atomic::Ordering::Release);
+                    }
                     if model_client.is_none() && model_spawn_error.is_none() {
                         match codex_exe
                             .ok_or_else(|| "找不到 Codex app-server".to_owned())
@@ -1126,6 +1133,13 @@ impl AutoRepair {
                             fast_guard,
                             || crate::migration::has_pending_migration(codex_home),
                         );
+                        // resume 出错或官方拒绝后释放 client（本项结果不盲重试），下一项重建；成功 Done 仍正常复用。
+                        if !matches!(&step, ModelRepairStep::Done(_)) && model_client.is_some() {
+                            model_client = None;
+                            model_spawn_error = None;
+                            model_client_tag = None;
+                            active_child_pid.store(0, std::sync::atomic::Ordering::Release);
+                        }
                         match step {
                             ModelRepairStep::Done(msgs) => {
                                 details.extend(msgs);

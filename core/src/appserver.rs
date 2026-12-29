@@ -74,6 +74,11 @@ impl AppServerClient {
         self.child.id()
     }
 
+    /// 非阻塞检测子进程是否仍在运行：`Ok(None)` 存活，`Ok(Some(_))` 已退出，`Err` 查询失败（调用方按不可用处理）。
+    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
+    }
+
     /// spawn `codex.exe app-server --listen stdio://` 并启动读循环。
     pub fn spawn(codex_exe: &Path, cwd: &Path) -> Result<Self, String> {
         Self::spawn_with_env(codex_exe, cwd, &[])

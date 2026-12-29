@@ -2403,6 +2403,241 @@ fn fixture_db_model_for_tid(f: &ModelProviderFixture, tid: &str) -> (String, Str
     .unwrap()
 }
 
+fn compile_stdio_mock_app_server_with_home(_codex_home: &Path, build_dir: &Path) -> PathBuf {
+    let src = r##"use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+
+fn str_field(line: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\":\"");
+    let start = line.find(&pat)? + pat.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn num_field(line: &str, key: &str) -> Option<u64> {
+    let pat = format!("\"{key}\":");
+    let start = line.find(&pat)? + pat.len();
+    let digits: String = line[start..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+fn append(path: &PathBuf, text: &str) {
+    if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{text}");
+        let _ = f.flush();
+    }
+}
+
+fn main() {
+    let home = PathBuf::from(std::env::var("CODEX_HOME").unwrap_or_default());
+    let events = home.join("mock-events.txt");
+    append(&events, &format!("start:{}", std::process::id()));
+    let stdin = io::stdin();
+    let mut out = io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() { continue; }
+        let method = str_field(&line, "method").unwrap_or_default();
+        match method.as_str() {
+            "initialize" => {
+                let id = num_field(&line, "id").unwrap_or(1);
+                let _ = writeln!(out, "{{\"id\":{id},\"result\":{{\"userAgent\":\"mock\"}}}}");
+                let _ = out.flush();
+            }
+            "initialized" => {}
+            "thread/resume" => {
+                append(&events, &format!("resume:{}", str_field(&line, "threadId").unwrap_or_default()));
+                let mode = fs::read_to_string(home.join("mock-mode.txt")).unwrap_or_default();
+                let mode = mode.trim().to_string();
+                let id = num_field(&line, "id").unwrap_or(1);
+                if mode == "exit_after_one" {
+                    let tid = str_field(&line, "threadId").unwrap_or_default();
+                    let model = str_field(&line, "model").unwrap_or_default();
+                    let prov = str_field(&line, "modelProvider").unwrap_or_default();
+                    let _ = writeln!(out, "{{\"id\":{id},\"result\":{{\"thread\":{{\"id\":\"{tid}\"}},\"model\":\"{model}\",\"modelProvider\":\"{prov}\"}}}}");
+                    let _ = out.flush();
+                    std::process::exit(0);
+                }
+                if mode == "reject_first_overall" {
+                    let log = fs::read_to_string(&events).unwrap_or_default();
+                    let resumes = log.lines().filter(|l| l.starts_with("resume:")).count();
+                    if resumes == 1 {
+                        let _ = writeln!(out, "{{\"id\":{id},\"error\":{{\"code\":-32000,\"message\":\"mock rpc transient failure\"}}}}");
+                        let _ = out.flush();
+                        continue;
+                    }
+                }
+                let tid = str_field(&line, "threadId").unwrap_or_default();
+                let model = str_field(&line, "model").unwrap_or_default();
+                let prov = str_field(&line, "modelProvider").unwrap_or_default();
+                let _ = writeln!(out, "{{\"id\":{id},\"result\":{{\"thread\":{{\"id\":\"{tid}\"}},\"model\":\"{model}\",\"modelProvider\":\"{prov}\"}}}}");
+                let _ = out.flush();
+            }
+            _ => {
+                if let Some(id) = num_field(&line, "id") {
+                    let _ = writeln!(out, "{{\"id\":{id},\"result\":{{}}}}");
+                    let _ = out.flush();
+                }
+            }
+        }
+    }
+}
+"##;
+    let src_path = build_dir.join("mock_stdio_as.rs");
+    std::fs::write(&src_path, src).unwrap();
+    let exe_path = build_dir.join(format!("mock-codex-as{}", std::env::consts::EXE_SUFFIX));
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let out = std::process::Command::new(rustc)
+        .args(["--edition=2021"])
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&exe_path)
+        .output()
+        .expect("启动 rustc 编译本地 mock app-server 失败");
+    assert!(
+        out.status.success(),
+        "编译 mock app-server 失败: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    exe_path
+}
+
+#[test]
+fn p1g_reuses_dead_appserver_respawns_for_next_item() {
+    let _serial = crate::MIGRATION_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    // mock 模式文件写在 codex_home，供子进程读取。
+    let f = setup_model_provider_fixture(
+        "openai",
+        "gpt-5",
+        &["hcy-kimi/k3.2-flash", "gpt-5"],
+        "halcyon",
+        "hcy-kimi2/k3.2-flash",
+    );
+    std::fs::write(f.home.join("mock-mode.txt"), b"exit_after_one").unwrap();
+    let exe = compile_stdio_mock_app_server_with_home(&f.home, dir.path());
+
+    let t2 = add_s5_model_task(&f.home, &f.work, "halcyon", "hcy-kimi2/k3.2-flash");
+    let mut ar = AutoRepair::load(&f.data_dir);
+    queue_model_item(&mut ar, &f.tid, Some(("halcyon", "hcy-kimi/k3.2-flash")));
+    queue_model_item(&mut ar, &t2, Some(("halcyon", "hcy-kimi/k3.2-flash")));
+
+    crate::appserver::reset_test_spawn_for_provider();
+    let summary = ar.execute_with_probe_summary(
+        Some(&exe),
+        &f.work,
+        &f.home,
+        &mut |_, _, _, _, _| {},
+        |_| false,
+    );
+    assert_eq!(
+        summary.done, 2,
+        "mock 每次响应一次 resume 后退出：基线应 done=2（每项重建子进程），不得复用死进程: {summary:?}"
+    );
+    assert_eq!(summary.failed, 0, "不应出现 failed: {summary:?}");
+    assert_eq!(summary.skipped, 0);
+    let events = std::fs::read_to_string(f.home.join("mock-events.txt")).unwrap();
+    let starts = events.lines().filter(|l| l.starts_with("start:")).count();
+    let resumes = events.lines().filter(|l| l.starts_with("resume:")).count();
+    assert_eq!(starts, 2, "两个任务各 spawn 一个新子进程: {events}");
+    assert_eq!(resumes, 2, "每个任务恰好一次官方 resume: {events}");
+}
+
+#[test]
+fn p1g_resume_error_releases_client_without_blind_retry_of_current_item() {
+    let _serial = crate::MIGRATION_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let f = setup_model_provider_fixture(
+        "openai",
+        "gpt-5",
+        &["hcy-kimi/k3.2-flash", "gpt-5"],
+        "halcyon",
+        "hcy-kimi2/k3.2-flash",
+    );
+    std::fs::write(f.home.join("mock-mode.txt"), b"reject_first_overall").unwrap();
+    let exe = compile_stdio_mock_app_server_with_home(&f.home, dir.path());
+
+    let t2 = add_s5_model_task(&f.home, &f.work, "halcyon", "hcy-kimi2/k3.2-flash");
+    let mut ar = AutoRepair::load(&f.data_dir);
+    queue_model_item(&mut ar, &f.tid, Some(("halcyon", "hcy-kimi/k3.2-flash")));
+    queue_model_item(&mut ar, &t2, Some(("halcyon", "hcy-kimi/k3.2-flash")));
+
+    let summary = ar.execute_with_probe_summary(
+        Some(&exe),
+        &f.work,
+        &f.home,
+        &mut |_, _, _, _, _| {},
+        |_| false,
+    );
+    assert_eq!(
+        summary.failed, 1,
+        "第 1 项官方 RPC 错误如实 failed，本项不盲重试: {summary:?}"
+    );
+    assert_eq!(
+        summary.done, 1,
+        "resume 出错后释放 client，第 2 项用新子进程成功 done=1: {summary:?}"
+    );
+    let events = std::fs::read_to_string(f.home.join("mock-events.txt")).unwrap();
+    let starts = events.lines().filter(|l| l.starts_with("start:")).count();
+    let resumes = events.lines().filter(|l| l.starts_with("resume:")).count();
+    assert_eq!(
+        resumes, 2,
+        "resume 总次数恰为 2（失败项不重试、下一项执行一次）: {events}"
+    );
+    assert_eq!(
+        starts, 2,
+        "第 1 项 resume 出错后 client 已释放，第 2 项新建进程: {events}"
+    );
+}
+
+#[test]
+fn p1g_alive_appserver_still_reused_across_same_provider_items() {
+    let _serial = crate::MIGRATION_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let f = setup_model_provider_fixture(
+        "openai",
+        "gpt-5",
+        &["hcy-kimi/k3.2-flash", "gpt-5"],
+        "halcyon",
+        "hcy-kimi2/k3.2-flash",
+    );
+    std::fs::write(f.home.join("mock-mode.txt"), b"stay_alive").unwrap();
+    let exe = compile_stdio_mock_app_server_with_home(&f.home, dir.path());
+
+    let t2 = add_s5_model_task(&f.home, &f.work, "halcyon", "hcy-kimi2/k3.2-flash");
+    let mut ar = AutoRepair::load(&f.data_dir);
+    queue_model_item(&mut ar, &f.tid, Some(("halcyon", "hcy-kimi/k3.2-flash")));
+    queue_model_item(&mut ar, &t2, Some(("halcyon", "hcy-kimi/k3.2-flash")));
+
+    let summary = ar.execute_with_probe_summary(
+        Some(&exe),
+        &f.work,
+        &f.home,
+        &mut |_, _, _, _, _| {},
+        |_| false,
+    );
+    assert_eq!(
+        summary.done, 2,
+        "存活同 provider client 正常复用完成: {summary:?}"
+    );
+    assert_eq!(summary.failed, 0);
+    let events = std::fs::read_to_string(f.home.join("mock-events.txt")).unwrap();
+    let starts = events.lines().filter(|l| l.starts_with("start:")).count();
+    assert_eq!(
+        starts, 1,
+        "健康存活时两个同 provider 项复用同一子进程: {events}"
+    );
+}
+
 #[test]
 fn p1b_live_routes_source_rechecked_between_items_and_before_write() {
     let _serial = crate::MIGRATION_TEST_MUTEX
