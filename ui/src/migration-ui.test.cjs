@@ -3959,3 +3959,246 @@ test('H/I 补口集成 同一批次事件含同 tid 两条 done（model+images�
     assert.doesNotMatch(p11RowByTitle('双项任务'), /模型失效/, '同 tid 两条 done 时 model done 不能被 images done 覆盖');
     assert.match(p11RowByTitle('双项任务'), /chip warn-chip">图片瘦身 ×1/, '同 tid 两条 done 时图片回退新 inv 剩余 1');
 });
+function withSidebarWindow(innerWidth, initialStore = {}) {
+    const prevWindow = globalThis.window;
+    const store = { ...initialStore };
+    const writes = [];
+    const listeners = { resize: [] };
+    const win = {
+        innerWidth,
+        localStorage: {
+            getItem: (k) => (Object.hasOwn(store, k) ? store[k] : null),
+            setItem: (k, v) => { store[k] = String(v); writes.push([k, String(v)]); },
+            removeItem: (k) => { delete store[k]; },
+        },
+        addEventListener: (type, fn) => { if (type === 'resize') listeners.resize.push(fn); },
+        removeEventListener: (type, fn) => {
+            if (type === 'resize') listeners.resize = listeners.resize.filter(f => f !== fn);
+        },
+    };
+    globalThis.window = win;
+    const fireResize = () => { for (const fn of [...listeners.resize]) fn(); };
+    const restore = () => { resetAppHarness(); globalThis.window = prevWindow; };
+    return { win, store, writes, fireResize, restore, listeners };
+}
+
+const sepEl = () => {
+    const el = nodes.find(e => e.props && e.props.role === 'separator');
+    assert.ok(el, '缺少侧栏拖拽 separator');
+    return el;
+};
+const layoutVar = () => {
+    const el = nodes.find(e => e.type === 'div' && e.props.className === 'layout');
+    assert.ok(el, '缺少 .layout');
+    return el.props.style?.['--side-width'];
+};
+
+test('A sidebarLayout 纯函数：默认400与窄窗45vw、240–480显式范围、冲突窗窄窗优先与ARIA一致、持久化解析', () => {
+    const m = loadTsModule(path.join(__dirname, 'sidebarLayout.ts'));
+    // 默认（storedWidth=null）：默认400，窄窗默认不超过45vw
+    assert.deepEqual(m.resolveSidebarWidth(null, 1200), { width: 400, min: 240, max: 480 });
+    assert.deepEqual(m.resolveSidebarWidth(null, 920), { width: 400, min: 240, max: 414 });
+    assert.deepEqual(m.resolveSidebarWidth(null, 800), { width: 360, min: 240, max: 360 });
+    assert.deepEqual(m.resolveSidebarWidth(null, 700), { width: 315, min: 240, max: 315 });
+    assert.deepEqual(m.resolveSidebarWidth(420, 600), { width: 270, min: 240, max: 270 });
+    // vw<534 时 240 最小与 45vw 冲突：窄窗上限优先，实际 min/max/now 一致且均不超过 45vw
+    const narrow = m.resolveSidebarWidth(null, 500);
+    assert.equal(narrow.width, 225);
+    assert.equal(narrow.min, 225);
+    assert.equal(narrow.max, 225);
+    assert.ok(narrow.min <= narrow.width && narrow.width <= narrow.max && narrow.width <= 500 * 0.45);
+
+    // 显式用户偏好（已拖拽/已存）：窗口变窄被动受限但不改偏好本身，变宽恢复
+    assert.equal(m.resolveSidebarWidth(420, 800).width, 360);
+    assert.equal(m.resolveSidebarWidth(420, 1200).width, 420);
+
+    // 显式拖拽/键盘钳制：正常窗 240–480，窄冲突窗上限优先
+    assert.equal(m.clampExplicitWidth(100, 920), 240);
+    assert.equal(m.clampExplicitWidth(999, 920), 414, '920 窗口手动可达上限也是 45vw=414');
+    assert.equal(m.clampExplicitWidth(999, 1200), 480);
+    assert.equal(m.clampExplicitWidth(999, 600), 270);
+    assert.equal(m.clampExplicitWidth(360.4, 1200), 360);
+    assert.equal(m.clampExplicitWidth(400, 500), 225);
+
+    // 持久化解析：只接受有限数字并钳到 240–480，垃圾输入回退 null
+    assert.equal(m.parseStoredSidebarWidth('380'), 380);
+    assert.equal(m.parseStoredSidebarWidth('100'), 240);
+    assert.equal(m.parseStoredSidebarWidth('800'), 480);
+    assert.equal(m.parseStoredSidebarWidth('abc'), null);
+    assert.equal(m.parseStoredSidebarWidth(''), null);
+    assert.equal(m.parseStoredSidebarWidth(null), null);
+});
+
+test('A 主侧栏默认宽度/CSS var/角色ARIA、容器自适应 CSS 与正文最小宽度不受影响', () => {
+    resetAppHarness();
+    const w = withSidebarWindow(1200);
+    try {
+        render();
+        assert.equal(layoutVar(), '400px');
+        const sep = sepEl().props;
+        assert.equal(sep['aria-orientation'], 'vertical');
+        assert.ok(sep['aria-label']);
+        assert.equal(sep.tabIndex, 0);
+        assert.equal(sep['aria-valuemin'], 240);
+        assert.equal(sep['aria-valuemax'], 480);
+        assert.equal(sep['aria-valuenow'], 400);
+
+        const css = fs.readFileSync(path.join(__dirname, 'App.css'), 'utf8');
+        assert.match(css, /\.side\s*\{[^}]*width:\s*var\(--side-width/);
+        assert.match(css, /\.side-resizer\s*\{[^}]*width:\s*[6-8]px/);
+        assert.match(css, /\.content\s*\{[^}]*min-width:\s*0[^}]*container-type:\s*inline-size|\.content\s*\{[^}]*container-type:\s*inline-size[^}]*min-width:\s*0/);
+        assert.match(css, /@container\s+workspace[^{]*\{[\s\S]*\.usage-plan-row[\s\S]*?grid-template-areas[\s\S]*?reset/);
+        assert.match(css, /@container\s+workspace[\s\S]*\.model-field-row[\s\S]*?\.key-pool-meta-grid/);
+    } finally {
+        w.restore();
+    }
+});
+
+test('A 拖拽 pointer capture、240–480 边界、双击复位400、键盘左右键与持久化、窄窗限制不覆盖偏好且变宽恢复', async () => {
+    resetAppHarness();
+    const w = withSidebarWindow(1200);
+    try {
+        render();
+        await tick();
+        const captured = [];
+        const released = [];
+        const target = {
+            setPointerCapture: (id) => captured.push(id),
+            releasePointerCapture: (id) => released.push(id),
+        };
+        let prevented = 0;
+        const ev = (over = {}) => ({ preventDefault: () => { prevented += 1; }, ...over });
+        const nowWidth = () => sepEl().props['aria-valuenow'];
+        const dragTo = (targetW, pointerId = 20) => {
+          const startW = nowWidth();
+          sepEl().props.onPointerDown(ev({ pointerId, clientX: 300, button: 0, currentTarget: target }));
+          render();
+          sepEl().props.onPointerMove(ev({ pointerId, clientX: 300 + (targetW - startW) }));
+          render();
+          sepEl().props.onPointerUp(ev({ pointerId, currentTarget: target }));
+          render();
+        };
+
+        assert.equal(nowWidth(), 400);
+        sepEl().props.onPointerDown(ev({ pointerId: 7, clientX: 100, button: 0, currentTarget: target }));
+        render();
+        assert.deepEqual(captured, [7], 'pointerdown 必须设置 pointer capture');
+        sepEl().props.onPointerMove(ev({ pointerId: 99, clientX: 900 }));
+        render();
+        assert.equal(nowWidth(), 400, '非当前 pointerId 的移动忽略');
+        sepEl().props.onPointerMove(ev({ pointerId: 7, clientX: 100 + 500 }));
+        render();
+        assert.equal(nowWidth(), 480, '拖拽超过上限钳到 480');
+        assert.equal(layoutVar(), '480px');
+        assert.equal(w.store['halcyon.sidebarWidth'], '480');
+
+        sepEl().props.onPointerMove(ev({ pointerId: 7, clientX: -2000 }));
+        render();
+        assert.equal(nowWidth(), 240, '拖拽低于下限钳到 240');
+        sepEl().props.onPointerUp(ev({ pointerId: 7, currentTarget: target }));
+        render();
+        assert.deepEqual(released, [7]);
+        sepEl().props.onPointerMove(ev({ pointerId: 7, clientX: 999 }));
+        render();
+        assert.equal(nowWidth(), 240, 'pointerup 后不再响应拖动');
+
+        // 键盘左右键微调并持久化
+        sepEl().props.onKeyDown(ev({ key: 'ArrowRight' }));
+        render();
+        assert.equal(nowWidth(), 240 + 16);
+        assert.equal(w.store['halcyon.sidebarWidth'], String(240 + 16));
+        sepEl().props.onKeyDown(ev({ key: 'ArrowLeft' }));
+        render();
+        assert.equal(nowWidth(), 240);
+        sepEl().props.onKeyDown(ev({ key: 'ArrowLeft' }));
+        render();
+        assert.equal(nowWidth(), 240, '键盘左键不越过下限');
+        assert.ok(prevented > 0);
+
+        // 显式偏好 380：缩窗被动受限不改偏好，手动键盘不超当下 max，变宽恢复偏好
+        dragTo(380, 8);
+        assert.equal(nowWidth(), 380);
+        assert.equal(w.store['halcyon.sidebarWidth'], '380');
+        const writesBeforeResize = w.writes.length;
+
+        w.win.innerWidth = 600;
+        w.fireResize();
+        await tick();
+        assert.equal(nowWidth(), 270, '600 窗口被动上限为 45vw=270');
+        assert.equal(sepEl().props['aria-valuemin'], 240);
+        assert.equal(sepEl().props['aria-valuemax'], 270, '600 窗口 aria-valuemax 必须等于当下可达上限 min(480,270)=270');
+        assert.equal(w.writes.length, writesBeforeResize, '被视口限制的被动宽度不得写回覆盖 localStorage 偏好');
+        assert.equal(w.store['halcyon.sidebarWidth'], '380');
+
+        w.win.innerWidth = 1200;
+        w.fireResize();
+        await tick();
+        assert.equal(nowWidth(), 380, '未被手动改动偏好时变宽恢复 380');
+
+        // 手动键盘在当前窄窗不超当下 max 270
+        w.win.innerWidth = 600;
+        w.fireResize();
+        await tick();
+        sepEl().props.onKeyDown(ev({ key: 'ArrowRight' }));
+        render();
+        assert.equal(nowWidth(), 270);
+        assert.equal(sepEl().props['aria-valuemax'], 270);
+
+        // 窄窗 <534 冲突时 ARIA min/max/now 与实际一致；双击偏好回 400 但窄窗当下仍受限，变宽恢复 400
+        w.win.innerWidth = 500;
+        w.fireResize();
+        await tick();
+        assert.deepEqual(
+            [sepEl().props['aria-valuemin'], sepEl().props['aria-valuenow'], sepEl().props['aria-valuemax']],
+            [225, 225, 225],
+        );
+        sepEl().props.onDoubleClick(ev({}));
+        await tick();
+        assert.equal(w.store['halcyon.sidebarWidth'], '400', '双击持久化复位偏好 400');
+        assert.equal(nowWidth(), 225, '窄窗当下仍受 45vw 上限约束');
+        w.win.innerWidth = 1200;
+        w.fireResize();
+        await tick();
+        assert.equal(nowWidth(), 400, '变宽后双击复位 400 生效');
+
+        // 重挂载读取 localStorage 持久化宽度
+        w.store['halcyon.sidebarWidth'] = '360';
+        resetAppHarness();
+        render();
+        await tick();
+        assert.equal(nowWidth(), 360);
+        assert.equal(layoutVar(), '360px');
+    } finally {
+        w.restore();
+    }
+});
+test('A 920 与 800 默认宽度验收契约：默认侧栏 400/360、正文 520/440、防溢出而非 overflow:hidden 掩盖', () => {
+    const m = loadTsModule(path.join(__dirname, 'sidebarLayout.ts'));
+    const css = fs.readFileSync(path.join(__dirname, 'App.css'), 'utf8');
+    const cases = [
+        { vw: 920, side: 400, mainCw: 520 },
+        { vw: 800, side: 360, mainCw: 440 },
+    ];
+    for (const c of cases) {
+        assert.equal(m.resolveSidebarWidth(null, c.vw).width, c.side, c.vw + ' 默认侧栏宽度');
+        assert.equal(c.vw - c.side, c.mainCw);
+        // 卡片内部可用宽度 = clientWidth - .content 左右 padding(64) - 卡片边框/padding(34)，需容下自适应轨道
+        const cardInner = c.mainCw - 64 - 34;
+        assert.ok(cardInner >= 340, c.vw + ' 卡片内宽足够容纳双列自适应行');
+    }
+    const contentRule = css.match(/\.content\s*\{[^}]*\}/)?.[0] ?? '';
+    assert.match(contentRule, /overflow-y:\s*auto/);
+    assert.doesNotMatch(contentRule, /overflow(-x)?\s*:\s*hidden/, '不得用 overflow:hidden 掩盖横向溢出');
+    assert.match(contentRule, /min-width:\s*0/);
+
+    const barRule = css.match(/\.tc-batch-bar\s*\{[^}]*\}/)?.[0] ?? '';
+    const actionsRule = css.match(/\.tc-batch-actions\s*\{[^}]*\}/)?.[0] ?? '';
+    assert.match(barRule, /flex-wrap:\s*wrap/);
+    assert.match(actionsRule, /flex-wrap:\s*wrap/);
+    assert.match(actionsRule, /flex-shrink:\s*1/);
+    assert.doesNotMatch(actionsRule, /flex-wrap:\s*nowrap/);
+    assert.match(css, /\.usage-col-detail\s*\{[^}]*white-space:\s*normal/);
+    const containerBlock = css.match(/@container workspace \(max-width: 560px\)\s*\{[\s\S]*?\n\}/)?.[0] ?? '';
+    assert.ok(containerBlock.includes('"detail reset"'), '自适应用量网格包含 detail reset 区域');
+    assert.match(containerBlock, /grid-template-columns:\s*minmax\(0, 1fr\) auto/);
+});

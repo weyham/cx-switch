@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import UsageDialog from "./UsageDialog";
@@ -37,6 +37,29 @@ import {
   type UsageDisplay,
 } from "./types";
 import { applyBatchOutcomesToTasks } from "./taskMerge";
+import {
+  SIDEBAR_DEFAULT_WIDTH,
+  SIDEBAR_KEY_STEP,
+  SIDEBAR_STORAGE_KEY,
+  clampExplicitWidth,
+  parseStoredSidebarWidth,
+  resolveSidebarWidth,
+} from "./sidebarLayout";
+
+function readInitialSidebarPref(): number {
+  if (typeof window === "undefined") return SIDEBAR_DEFAULT_WIDTH;
+  try {
+    return parseStoredSidebarWidth(window.localStorage?.getItem(SIDEBAR_STORAGE_KEY) ?? null) ?? SIDEBAR_DEFAULT_WIDTH;
+  } catch {
+    return SIDEBAR_DEFAULT_WIDTH;
+  }
+}
+
+function readViewportWidth(): number {
+  return typeof window !== "undefined" && Number.isFinite(window.innerWidth) && window.innerWidth > 0
+    ? window.innerWidth
+    : 1200;
+}
 import "./App.css";
 
 interface UpdateBadge {
@@ -62,6 +85,44 @@ function deriveUpdateBadge(appInfo: AppInfo | null): UpdateBadge | null {
 export default function App() {
   const [page, setPage] = useState<Page>("usage");
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
+  const [sidebarPref, setSidebarPref] = useState<number>(readInitialSidebarPref);
+  const [viewportWidth, setViewportWidth] = useState<number>(readViewportWidth);
+  const [sidebarDragging, setSidebarDragging] = useState(false);
+  const sidebarDragRef = useRef<{ pointerId: number; startX: number; startWidth: number } | null>(null);
+  const sidebar = resolveSidebarWidth(sidebarPref, viewportWidth);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const w = window;
+    const onResize = () => setViewportWidth(w.innerWidth);
+    w.addEventListener("resize", onResize);
+    return () => w.removeEventListener("resize", onResize);
+  }, []);
+
+  const applyExplicitSidebarWidth = (raw: number) => {
+    const next = clampExplicitWidth(raw, viewportWidth);
+    setSidebarPref(next);
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage?.setItem(SIDEBAR_STORAGE_KEY, String(next));
+      } catch {
+        /* localStorage 不可用时仅保留会话内宽度 */
+      }
+    }
+  };
+
+  const resetSidebarWidth = () => {
+    sidebarDragRef.current = null;
+    setSidebarDragging(false);
+    setSidebarPref(SIDEBAR_DEFAULT_WIDTH);
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage?.setItem(SIDEBAR_STORAGE_KEY, String(SIDEBAR_DEFAULT_WIDTH));
+      } catch {
+        /* 忽略存储失败 */
+      }
+    }
+  };
   const [status, setStatus] = useState<Status | null>(null);
   const [balances, setBalances] = useState<RouteBalance[]>([]);
   const [usageDisplay, setUsageDisplay] = useState<UsageDisplay>("used");
@@ -616,7 +677,7 @@ export default function App() {
   const running = !!status?.running;
 
   return (
-    <div className="layout">
+    <div className="layout" style={{ "--side-width": `${sidebar.width}px` } as CSSProperties}>
       <aside className="side">
         <div className="brand">
           <div className="brand-row">
@@ -686,6 +747,71 @@ export default function App() {
           </button>
         </div>
       </aside>
+      <div
+        className={sidebarDragging ? "side-resizer active" : "side-resizer"}
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="调整侧栏宽度"
+        aria-valuemin={sidebar.min}
+        aria-valuemax={sidebar.max}
+        aria-valuenow={sidebar.width}
+        aria-valuetext={`侧栏宽度 ${sidebar.width} 像素`}
+        title="拖动调整侧栏宽度，双击复位 400，左右方向键微调"
+        tabIndex={0}
+        onPointerDown={(e) => {
+          if (e.button !== 0) return;
+          e.preventDefault();
+          sidebarDragRef.current = { pointerId: e.pointerId, startX: e.clientX, startWidth: sidebar.width };
+          setSidebarDragging(true);
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            /* 模拟环境或不支持 capture 时忽略 */
+          }
+        }}
+        onPointerMove={(e) => {
+          const drag = sidebarDragRef.current;
+          if (!drag || drag.pointerId !== e.pointerId) return;
+          applyExplicitSidebarWidth(drag.startWidth + (e.clientX - drag.startX));
+        }}
+        onPointerUp={(e) => {
+          const drag = sidebarDragRef.current;
+          if (!drag || drag.pointerId !== e.pointerId) return;
+          sidebarDragRef.current = null;
+          setSidebarDragging(false);
+          try {
+            e.currentTarget.releasePointerCapture(e.pointerId);
+          } catch {
+            /* 忽略已释放 capture */
+          }
+        }}
+        onPointerCancel={(e) => {
+          const drag = sidebarDragRef.current;
+          if (!drag || drag.pointerId !== e.pointerId) return;
+          sidebarDragRef.current = null;
+          setSidebarDragging(false);
+          try {
+            e.currentTarget.releasePointerCapture(e.pointerId);
+          } catch {
+            /* 忽略已释放 capture */
+          }
+        }}
+        onLostPointerCapture={() => {
+          if (!sidebarDragRef.current) return;
+          sidebarDragRef.current = null;
+          setSidebarDragging(false);
+        }}
+        onDoubleClick={(e) => {
+          e.preventDefault();
+          resetSidebarWidth();
+        }}
+        onKeyDown={(e) => {
+          if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+          e.preventDefault();
+          const delta = e.key === "ArrowRight" ? SIDEBAR_KEY_STEP : -SIDEBAR_KEY_STEP;
+          applyExplicitSidebarWidth(sidebar.width + delta);
+        }}
+      />
 
       <main className="content">
         {page === "usage" && (
