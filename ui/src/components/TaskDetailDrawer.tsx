@@ -143,6 +143,12 @@ export default function TaskDetailDrawer({
                   <dd><span className="pill">{s.modelProvider || s.providerMismatch || "未记录"}</span></dd>
                   <dt>模型</dt>
                   <dd className="mono">{s.model || "未知"}</dd>
+                  {s.recentKeyLabel ? (
+                    <>
+                      <dt>最近使用 Key</dt>
+                      <dd className="recent-key-value">{s.recentKeyLabel}</dd>
+                    </>
+                  ) : null}
                   <dt>推理强度</dt>
                   <dd>{s.reasoningEffort || "—"}</dd>
                   <dt>分片</dt>

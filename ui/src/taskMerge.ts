@@ -12,6 +12,7 @@ export interface MergedTaskRow {
   project: string | null;
   modelProvider: string | null;
   model: string | null;
+  recentKeyLabel: string | null;
   projectSource: ProjectSource | null;
   parentThreadId: string | null;
   cwdExists: boolean | null;
@@ -56,6 +57,7 @@ export function mergeInventoryAndDiag(
       project: inv.project ?? null,
       modelProvider: inv.modelProvider ?? null,
       model: inv.model ?? null,
+      recentKeyLabel: inv.recentKeyLabel ?? null,
       projectSource: inv.projectSource ?? null,
       parentThreadId: inv.parentThreadId ?? null,
       cwdExists: inv.cwdExists ?? null,
@@ -85,6 +87,7 @@ export function mergeInventoryAndDiag(
       project: diag.project ?? null,
       modelProvider: null,
       model: null,
+      recentKeyLabel: null,
       projectSource: diag.projectSource ?? null,
       parentThreadId: diag.parentThreadId ?? null,
       cwdExists: diag.cwdExists ?? null,

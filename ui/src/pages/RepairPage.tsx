@@ -1258,6 +1258,7 @@ export default function RepairPage({
                             <span className="repair-task-name">{r.title ?? shortThreadId(r.threadId)}</span>
                             <span className="pill">{r.modelProvider || r.providerMismatch || "未记录"}</span>
                             {r.model && <code className="tc-model">{r.model}</code>}
+                            {r.recentKeyLabel ? <span className="chip recent-key-chip">{r.recentKeyLabel}</span> : null}
                           </div>
                           <div className="tc-row-meta">
                             {r.shardFormat && <span>{r.shardFormat}</span>}

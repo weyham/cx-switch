@@ -3682,3 +3682,70 @@ test('A toggleTaskSelection 单行与项目切换共用作用域并保持一致�
     assert.deepEqual(toggleTaskSelection(['b', 'c'], ['b', 'c'], scope), []);
     assert.deepEqual(toggleTaskSelection(['a', 'outside'], ['outside'], scope), ['a', 'outside'], '目标均不可勾选时不改动');
 });
+test('B mergeInventoryAndDiag 仅从 inventory 透传 recentKeyLabel，旧 diag 不回退', () => {
+    const merge = loadTsModule(path.join(__dirname, 'taskMerge.ts'));
+    const inv = [
+        p11Inv('kb-a', '有Key项', { recentKeyLabel: '主力备注A' }),
+        p11Inv('kb-b', '空Key项', { recentKeyLabel: null }),
+        p11Inv('kb-c', '缺省Key项'),
+    ];
+    const diag = [
+        p11Diag('kb-a', '有Key项', { recentKeyLabel: '旧诊断KeyA' }),
+        p11Diag('kb-b', '空Key项', { recentKeyLabel: '旧诊断KeyB' }),
+        p11Diag('kb-c', '缺省Key项', { recentKeyLabel: '旧诊断KeyC' }),
+        p11Diag('kb-supp', '纯补充行', { recentKeyLabel: '旧诊断补充Key' }),
+    ];
+    const rows = merge.mergeInventoryAndDiag(inv, diag);
+    assert.equal(rows.find(r => r.threadId === 'kb-a').recentKeyLabel, '主力备注A');
+    assert.equal(rows.find(r => r.threadId === 'kb-b').recentKeyLabel, null, 'inv 为 null 时不回退旧 diag');
+    assert.equal(rows.find(r => r.threadId === 'kb-c').recentKeyLabel, null, 'inv 为 undefined 时归一为 null 不回退旧 diag');
+    assert.equal(rows.find(r => r.threadId === 'kb-supp').recentKeyLabel, null, 'fromInventory:false 补充行不从 diag 取 Key');
+});
+
+test('B 任务列表与详情在 provider/model 附近显示最近 Key 备注，null/缺省不渲染且无占位或掩码', async () => {
+    resetAppHarness();
+    queue = { ...queue, codex_running: false };
+    const rowA = p11Inv('kb-ui-a', '带Key任务', { recentKeyLabel: '主力备注A', modelProvider: 'openai', model: 'm-alpha' });
+    const rowB = p11Inv('kb-ui-b', '无Key任务', { recentKeyLabel: null, modelProvider: 'openai', model: 'm-beta' });
+    const rowC = p11Inv('kb-ui-c', '缺省Key任务', { modelProvider: 'openai', model: 'm-gamma' });
+    inventoryTasks = [rowA, rowB, rowC];
+    taskDetailMock = async ({ threadId }) => ({
+        summary: inventoryTasks.find(t => t.threadId === threadId),
+        shardFiles: [], staleRoots: [], lineageBreaks: [], replayError: null,
+    });
+    render();
+    await tick();
+    navigate('任务');
+    await tick();
+
+    const visibleText = (h) => h.replace(/<[^>]+>/g, ' ');
+    const htmlA = p11RowByTitle('带Key任务');
+    assert.match(htmlA, /recent-key-chip[^>]*>主力备注A</, 'chip 内只渲染 label 文本本身');
+    assert.ok(htmlA.indexOf('m-alpha') < htmlA.indexOf('主力备注A'), 'Key 备注显示在模型附近（其后）');
+    assert.doesNotMatch(visibleText(htmlA), /未知 Key|keyId|sk-/);
+    for (const title of ['无Key任务', '缺省Key任务']) {
+        const h = p11RowByTitle(title);
+        assert.doesNotMatch(h, /recent-key-chip/);
+        assert.doesNotMatch(visibleText(h), /未知 Key/);
+    }
+
+    rowDetailBtn('kb-ui-a').onClick();
+    await tick();
+    await tick();
+    const drawerA = drawerHtml();
+    assert.match(drawerA, /<dd class="recent-key-value">主力备注A<\/dd>/, '详情 Key 值仅包含 label');
+    assert.match(drawerA, /最近使用 Key/);
+    assert.ok(drawerA.indexOf('m-alpha') < drawerA.indexOf('主力备注A'));
+    assert.doesNotMatch(visibleText(drawerA), /未知 Key|keyId|sk-/);
+
+    drawerBtn('关闭').onClick();
+    render();
+    rowDetailBtn('kb-ui-b').onClick();
+    await tick();
+    await tick();
+    const drawerB = drawerHtml();
+    assert.ok(drawerB.length > 0);
+    assert.doesNotMatch(drawerB, /recent-key-value/);
+    assert.doesNotMatch(visibleText(drawerB), /最近使用 Key|未知 Key/);
+});
+

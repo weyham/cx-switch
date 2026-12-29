@@ -357,6 +357,8 @@ export interface TaskSummary {
   cwdExists: boolean | null;
   modelProvider: string | null;
   model: string | null;
+  /** 最近使用 Key 的备注名；无使用或无法可靠归因时为 null/undefined，UI 仅展示 label。 */
+  recentKeyLabel?: string | null;
   reasoningEffort: string | null;
   source: "normal" | "subagent" | "guardian_review" | string;
   archived: boolean;
