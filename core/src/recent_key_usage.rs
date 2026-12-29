@@ -180,7 +180,8 @@ impl RecentKeyUsageStore {
 
     /// 记录某任务在某入口实际用于上游响应的 Key 备注名。
     /// 只更新内存表并 `try_send` 非阻塞通知后台 worker（通道满表示已有刷新调度，直接跳过）。
-    /// 同毫秒或更早的乱序写入不覆盖更新时间的记录；持久化失败不影响转发与内存结果。
+    /// 时间戳新的记录优先：本次 `used_at_ms` 不早于已存时间戳时更新（同毫秒后写覆盖），更早的乱序写入不覆盖；
+    /// 持久化失败不影响转发与内存结果。
     pub fn record(&self, thread_id: &str, entry_key: &str, label: &str, used_at_ms: i64) {
         let Some(clean_label) = clean_label(label) else {
             return;

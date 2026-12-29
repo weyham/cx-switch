@@ -1304,13 +1304,26 @@ pub async fn cleanup_repair_backups(
     .map_err(|e| format!("清理历史备份失败：{e}"))?
 }
 
-/// 从共享使用记录补充任务摘要的 `recentKeyLabel`（list/detail 共用同一映射，不修改 core 盘点）。
+/// 从任务当前 `model_provider`/`model` 严格解析当前聚合入口（复用路由侧 `parse_aggregated_model`）。
+/// 仅 `halcyon` provider 且模型为合法 `hcy-<entry_key>/<real_model>` 时返回入口 key，其余一律不猜。
+fn current_aggregated_entry(task: &halcyon_core::task_center::TaskSummary) -> Option<&str> {
+    if task.model_provider.as_deref() != Some(halcyon_core::config::HALCYON_PROVIDER_ID) {
+        return None;
+    }
+    let model = task.model.as_deref()?;
+    halcyon_core::config::parse_aggregated_model(model)
+        .and_then(Result::ok)
+        .map(|(entry_key, _)| entry_key)
+}
+
+/// 从共享使用记录按任务当前聚合入口补充 `recentKeyLabel`（list/detail 共用；当前入口未使用时不跨入口借用）。
 pub(crate) fn fill_recent_key_labels(
     tasks: &mut [halcyon_core::task_center::TaskSummary],
     store: &halcyon_core::recent_key_usage::RecentKeyUsageStore,
 ) {
     for task in tasks.iter_mut() {
-        task.recent_key_label = store.label_for_task(&task.thread_id);
+        task.recent_key_label = current_aggregated_entry(task)
+            .and_then(|entry_key| store.label_for(&task.thread_id, entry_key));
     }
 }
 
@@ -2058,7 +2071,7 @@ mod key_pool_ipc_tests {
     }
 
     #[test]
-    fn recent_key_label_fill_attaches_per_task_and_leaves_unused_none() {
+    fn recent_key_label_fill_attaches_for_current_entry_and_serializes_camel_case() {
         let home_dir = TmpDir::new();
         let home = home_dir.path();
         std::fs::create_dir_all(home.join("sessions")).unwrap();
@@ -2088,18 +2101,27 @@ mod key_pool_ipc_tests {
         );
         assert_eq!(summaries.len(), 2);
         assert!(summaries.iter().all(|s| s.recent_key_label.is_none()));
+        for s in &mut summaries {
+            s.model_provider = Some("halcyon".to_string());
+            s.model = Some("hcy-kimi/k3.2".to_string());
+        }
 
         let store_dir = TmpDir::new();
         let store =
             halcyon_core::recent_key_usage::RecentKeyUsageStore::for_data_dir(store_dir.path());
-        store.record(tid_a, "kimi", "最近使用的备注", 100);
+        store.record(tid_a, "kimi", "Kimi 的备注", 100);
+        store.record(tid_a, "glm", "GLM 的备注（跨入口更晚）", 200);
         fill_recent_key_labels(&mut summaries, &store);
 
         let a = summaries.iter().find(|s| s.thread_id == tid_a).unwrap();
-        assert_eq!(a.recent_key_label.as_deref(), Some("最近使用的备注"));
+        assert_eq!(
+            a.recent_key_label.as_deref(),
+            Some("Kimi 的备注"),
+            "当前入口为 kimi 时必须显示 kimi 的记录，不能取跨入口更晚的 glm 记录"
+        );
         assert_eq!(
             serde_json::to_value(a).unwrap()["recentKeyLabel"],
-            "最近使用的备注"
+            "Kimi 的备注"
         );
         let b = summaries.iter().find(|s| s.thread_id == tid_b).unwrap();
         assert_eq!(
@@ -2110,5 +2132,101 @@ mod key_pool_ipc_tests {
             .unwrap()
             .get("recentKeyLabel")
             .is_none());
+    }
+
+    #[test]
+    fn recent_key_label_fill_matches_current_entry_four_required_cases() {
+        let store_dir = TmpDir::new();
+        let store =
+            halcyon_core::recent_key_usage::RecentKeyUsageStore::for_data_dir(store_dir.path());
+        let tid = "11111111-1111-4111-8111-111111111111";
+        store.record(tid, "kimi", "Kimi 备注", 100);
+        store.record(tid, "glm", "GLM 备注", 200);
+
+        let make_task =
+            |provider: Option<&str>, model: Option<&str>| halcyon_core::task_center::TaskSummary {
+                thread_id: tid.to_string(),
+                title: None,
+                project: None,
+                project_source: None,
+                parent_thread_id: None,
+                cwd: None,
+                cwd_exists: None,
+                model_provider: provider.map(str::to_string),
+                model: model.map(str::to_string),
+                reasoning_effort: None,
+                source: "normal".to_string(),
+                archived: false,
+                created_at: None,
+                updated_at: None,
+                rollout_path: None,
+                shard_format: ".jsonl".to_string(),
+                shard_count: 1,
+                total_bytes: 0,
+                has_complex_checkpoint: false,
+                provider_mismatch: None,
+                model_mismatch: None,
+                provider_issue_kind: None,
+                can_migrate: false,
+                migrate_block_reason: None,
+                stale_roots_count: 0,
+                lineage_breaks_count: 0,
+                oversized_images: 0,
+                is_parent_of_others: false,
+                recent_key_label: None,
+            };
+        let label_for_task = |provider: Option<&str>, model: Option<&str>| {
+            let mut tasks = [make_task(provider, model)];
+            fill_recent_key_labels(&mut tasks, &store);
+            tasks[0].recent_key_label.clone()
+        };
+
+        // ① 历史只有 kimi 使用（另一个全新任务），当前切到 glm → None。
+        let other_tid = "22222222-2222-4222-8222-222222222222";
+        store.record(other_tid, "kimi", "只用过 kimi 的任务", 50);
+        let mut only_kimi_task = make_task(Some("halcyon"), Some("hcy-glm/glm-4.6"));
+        only_kimi_task.thread_id = other_tid.to_string();
+        fill_recent_key_labels(std::slice::from_mut(&mut only_kimi_task), &store);
+        assert_eq!(only_kimi_task.recent_key_label, None);
+
+        // ② 当前 kimi → 对应 kimi label。
+        assert_eq!(
+            label_for_task(Some("halcyon"), Some("hcy-kimi/k3.2")).as_deref(),
+            Some("Kimi 备注")
+        );
+
+        // ③ kimi / glm 各记录时，随当前模型切换各自显示（含同入口换 real_model 仍对应同一入口）。
+        assert_eq!(
+            label_for_task(Some("halcyon"), Some("hcy-glm/glm-4.6")).as_deref(),
+            Some("GLM 备注")
+        );
+        assert_eq!(
+            label_for_task(Some("halcyon"), Some("hcy-kimi/k3.2-flash")).as_deref(),
+            Some("Kimi 备注")
+        );
+        assert_eq!(
+            label_for_task(Some("halcyon"), Some("hcy-glm/glm-4.6-air")).as_deref(),
+            Some("GLM 备注")
+        );
+
+        // ④ 非法模型 / 非 halcyon / 缺失 → None。
+        for (provider, model) in [
+            (Some("openai"), Some("hcy-kimi/k3.2")),
+            (Some("custom"), Some("hcy-kimi/k3.2")),
+            (None, Some("hcy-kimi/k3.2")),
+            (Some("halcyon"), None),
+            (Some("halcyon"), Some("")),
+            (Some("halcyon"), Some("k3.2")),
+            (Some("halcyon"), Some("hcy-kimi")),
+            (Some("halcyon"), Some("hcy-kimi/")),
+            (Some("halcyon"), Some("hcy-kimi/   ")),
+            (Some("halcyon"), Some("hcy-bad key/m")),
+        ] {
+            assert_eq!(
+                label_for_task(provider, model),
+                None,
+                "provider={provider:?} model={model:?} 不得猜测或跨入口显示 label"
+            );
+        }
     }
 }

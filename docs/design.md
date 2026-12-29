@@ -833,5 +833,8 @@ apply 三个入口都是 async，不阻塞 UI 线程。
   `usedAtMs` 淘汰，文件读取上限 4 MiB）。内存更新与写盘解耦：请求路径只更新内存小表并用容量为 1 的有界通道 `try_send` 非阻塞通知
   单后台 worker；worker 按 250 ms 固定窗口去抖合并，克隆快照释放表锁后再序列化与原子替换写盘，提供同步 `flush()` 屏障并在存储释放前
   自动收尾 flush；文件缺失、损坏或超限时按空表容错，写盘失败只记脱敏告警不影响转发。`TaskSummary` 增加可选 `recentKeyLabel`
-  （camelCase，`None` 时省略），由应用壳在 `list_codex_tasks` / `get_codex_task_detail` 补充（core 纯盘点保持 `None`）；
-  `UnifiedTask` 与任务导出报告均不携带该字段。删除或停用 Key 不抹除历史 label（直到该任务下一次记录覆盖），从未记录的任务保持 `None`。
+  （camelCase，`None` 时省略），由应用壳在 `list_codex_tasks` / `get_codex_task_detail` 按任务当前聚合入口补充
+  （core 纯盘点保持 `None`）：仅当 `model_provider == "halcyon"` 且 `model` 经统一 `parse_aggregated_model` 严格解析为
+  `hcy-<entry_key>/<real_model>` 时取 `entry_key` 查询 `(threadId, entry_key)`；非 halcyon、模型缺失/非法或该任务在当前入口
+  尚无使用记录（如刚切换到另一入口但尚未产生上游请求）时均为 `None`，绝不跨入口借用最近 label。`UnifiedTask` 与任务导出报告均不携带
+  该字段。删除或停用某 Key 不抹除该入口的历史 label（直到该入口下一次有归属请求记录覆盖）。
