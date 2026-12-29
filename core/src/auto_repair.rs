@@ -453,6 +453,24 @@ fn resume_skip_reason(message: &str) -> Option<&'static str> {
     }
 }
 
+/// CWD 修复专属不可回退跳过原因：不复用“模型未切换/需要单独迁移”文案；
+/// provider 冲突交由按任务 provider 的 spawn 修正或本地快路径，而不是误报跳过。
+fn cwd_resume_skip_reason(message: &str) -> Option<&'static str> {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("cannot resume an unloaded multi-agent v2 sub-agent")
+        || lower.contains("direct app-server input is not allowed")
+    {
+        Some("Codex v2 子代理不支持独立恢复，已保留原任务")
+    } else if lower.contains("no rollout found")
+        || (lower.contains("failed to resolve rollout path")
+            && lower.contains("file does not exist"))
+    {
+        Some("找不到任务历史文件")
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum ModelRepairStep {
     Done(Vec<String>),
@@ -577,6 +595,7 @@ struct CwdRepairRunner<'a> {
     codex_exe: Option<&'a Path>,
     work_cwd: &'a Path,
     client: &'a mut Option<AppServerClient>,
+    client_provider: &'a mut Option<String>,
     spawn_error: &'a mut Option<String>,
     active_child_pid: &'a std::sync::atomic::AtomicU32,
     batch_snapshot: &'a mut Option<crate::migration::BatchSnapshot>,
@@ -638,12 +657,24 @@ impl CwdRepairRunner<'_> {
         target_cwd: &Path,
         still_allowed: &impl Fn() -> bool,
     ) -> ModelRepairStep {
+        let sessions_root = crate::codex_paths::sessions_dir(self.codex_home);
+        let task_provider = crate::model_repair::thread_current_provider(&sessions_root, thread_id);
+        // client 绑定到指定任务 provider：仅 provider 变化（或此前未成功持有 client）时重建。
+        if self.client_provider.as_deref() != task_provider.as_deref() {
+            *self.client = None;
+            *self.spawn_error = None;
+            *self.client_provider = task_provider.clone();
+        }
         if self.client.is_none() && self.spawn_error.is_none() {
-            match self
+            let envs = [("CODEX_HOME".to_string(), clean_path_string(self.codex_home))];
+            let spawned = self
                 .codex_exe
                 .ok_or_else(|| "找不到 Codex app-server".to_owned())
-                .and_then(|exe| AppServerClient::spawn(exe, self.work_cwd))
-            {
+                .and_then(|exe| match task_provider.as_deref() {
+                    Some(tp) => AppServerClient::spawn_for_provider(exe, self.work_cwd, &envs, tp),
+                    None => AppServerClient::spawn_with_env(exe, self.work_cwd, &envs),
+                });
+            match spawned {
                 Ok(c) => {
                     self.active_child_pid
                         .store(c.pid(), std::sync::atomic::Ordering::Release);
@@ -666,7 +697,6 @@ impl CwdRepairRunner<'_> {
                 let expected = target_cwd
                     .canonicalize()
                     .unwrap_or_else(|_| target_cwd.to_path_buf());
-                let sessions_root = crate::codex_paths::sessions_dir(self.codex_home);
                 match crate::model_repair::thread_cwd(&sessions_root, thread_id) {
                     Some(actual)
                         if actual.canonicalize().unwrap_or_else(|_| actual.clone()) == expected =>
@@ -685,9 +715,9 @@ impl CwdRepairRunner<'_> {
                 }
             }
             Err(e) if e.contains("already has an active writer") => ModelRepairStep::RetryLater,
-            Err(e) if resume_skip_reason(&e).is_some() => ModelRepairStep::Skipped(format!(
+            Err(e) if cwd_resume_skip_reason(&e).is_some() => ModelRepairStep::Skipped(format!(
                 "工作目录：{}",
-                resume_skip_reason(&e).unwrap_or_default()
+                cwd_resume_skip_reason(&e).unwrap_or_default()
             )),
             Err(e) => self.fast_fallback(&e, thread_id, target_cwd, still_allowed),
         }
@@ -1769,6 +1799,7 @@ impl AutoRepair {
             .map(|t| (t.thread_id, (t.project, t.project_source)))
             .collect();
         let mut client: Option<AppServerClient> = None;
+        let mut cwd_client_provider: Option<String> = None;
         let active_child_pid = std::sync::atomic::AtomicU32::new(0);
         let mut spawn_error = None;
         let mut batch_snapshot: Option<crate::migration::BatchSnapshot> = None;
@@ -1907,6 +1938,7 @@ impl AutoRepair {
                         codex_exe,
                         work_cwd,
                         client: &mut client,
+                        client_provider: &mut cwd_client_provider,
                         spawn_error: &mut spawn_error,
                         active_child_pid: &active_child_pid,
                         batch_snapshot: &mut batch_snapshot,
@@ -2417,6 +2449,7 @@ mod tests {
 
         let pid = std::sync::atomic::AtomicU32::new(0);
         let mut client = None;
+        let mut client_provider = None;
         let mut spawn_error = None;
         let mut batch_snapshot = None;
         let mut snapshot_attempted = false;
@@ -2425,6 +2458,7 @@ mod tests {
             codex_exe: None,
             work_cwd: dir.path(),
             client: &mut client,
+            client_provider: &mut client_provider,
             spawn_error: &mut spawn_error,
             active_child_pid: &pid,
             batch_snapshot: &mut batch_snapshot,
@@ -4285,5 +4319,318 @@ mod tests {
             "B 的原始任务模型不应被改动"
         );
         drop(db);
+    }
+
+    #[test]
+    #[ignore = "显式运行：需要本机捆绑 codex.exe app-server（隔离临时 CODEX_HOME，不访问真实上游）"]
+    fn real_appserver_cwd_repair_keeps_task_provider_model_effort_across_providers() {
+        let _serial = crate::MIGRATION_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(codex_exe) = crate::appserver::default_install_root()
+            .and_then(|root| crate::appserver::find_codex_exe(&root))
+        else {
+            eprintln!("未找到本机捆绑 codex.exe，跳过");
+            return;
+        };
+        const DISABLE_ARGS: &[&str] = &[
+            "--disable",
+            "plugins",
+            "--disable",
+            "plugin_discovery_prefetch",
+            "--disable",
+            "remote_plugin",
+            "--disable",
+            "apps",
+            "--disable",
+            "tool_suggest",
+        ];
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("codex-home");
+        let old_cwd = tmp.path().join("old-cwd");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&old_cwd).unwrap();
+        let home_str = clean_path_string(&home);
+        {
+            let init = AppServerClient::spawn_with_args(
+                &codex_exe,
+                &old_cwd,
+                &[
+                    ("CODEX_HOME".to_string(), home_str.clone()),
+                    ("HOME".to_string(), home_str.clone()),
+                    (
+                        "OPENAI_API_KEY".to_string(),
+                        "sk-loopback-dummy".to_string(),
+                    ),
+                ],
+                DISABLE_ARGS,
+            )
+            .expect("初始化隔离 state_5 schema 失败");
+            drop(init);
+        }
+        std::fs::write(
+            home.join("config.toml"),
+            "model_provider = \"openai\"\nmodel = \"gpt-5\"\n\n[model_providers.halcyon]\nname = \"Halcyon\"\nbase_url = \"http://127.0.0.1:9/v1\"\nwire_api = \"responses\"\nexperimental_bearer_token = \"sk-loopback-dummy\"\n\n[model_providers.relay_x]\nname = \"Relay\"\nbase_url = \"http://127.0.0.1:9/v1\"\nwire_api = \"responses\"\nexperimental_bearer_token = \"sk-loopback-dummy\"\n",
+        )
+        .unwrap();
+
+        let specs = [
+            ("halcyon", "hcy-kimi/k3.2-flash", "medium"),
+            ("halcyon", "hcy-kimi/k3.2-flash", "low"),
+            ("relay_x", "m-x", "medium"),
+        ];
+        let mut expected = Vec::new();
+        let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+        for (idx, (prov, model, effort)) in specs.iter().enumerate() {
+            let tid = uuid::Uuid::new_v4().to_string();
+            let target_dir = tmp.path().join(format!("target-{idx}"));
+            std::fs::create_dir_all(&target_dir).unwrap();
+            let shard = home
+                .join("sessions")
+                .join(format!("rollout-2026-01-01T00-00-00-{tid}.jsonl"));
+            std::fs::create_dir_all(shard.parent().unwrap()).unwrap();
+            let settings = serde_json::json!({
+                "model": model, "model_provider_id": prov, "cwd": old_cwd,
+                "reasoning_effort": effort,
+                "approval_policy": "never", "approvals_reviewer": "user",
+                "permission_profile": {"type": "disabled"},
+                "collaboration_mode": {"mode": "default", "settings": {"model": model, "reasoning_effort": effort}}
+            });
+            let lines = [
+                serde_json::json!({
+                    "timestamp": "2026-01-01T00:00:00Z", "ordinal": 1, "type": "session_meta",
+                    "payload": {
+                        "id": tid, "session_id": tid, "model_provider": prov, "cwd": old_cwd,
+                        "timestamp": "2026-01-01T00:00:00Z", "runtime_workspace_roots": [old_cwd],
+                        "originator": "Codex Desktop", "cli_version": "0.179.0",
+                        "source": "vscode", "thread_source": "user", "history_mode": "paginated",
+                        "base_instructions": { "text": "You are Codex.", "provenance": { "type": "model", "model": model } }
+                    }
+                }),
+                serde_json::json!({
+                    "timestamp": "2026-01-01T00:00:01Z", "ordinal": 2, "type": "response_item",
+                    "payload": { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "synthetic" }] }
+                }),
+                serde_json::json!({
+                    "timestamp": "2026-01-01T00:00:02Z", "ordinal": 3, "type": "event_msg",
+                    "payload": { "type": "thread_settings_applied", "thread_id": tid, "thread_settings": settings }
+                }),
+            ];
+            let body: String = lines
+                .iter()
+                .map(|l| format!("{}\n", serde_json::to_string(l).unwrap()))
+                .collect();
+            std::fs::write(&shard, body).unwrap();
+            let cols: std::collections::BTreeSet<String> = {
+                let mut stmt = db.prepare("PRAGMA table_info(threads)").unwrap();
+                stmt.query_map([], |r| r.get::<_, String>(1))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect()
+            };
+            let candidates = [
+                ("id", rusqlite::types::Value::from(tid.clone())),
+                (
+                    "rollout_path",
+                    rusqlite::types::Value::from(shard.to_string_lossy().into_owned()),
+                ),
+                (
+                    "model_provider",
+                    rusqlite::types::Value::from(prov.to_string()),
+                ),
+                ("model", rusqlite::types::Value::from(model.to_string())),
+                (
+                    "reasoning_effort",
+                    rusqlite::types::Value::from(effort.to_string()),
+                ),
+                (
+                    "cwd",
+                    rusqlite::types::Value::from(old_cwd.to_string_lossy().into_owned()),
+                ),
+                (
+                    "title",
+                    rusqlite::types::Value::from("cwd-test".to_string()),
+                ),
+                (
+                    "thread_source",
+                    rusqlite::types::Value::from("user".to_string()),
+                ),
+                ("source", rusqlite::types::Value::from("vscode".to_string())),
+                ("archived", rusqlite::types::Value::from(0)),
+                ("created_at", rusqlite::types::Value::from(1)),
+                ("updated_at", rusqlite::types::Value::from(2)),
+                ("created_at_ms", rusqlite::types::Value::from(1000)),
+                ("updated_at_ms", rusqlite::types::Value::from(2000)),
+                ("recency_at", rusqlite::types::Value::from(2)),
+                ("recency_at_ms", rusqlite::types::Value::from(2000)),
+                ("tokens_used", rusqlite::types::Value::from(0)),
+                ("has_user_event", rusqlite::types::Value::from(0)),
+                (
+                    "sandbox_policy",
+                    rusqlite::types::Value::from("{\"type\":\"disabled\"}".to_string()),
+                ),
+                (
+                    "approval_mode",
+                    rusqlite::types::Value::from("never".to_string()),
+                ),
+                (
+                    "history_mode",
+                    rusqlite::types::Value::from("paginated".to_string()),
+                ),
+            ];
+            let chosen: Vec<_> = candidates
+                .into_iter()
+                .filter(|(k, _)| cols.contains(*k))
+                .collect();
+            let names: Vec<&str> = chosen.iter().map(|(k, _)| *k).collect();
+            let placeholders: Vec<String> = (1..=chosen.len()).map(|i| format!("?{i}")).collect();
+            let sql = format!(
+                "INSERT INTO threads ({}) VALUES ({})",
+                names.join(", "),
+                placeholders.join(", ")
+            );
+            let values: Vec<rusqlite::types::Value> = chosen.into_iter().map(|(_, v)| v).collect();
+            db.execute(&sql, rusqlite::params_from_iter(values))
+                .unwrap();
+            expected.push((
+                tid,
+                prov.to_string(),
+                model.to_string(),
+                effort.to_string(),
+                target_dir,
+            ));
+        }
+        drop(db);
+
+        // 直接驱动 runner 验证 client 复用策略：同 provider 连续项复用进程，切 provider 重建。
+        {
+            let mut client: Option<AppServerClient> = None;
+            let mut client_provider: Option<String> = None;
+            let mut spawn_error: Option<String> = None;
+            let mut batch_snapshot = None;
+            let mut snapshot_attempted = false;
+            let pid_atomic = std::sync::atomic::AtomicU32::new(0);
+            let mut runner = CwdRepairRunner {
+                codex_home: &home,
+                codex_exe: Some(&codex_exe),
+                work_cwd: &old_cwd,
+                client: &mut client,
+                client_provider: &mut client_provider,
+                spawn_error: &mut spawn_error,
+                active_child_pid: &pid_atomic,
+                batch_snapshot: &mut batch_snapshot,
+                snapshot_attempted: &mut snapshot_attempted,
+            };
+            let mut pids = Vec::new();
+            for (idx, (tid, _, _, _, target_dir)) in expected.iter().enumerate() {
+                let tdir = tmp.path().join(format!("direct-target-{idx}"));
+                std::fs::create_dir_all(&tdir).unwrap();
+                let _ = target_dir;
+                let step = runner.dispatch(tid, &tdir, &|| true);
+                assert!(matches!(step, ModelRepairStep::Done(_)), "{step:?}");
+                pids.push(runner.client.as_ref().map(|c| c.pid()).unwrap_or(0));
+            }
+            assert_ne!(pids[0], 0);
+            assert_eq!(
+                pids[0], pids[1],
+                "连续同 provider 的 CWD 项应复用同一 app-server"
+            );
+            assert_ne!(
+                pids[1], pids[2],
+                "provider 变化时必须重建 app-server client"
+            );
+        }
+
+        let mut ar = AutoRepair::load(&tmp.path().join("data"));
+        for (tid, _, _, _, target_dir) in &expected {
+            ar.queue.items.push(QueueItem {
+                thread_id: tid.clone(),
+                title: None,
+                project: None,
+                status: QueueStatus::Pending,
+                migration_from: None,
+                target_provider: None,
+                target_model: None,
+                target_cwd: Some(target_dir.to_string_lossy().into_owned()),
+                requires_validation: false,
+                automatic: false,
+                retry_after_ms: 0,
+                kinds: RepairKinds {
+                    model: false,
+                    migration: false,
+                    cwd: true,
+                    roots: false,
+                    lineage: false,
+                    images: false,
+                },
+            });
+        }
+        let summary = ar.execute_with_probe_summary(
+            Some(&codex_exe),
+            &old_cwd,
+            &home,
+            &mut |_, _, _, _, _| {},
+            |_| false,
+        );
+        assert_eq!(
+            summary.done, 3,
+            "3 个跨 provider CWD 修复应全部完成: {summary:?}"
+        );
+        assert_eq!(summary.failed, 0, "{summary:?}");
+        assert_eq!(
+            summary.skipped, 0,
+            "不应因全局 openai 而跳过 CWD 修复: {summary:?}"
+        );
+        for entry in &summary.items {
+            assert!(
+                entry.details.iter().any(|d| d.contains("路径：app-server")),
+                "CWD 修复必须走官方 app-server 路径: {entry:?}"
+            );
+        }
+        let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+        for (tid, prov, model, effort, target_dir) in &expected {
+            let (ap, am, ae, acwd): (String, String, String, String) = db
+                .query_row(
+                    "SELECT model_provider, model, reasoning_effort, cwd FROM threads WHERE id = ?1",
+                    [tid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(&ap, prov, "provider 不得改变");
+            assert_eq!(&am, model, "model 不得改变");
+            assert_eq!(&ae, effort, "effort 不得改变");
+            assert_eq!(
+                PathBuf::from(&acwd).canonicalize().ok(),
+                target_dir.canonicalize().ok(),
+                "DB cwd 必须更新为目标目录"
+            );
+            assert!(
+                crate::model_repair::thread_provider_mismatch(&home.join("sessions"), tid, prov,)
+                    .is_none(),
+                "分片权威 provider 不得改变"
+            );
+        }
+        drop(db);
+        assert!(!crate::migration::has_pending_migration(&home));
+    }
+
+    #[test]
+    fn cwd_resume_skip_reason_does_not_reuse_model_provider_wording() {
+        assert_eq!(
+            cwd_resume_skip_reason("This chat uses halcyon, but your current provider is openai"),
+            None
+        );
+        assert_eq!(
+            cwd_resume_skip_reason("cannot change this thread's model provider"),
+            None
+        );
+        assert!(
+            cwd_resume_skip_reason("cannot resume an unloaded multi-agent v2 sub-agent")
+                .is_some_and(|s| !s.contains("模型"))
+        );
+        assert_eq!(
+            cwd_resume_skip_reason("no rollout found"),
+            Some("找不到任务历史文件")
+        );
     }
 }
