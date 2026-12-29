@@ -15,7 +15,6 @@ import {
   type AggregatedModelPreview,
   type ApiKeyStatus,
   type AppInfo,
-  type AutoQueueItem,
   type AutoQueueState,
   type BatchRepairEntry,
   type BatchRepairSummary,
@@ -111,7 +110,6 @@ export default function App() {
   const [panelHiddenSeq, setPanelHiddenSeq] = useState(0);
   const [lastBatchThreadIds, setLastBatchThreadIds] = useState<string[]>([]);
   const pendingEnqueueSkipsRef = useRef<ProviderChangeSkip[]>([]);
-  const queueKindsRef = useRef<Map<string, AutoQueueItem["kinds"]>>(new Map());
   const [repairLog, setRepairLog] = useState<RepairRecord[] | null>(null);
   const [repairLogQuery, setRepairLogQuery] = useState("");
   const [defaultModel, setDefaultModel] = useState<string | null>(null);
@@ -401,7 +399,6 @@ export default function App() {
   };
 
   const runAutoRepair = async () => {
-    await refreshAutoQueue();
     await invoke("execute_auto_repair_now");
   };
 
@@ -447,9 +444,6 @@ export default function App() {
   const refreshAutoQueue = useCallback(async () => {
     try {
       const st = await invoke<AutoQueueState>("get_auto_repair_queue");
-      for (const item of st.queue?.items ?? []) {
-        if (item.kinds) queueKindsRef.current.set(item.threadId, item.kinds);
-      }
       setAutoQueue(st);
       if (!st.executing) setRepairProgress(null);
     } catch {
@@ -501,9 +495,7 @@ export default function App() {
         details: [s.reason],
       }));
       const items = payload.items ?? [];
-      const kindsSnapshot = new Map(queueKindsRef.current);
-      for (const item of items) queueKindsRef.current.delete(item.threadId);
-      setUnifiedTasks((prev) => applyBatchOutcomesToTasks(prev, items, kindsSnapshot));
+      setUnifiedTasks((prev) => applyBatchOutcomesToTasks(prev, items));
       const mergedItems = [...items, ...enqueueSkipEntries];
       const merged: BatchRepairSummary = {
         ...payload,

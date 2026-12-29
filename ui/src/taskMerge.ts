@@ -1,5 +1,4 @@
 import type {
-  AutoQueueItem,
   BatchRepairEntry,
   ProjectSource,
   TaskSummary,
@@ -112,27 +111,26 @@ export function mergeInventoryAndDiag(
 }
 
 /**
- * 按批次实际结算结果（而非仅 threadIds）更新深扫快照：
+ * 按批次事件直接下发的实际结算结果与 item.kinds 更新深扫快照（唯一事实源，不读队列 Map）：
  * - 仅 outcome === "done" 且非入队跳过的项视为执行成功；
- * - 按入队时记录的 kinds 只清理对应已成功修复门类，避免误清未执行/未请求的门类；图片门类 done 时标记回退当前 inventory 计数而非武断清零；
- * - 失败、跳过、未执行、未知 kinds 的项保守保留原诊断，也不删除任何深扫条目（保留补充行）。
+ * - 按 item.kinds 只清理对应已成功修复门类；图片门类 done 时标记回退当前 inventory 计数而非武断清零；
+ * - 失败、跳过、未执行、item.kinds 缺失的旧事件保守保留原诊断（不回退猜测队列快照），也不删除深扫条目。
  */
 export function applyBatchOutcomesToTasks(
   tasks: UnifiedTask[] | null,
   items: readonly BatchRepairEntry[],
-  kindsByThreadId?: ReadonlyMap<string, AutoQueueItem["kinds"]>,
 ): UnifiedTask[] | null {
   if (!tasks || tasks.length === 0 || items.length === 0) return tasks;
-  const doneIds = new Set<string>();
+  const doneKinds = new Map<string, BatchRepairEntry["kinds"]>();
   for (const item of items) {
-    if (item.phase !== "enqueue" && item.outcome === "done") doneIds.add(item.threadId);
+    if (item.phase !== "enqueue" && item.outcome === "done") doneKinds.set(item.threadId, item.kinds);
   }
-  if (doneIds.size === 0) return tasks;
+  if (doneKinds.size === 0) return tasks;
 
   let changed = false;
   const next = tasks.map((t) => {
-    if (!doneIds.has(t.threadId)) return t;
-    const kinds = kindsByThreadId?.get(t.threadId);
+    if (!doneKinds.has(t.threadId)) return t;
+    const kinds = doneKinds.get(t.threadId);
     if (!kinds) return t;
     const clearModel = Boolean(kinds.model || kinds.migration);
     const clearProvider = Boolean(kinds.migration);

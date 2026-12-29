@@ -3223,25 +3223,24 @@ test('P1-1 mergeInventoryAndDiag 以 inventory 归属/cwd 为准且保留补充�
         t('unknown-kinds', { modelMismatch: 'm-unknown' }),
     ];
     const items = [
-        { threadId: 'ok-model', title: null, project: null, outcome: 'done', details: [] },
-        { threadId: 'ok-mig', title: null, project: null, outcome: 'done', details: [] },
-        { threadId: 'roots-prov', title: null, project: null, outcome: 'done', details: [] },
-        { threadId: 'img-only', title: null, project: null, outcome: 'done', details: [] },
-        { threadId: 'fail-1', title: null, project: null, outcome: 'failed', details: ['err'] },
-        { threadId: 'skip-1', title: null, project: null, outcome: 'skipped', details: ['skip'] },
+        { threadId: 'ok-model', title: null, project: null, outcome: 'done', details: [], kinds: { model: true } },
+        { threadId: 'ok-mig', title: null, project: null, outcome: 'done', details: [], kinds: { migration: true } },
+        { threadId: 'roots-prov', title: null, project: null, outcome: 'done', details: [], kinds: { roots: true } },
+        { threadId: 'img-only', title: null, project: null, outcome: 'done', details: [], kinds: { images: true } },
+        { threadId: 'fail-1', title: null, project: null, outcome: 'failed', details: ['err'], kinds: { model: true } },
+        { threadId: 'skip-1', title: null, project: null, outcome: 'skipped', details: ['skip'], kinds: { roots: true } },
         { threadId: 'unknown-kinds', title: null, project: null, outcome: 'done', details: [] },
-        { threadId: 'extra-only', title: null, project: null, outcome: 'skipped', phase: 'enqueue', details: ['入队跳过'] },
+        { threadId: 'extra-only', title: null, project: null, outcome: 'skipped', phase: 'enqueue', details: ['入队跳过'], kinds: { model: true } },
     ];
-    const kinds = new Map([
-        ['ok-model', { model: true }],
-        ['ok-mig', { migration: true }],
-        ['roots-prov', { roots: true }],
-        ['img-only', { images: true }],
-        ['fail-1', { model: true }],
-        ['skip-1', { roots: true }],
-        ['unexec-1', { lineage: true }],
+    // 故意传入与事件相反的第三参数 Map：正确实现不得再读队列 Map（item.kinds 缺失项除外走保守回退）
+    const conflictingQueueMap = new Map([
+        ['ok-model', { images: true }],
+        ['ok-mig', { model: true }],
+        ['roots-prov', { model: true }],
+        ['img-only', { model: true }],
+        ['unknown-kinds', { model: true }],
     ]);
-    const next = merge.applyBatchOutcomesToTasks(input, items, kinds);
+    const next = merge.applyBatchOutcomesToTasks(input, items, conflictingQueueMap);
     assert.equal(next.length, input.length, '不得删除任务导致补充行丢失');
     const byId = Object.fromEntries(next.map(x => [x.threadId, x]));
     assert.equal(byId['ok-model'].modelMismatch, undefined);
@@ -3290,16 +3289,14 @@ test('P1-1 批次完成后成功项旧故障 chip 消除且不可重复入队修
     assert.match(p11RowByTitle('修好模型项'), /模型失效/);
 
     const k = (extra) => ({ model: false, roots: false, lineage: false, migration: false, images: false, cwd: false, ...extra });
-    const queueItems = [
-        { threadId: 'ok-m', status: 'pending', kinds: k({ model: true }) },
-        { threadId: 'done-extra', status: 'pending', kinds: k({ model: true }) },
-        { threadId: 'fail-m', status: 'pending', kinds: k({ model: true }) },
-        { threadId: 'skip-roots', status: 'pending', kinds: k({ roots: true }) },
-        { threadId: 'keep-unexec', status: 'pending', kinds: k({ model: true }) },
-    ];
-    await setQueue(queueItems, true);
+    // 队列 Map 故意给相反 kinds（若代码读队列 Map 就会误清/漏清）
+    await setQueue([
+        { threadId: 'ok-m', status: 'pending', kinds: k({ images: true }) },
+        { threadId: 'done-extra', status: 'pending', kinds: k({ images: true }) },
+        { threadId: 'fail-m', status: 'pending', kinds: k({ images: true }) },
+        { threadId: 'skip-roots', status: 'pending', kinds: k({ images: true }) },
+    ], true);
     await tick();
-    // 模拟后端执行结算后从队列剪枝（done/failed/skipped 移除，未执行保留 pending）
     queue = {
         ...queue,
         queue: {
@@ -3312,10 +3309,10 @@ test('P1-1 批次完成后成功项旧故障 chip 消除且不可重复入队修
         payload: {
             done: 2, failed: 1, skipped: 1, remaining: 1, elapsedMs: 120, paused: true,
             items: [
-                { threadId: 'ok-m', title: '修好模型项', project: 'demo', outcome: 'done', details: [] },
-                { threadId: 'done-extra', title: '深扫补充修好项', project: null, outcome: 'done', details: [] },
-                { threadId: 'fail-m', title: '失败模型项', project: 'demo', outcome: 'failed', details: ['boom'] },
-                { threadId: 'skip-roots', title: '跳过目录项', project: 'demo', outcome: 'skipped', details: ['complex'] },
+                { threadId: 'ok-m', title: '修好模型项', project: 'demo', outcome: 'done', details: [], kinds: k({ model: true }) },
+                { threadId: 'done-extra', title: '深扫补充修好项', project: null, outcome: 'done', details: [], kinds: k({ model: true }) },
+                { threadId: 'fail-m', title: '失败模型项', project: 'demo', outcome: 'failed', details: ['boom'], kinds: k({ model: true }) },
+                { threadId: 'skip-roots', title: '跳过目录项', project: 'demo', outcome: 'skipped', details: ['complex'], kinds: k({ roots: true }) },
             ],
         },
     });
@@ -3367,16 +3364,15 @@ test('P1-1 列表中 inventory 的 project/projectSource/cwdExists 为 null 时�
 });
 test('P1-1 图片补口：kinds.images done 后 oversizedImages 回退当前 inventory 而非旧 diag 或武断清零', () => {
     const merge = loadTsModule(path.join(__dirname, 'taskMerge.ts'));
-    const kinds = new Map([['img-t', { images: true }], ['img-fail', { images: true }]]);
     const tasks = [
         task('img-t', { oversizedImages: 4 }),
         task('img-fail', { oversizedImages: 4 }),
         task('img-supp', { oversizedImages: 4 }),
     ];
     const next = merge.applyBatchOutcomesToTasks(tasks, [
-        { threadId: 'img-t', title: null, project: null, outcome: 'done', details: [] },
-        { threadId: 'img-fail', title: null, project: null, outcome: 'failed', details: ['boom'] },
-    ], kinds);
+        { threadId: 'img-t', title: null, project: null, outcome: 'done', details: [], kinds: { images: true } },
+        { threadId: 'img-fail', title: null, project: null, outcome: 'failed', details: ['boom'], kinds: { images: true } },
+    ], new Map([['img-t', { model: true }]]));
 
     const inv1 = [p11Inv('img-t', '剩余1图', { oversizedImages: 1 }), p11Inv('img-fail', '图片失败', { oversizedImages: 4 })];
     const rows1 = merge.mergeInventoryAndDiag(inv1, next);
@@ -3408,7 +3404,7 @@ test('P1-1 图片补口集成：图片批次 done 后行 chip 与严重级别随
 
     await setQueue([{
         threadId: 'img-ui', status: 'pending',
-        kinds: { model: false, roots: false, lineage: false, migration: false, images: true, cwd: false },
+        kinds: { model: true, roots: false, lineage: false, migration: false, images: false, cwd: false },
     }], true);
     await tick();
 
@@ -3417,7 +3413,7 @@ test('P1-1 图片补口集成：图片批次 done 后行 chip 与严重级别随
     events['auto-repair-batch-finished']?.({
         payload: {
             done: 1, failed: 0, skipped: 0, remaining: 0, elapsedMs: 50, paused: false,
-            items: [{ threadId: 'img-ui', title: '图片瘦身任务', project: 'demo', outcome: 'done', details: ['部分图片已瘦身'] }],
+            items: [{ threadId: 'img-ui', title: '图片瘦身任务', project: 'demo', outcome: 'done', details: ['部分图片已瘦身'], kinds: { model: false, roots: false, lineage: false, migration: false, images: true, cwd: false } }],
         },
     });
     await tick();
@@ -3431,7 +3427,7 @@ test('P1-1 图片补口集成：图片批次 done 后行 chip 与严重级别随
     events['auto-repair-batch-finished']?.({
         payload: {
             done: 1, failed: 0, skipped: 0, remaining: 0, elapsedMs: 40, paused: false,
-            items: [{ threadId: 'img-ui', title: '图片瘦身任务', project: 'demo', outcome: 'done', details: ['剩余图片已处理'] }],
+            items: [{ threadId: 'img-ui', title: '图片瘦身任务', project: 'demo', outcome: 'done', details: ['剩余图片已处理'], kinds: { model: false, roots: false, lineage: false, migration: false, images: true, cwd: false } }],
         },
     });
     await tick();
@@ -3747,4 +3743,152 @@ test('B 任务列表与详情在 provider/model 附近显示最近 Key 备注，
     assert.ok(drawerB.length > 0);
     assert.doesNotMatch(drawerB, /recent-key-value/);
     assert.doesNotMatch(visibleText(drawerB), /最近使用 Key|未知 Key/);
+});
+test('H applyBatchOutcomesToTasks 缺 item.kinds 的旧事件走保守不清理回退，失败/跳过即使带 kinds 也不清', () => {
+    const merge = loadTsModule(path.join(__dirname, 'taskMerge.ts'));
+    const input = [
+        task('legacy-done', { modelMismatch: 'm-old', staleRoots: [{ path: 'x', action: 'Remove' }] }),
+        task('ev-fail', { modelMismatch: 'm-fail' }),
+        task('ev-skip', { modelMismatch: 'm-skip' }),
+        task('ev-done', { modelMismatch: 'm-done' }),
+    ];
+    const items = [
+        { threadId: 'legacy-done', title: null, project: null, outcome: 'done', details: [] },
+        { threadId: 'ev-fail', title: null, project: null, outcome: 'failed', details: ['err'], kinds: { model: true } },
+        { threadId: 'ev-skip', title: null, project: null, outcome: 'skipped', details: ['skip'], kinds: { model: true } },
+        { threadId: 'ev-done', title: null, project: null, outcome: 'done', details: [], kinds: { model: true } },
+    ];
+    const next = merge.applyBatchOutcomesToTasks(input, items, new Map([['legacy-done', { model: true }]]));
+    const byId = Object.fromEntries(next.map(t => [t.threadId, t]));
+    assert.equal(byId['legacy-done'].modelMismatch, 'm-old', 'item.kinds 缺失时不得回退用第三参数 Map 猜测清理');
+    assert.equal(byId['legacy-done'].staleRoots.length, 1);
+    assert.equal(byId['ev-fail'].modelMismatch, 'm-fail');
+    assert.equal(byId['ev-skip'].modelMismatch, 'm-skip');
+    assert.equal(byId['ev-done'].modelMismatch, undefined);
+});
+
+test('H 集成：取消 A 后同 tid B 立即执行 done 不误清也不漏清，只按事件 item.kinds', async () => {
+    resetAppHarness();
+    queue = { ...queue, codex_running: true, executing: false };
+    inventoryTasks = [
+        p11Inv('t-both-a', '先取消模型后修图', { modelMismatch: 'old-m', oversizedImages: 2 }),
+        p11Inv('t-both-b', '先取消图片后修模型', { modelMismatch: 'old-m', oversizedImages: 2 }),
+        p11Inv('t-both-fail', 'B失败项', { modelMismatch: 'old-m' }),
+        p11Inv('t-both-skip', 'B跳过项', { modelMismatch: 'old-m' }),
+    ];
+    tasks = [
+        p11Diag('t-both-a', '先取消模型后修图', { modelMismatch: 'old-m', oversizedImages: 2 }),
+        p11Diag('t-both-b', '先取消图片后修模型', { modelMismatch: 'old-m', oversizedImages: 2 }),
+        p11Diag('t-both-fail', 'B失败项', { modelMismatch: 'old-m' }),
+        p11Diag('t-both-skip', 'B跳过项', { modelMismatch: 'old-m' }),
+    ];
+    render();
+    await tick();
+    navigate('任务');
+    await tick();
+    await scan();
+    for (const title of ['先取消模型后修图', '先取消图片后修模型']) {
+        assert.match(p11RowByTitle(title), /模型失效/);
+        assert.match(p11RowByTitle(title), /图片瘦身 ×2/);
+    }
+
+    // 旧队列 A 入队（t-both-a 模型 A、t-both-b 图片 A），让旧 queueKindsRef 记录 A 的 kinds
+    const k = (extra) => ({ model: false, roots: false, lineage: false, migration: false, images: false, cwd: false, ...extra });
+    await setQueue([
+        { threadId: 't-both-a', status: 'pending', kinds: k({ model: true }) },
+        { threadId: 't-both-b', status: 'pending', kinds: k({ images: true }) },
+        { threadId: 't-both-fail', status: 'pending', kinds: k({ model: true }) },
+        { threadId: 't-both-skip', status: 'pending', kinds: k({ model: true }) },
+    ], true);
+    await tick();
+
+    // A 被取消：队列清空且不触发 batch-finished（也不再做队列快照刷新）
+    queue = { ...queue, queue: { targetModel: 'selected-model', items: [] } };
+
+    // 随后同 tid 入队 B 并立即执行结算：t-both-a 的 B 只修图，t-both-b 的 B 只修模型
+    inventoryTasks = [
+        p11Inv('t-both-a', '先取消模型后修图', { modelMismatch: 'old-m', oversizedImages: 0 }),
+        p11Inv('t-both-b', '先取消图片后修模型', { modelMismatch: null, oversizedImages: 2 }),
+        p11Inv('t-both-fail', 'B失败项', { modelMismatch: 'old-m' }),
+        p11Inv('t-both-skip', 'B跳过项', { modelMismatch: 'old-m' }),
+    ];
+    events['auto-repair-batch-finished']?.({
+        payload: {
+            done: 2, failed: 1, skipped: 1, remaining: 0, elapsedMs: 80, paused: false,
+            items: [
+                { threadId: 't-both-a', title: '先取消模型后修图', project: 'demo', outcome: 'done', details: ['图片已瘦身'], kinds: k({ images: true }) },
+                { threadId: 't-both-b', title: '先取消图片后修模型', project: 'demo', outcome: 'done', details: ['模型已修复'], kinds: k({ model: true }) },
+                { threadId: 't-both-fail', title: 'B失败项', project: 'demo', outcome: 'failed', details: ['err'], kinds: k({ model: true }) },
+                { threadId: 't-both-skip', title: 'B跳过项', project: 'demo', outcome: 'skipped', details: ['skip'], kinds: k({ model: true }) },
+            ],
+        },
+    });
+    await tick();
+    await tick();
+    await tick();
+
+    // t-both-a：B 修图成功 → 图片 chip 消（inv=0），但模型 A 已取消从未修 → 模型 chip 必须保留
+    assert.doesNotMatch(p11RowByTitle('先取消模型后修图'), /图片瘦身 ×/, 'B 图片成功且新 inv=0，图片 chip 应消');
+    assert.match(p11RowByTitle('先取消模型后修图'), /模型失效/, '误清防护：已取消的模型 A 不能因 B 图片成功而被误清');
+
+    // t-both-b：B 修模型成功 → 模型 chip 消，但图片 A 已取消 → 图片 chip 必须保留
+    assert.match(p11RowByTitle('先取消图片后修模型'), /图片瘦身 ×2/, '漏清防护：B 只修模型不得处理图片，图片 chip 保留');
+    assert.doesNotMatch(p11RowByTitle('先取消图片后修模型'), /模型失效/, 'B 模型 done 且事件 kinds.model=true 必须清掉旧模型 chip');
+
+    // 失败/跳过保留
+    assert.match(p11RowByTitle('B失败项'), /模型失效/);
+    assert.match(p11RowByTitle('B跳过项'), /模型失效/);
+});
+test('P1-I 行级图片预览入口在普通修复已排队时禁用并说明原因，非排队与 .zst 只读预览不受影响', async () => {
+    resetAppHarness();
+    queue = {
+        ...queue, codex_running: true, executing: false,
+        queue: {
+            targetModel: 'selected-model',
+            items: [{ threadId: 'q-img', title: '已排队图片项', status: 'pending', kinds: { model: true } }],
+        },
+    };
+    inventoryTasks = [
+        p11Inv('q-img', '已排队图片项', { oversizedImages: 2, shardFormat: '.jsonl' }),
+        p11Inv('n-img', '非排队图片项', { oversizedImages: 2, shardFormat: '.jsonl' }),
+        p11Inv('n-zst', '非排队压缩项', { oversizedImages: 0, shardFormat: '.jsonl.zst' }),
+    ];
+    imageListMock = (args) => ({
+        threadId: args.threadId,
+        items: args.threadId === 'n-zst' ? [imgItem('z-only', { writable: false })] : [imgItem('w-1')],
+        nextCursor: null, sourceFingerprint: 'fp-p1i', writable: args.threadId !== 'n-zst',
+    });
+    render();
+    await tick();
+    navigate('任务');
+    await tick();
+    await tick();
+
+    // 排队任务：行级入口禁用且有明确原因，强制点击也不打开预览、不读图片
+    const qBtn = byAria('图片瘦身预览 q-img', 'button');
+    assert.equal(qBtn.disabled, true, '普通修复已排队的行级图片入口必须禁用');
+    assert.match(qBtn.title ?? '', /排队|队列/, '禁用原因须明确说明排队/队列');
+    qBtn.onClick();
+    await tick();
+    assert.equal(callArgs('list_thread_images').filter(c => c.threadId === 'q-img').length, 0, '排队项不得加载逐图预览');
+    assert.equal(nodes.some(e => e.props?.id === 'image-slim-select-title'), false, '排队项不得打开逐图预览弹窗');
+
+    // 非排队普通图片任务：仍可正常打开预览
+    const nBtn = byAria('图片瘦身预览 n-img', 'button');
+    assert.equal(nBtn.disabled, false);
+    nBtn.onClick();
+    await tick();
+    await tick();
+    assert.ok(callArgs('list_thread_images').some(c => c.threadId === 'n-img'), '非排队图片任务正常打开预览');
+    buttonExact('关闭').onClick();
+    render();
+
+    // 非排队 .zst 只读预览：入口仍可用且能打开只读预览
+    const zBtn = byAria('图片瘦身预览 n-zst', 'button');
+    assert.equal(zBtn.disabled, false, '非排队 .zst 只读预览不受影响');
+    zBtn.onClick();
+    await tick();
+    await tick();
+    assert.ok(callArgs('list_thread_images').some(c => c.threadId === 'n-zst'), '.zst 只读预览正常加载');
+    assert.match(html, /\.zst 压缩分片为只读预览/);
 });

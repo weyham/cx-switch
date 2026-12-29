@@ -434,6 +434,8 @@ export interface BatchRepairEntry {
   project: string | null;
   outcome: "done" | "failed" | "skipped";
   details: string[];
+  /** 批次实际执行的修复门类（由后端 BatchRepairEntry 直接下发；旧事件可能缺省）。 */
+  kinds?: AutoQueueItem["kinds"];
   phase?: "execute" | "enqueue";
 }
 

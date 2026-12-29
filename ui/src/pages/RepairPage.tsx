@@ -1313,7 +1313,12 @@ export default function RepairPage({
                             <button
                               className="usage-mini-btn secondary-subtle"
                               aria-label={`图片瘦身预览 ${r.threadId}`}
-                              onClick={() => setImagePreviewId(r.threadId)}
+                              disabled={queued}
+                              title={queued ? "排队中的任务不可重复入队图片瘦身，请先从队列取消" : undefined}
+                              onClick={() => {
+                                if (queued) return;
+                                setImagePreviewId(r.threadId);
+                              }}
                             >
                               图片瘦身
                             </button>
