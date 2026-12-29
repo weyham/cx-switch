@@ -33,7 +33,8 @@ pub const MAX_LABEL_CHARS: usize = 64;
 
 const MAX_USAGE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(250);
-const FLUSH_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+const FLUSH_TOTAL_BUDGET: Duration = Duration::from_secs(3);
+const DROP_TOTAL_BUDGET: Duration = Duration::from_millis(800);
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,7 +59,7 @@ struct StoreShared {
 
 enum WorkerCmd {
     Dirty,
-    Flush(mpsc::Sender<()>),
+    Flush(mpsc::Sender<bool>),
     Stop,
 }
 
@@ -72,7 +73,13 @@ const SIGNAL_CHANNEL_CAPACITY: usize = 1;
 pub struct RecentKeyUsageStore {
     shared: Arc<StoreShared>,
     tx: mpsc::SyncSender<WorkerCmd>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    worker: Mutex<Option<WorkerHandle>>,
+}
+
+#[derive(Debug)]
+struct WorkerHandle {
+    join: JoinHandle<()>,
+    done_rx: mpsc::Receiver<()>,
 }
 
 impl std::fmt::Debug for StoreShared {
@@ -165,11 +172,15 @@ impl RecentKeyUsageStore {
         });
         let (tx, rx) = mpsc::sync_channel(SIGNAL_CHANNEL_CAPACITY);
         let worker_shared = shared.clone();
-        let worker = std::thread::spawn(move || worker_loop(worker_shared, rx));
+        let (done_tx, done_rx) = mpsc::channel();
+        let join = std::thread::spawn(move || {
+            worker_loop(worker_shared, rx);
+            let _ = done_tx.send(());
+        });
         Self {
             shared,
             tx,
-            worker: Mutex::new(Some(worker)),
+            worker: Mutex::new(Some(WorkerHandle { join, done_rx })),
         }
     }
 
@@ -218,12 +229,25 @@ impl RecentKeyUsageStore {
         let _ = self.tx.try_send(WorkerCmd::Dirty);
     }
 
-    /// 同步刷新屏障：通知后台 worker 立即把当前已提交内存快照落盘并等待刷新完成（有超时上限；写盘失败只记脱敏告警）。
-    pub fn flush(&self) {
+    /// 同步刷新屏障：发送与 ack 共享同一 `FLUSH_TOTAL_BUDGET` 截止时间，绝不无限阻塞。
+    /// 返回 `true` 表示刷新已确认落盘（或无脏数据）；超时、通道断开或写盘失败返回 `false`。
+    pub fn flush(&self) -> bool {
+        self.flush_within(FLUSH_TOTAL_BUDGET)
+    }
+
+    fn flush_within(&self, budget: Duration) -> bool {
+        let deadline = Instant::now()
+            .checked_add(budget)
+            .unwrap_or_else(Instant::now);
         let (ack_tx, ack_rx) = mpsc::channel();
-        if self.tx.send(WorkerCmd::Flush(ack_tx)).is_ok() {
-            let _ = ack_rx.recv_timeout(FLUSH_ACK_TIMEOUT);
+        if !send_worker_cmd_until(&self.tx, WorkerCmd::Flush(ack_tx), deadline) {
+            return false;
         }
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            return false;
+        }
+        matches!(ack_rx.recv_timeout(remain), Ok(true))
     }
 
     /// 查询某任务在指定入口最近使用的 Key 备注名。
@@ -256,21 +280,53 @@ impl RecentKeyUsageStore {
 
 impl Drop for RecentKeyUsageStore {
     fn drop(&mut self) {
-        let _ = self.tx.send(WorkerCmd::Stop);
+        let deadline = Instant::now()
+            .checked_add(DROP_TOTAL_BUDGET)
+            .unwrap_or_else(Instant::now);
+        let _ = send_worker_cmd_until(&self.tx, WorkerCmd::Stop, deadline);
         if let Ok(mut guard) = self.worker.lock() {
-            if let Some(handle) = guard.take() {
-                let _ = handle.join();
+            if let Some(w) = guard.take() {
+                let remain = deadline.saturating_duration_since(Instant::now());
+                if !remain.is_zero() {
+                    let _ = w.done_rx.recv_timeout(remain);
+                }
+                // 收到 done 后线程已退出循环，直接丢弃句柄即可；超时则 detach，绝不无限 join。
+                drop(w.join);
             }
         }
     }
 }
 
+/// 有界 `try_send` 循环：通道满时短睡重试至 `deadline`，断开立即失败，永不越过截止时间久睡。
+fn send_worker_cmd_until(
+    tx: &mpsc::SyncSender<WorkerCmd>,
+    mut cmd: WorkerCmd,
+    deadline: Instant,
+) -> bool {
+    loop {
+        match tx.try_send(cmd) {
+            Ok(()) => return true,
+            Err(mpsc::TrySendError::Full(returned)) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                cmd = returned;
+                let remain = deadline.saturating_duration_since(now);
+                std::thread::sleep(remain.min(Duration::from_millis(5)));
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => return false,
+        }
+    }
+}
+
 /// 仅在 worker 线程内调用：表锁内只克隆快照，序列化与原子写盘均在表锁外完成。
-fn flush_once(shared: &StoreShared, persisted_version: &mut u64) {
+/// 返回 `true` 表示当前内存版本已落盘（或无脏数据），`false` 表示本次原子写失败。
+fn flush_once(shared: &StoreShared, persisted_version: &mut u64) -> bool {
     let (version, snapshot) = {
         let state = shared.state.lock().unwrap();
         if state.version == *persisted_version {
-            return;
+            return true;
         }
         (state.version, state.table.clone())
     };
@@ -278,6 +334,7 @@ fn flush_once(shared: &StoreShared, persisted_version: &mut u64) {
         Ok(()) => {
             *persisted_version = version;
             shared.write_count.fetch_add(1, Ordering::Relaxed);
+            true
         }
         Err(err) => {
             log::warn!(
@@ -285,6 +342,7 @@ fn flush_once(shared: &StoreShared, persisted_version: &mut u64) {
                 err.kind(),
                 err.raw_os_error()
             );
+            false
         }
     }
 }
@@ -323,7 +381,7 @@ fn worker_loop(shared: Arc<StoreShared>, rx: mpsc::Receiver<WorkerCmd>) {
             None => match rx.recv() {
                 Ok(c) => Some(c),
                 Err(mpsc::RecvError) => {
-                    flush_once(&shared, &mut persisted_version);
+                    let _ = flush_once(&shared, &mut persisted_version);
                     return;
                 }
             },
@@ -340,7 +398,7 @@ fn worker_loop(shared: Arc<StoreShared>, rx: mpsc::Receiver<WorkerCmd>) {
                             None
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            flush_once(&shared, &mut persisted_version);
+                            let _ = flush_once(&shared, &mut persisted_version);
                             return;
                         }
                     }
@@ -349,14 +407,14 @@ fn worker_loop(shared: Arc<StoreShared>, rx: mpsc::Receiver<WorkerCmd>) {
         };
 
         if do_flush {
-            flush_once(&shared, &mut persisted_version);
+            let _ = flush_once(&shared, &mut persisted_version);
             due_at = None;
             continue;
         }
 
         let mut stop = false;
         let mut immediate_flush = false;
-        let mut acks: Vec<mpsc::Sender<()>> = Vec::new();
+        let mut acks: Vec<mpsc::Sender<bool>> = Vec::new();
         if let Some(first) = cmd {
             match first {
                 WorkerCmd::Dirty => {
@@ -390,12 +448,15 @@ fn worker_loop(shared: Arc<StoreShared>, rx: mpsc::Receiver<WorkerCmd>) {
             }
         }
 
-        if immediate_flush || stop {
-            flush_once(&shared, &mut persisted_version);
+        let flush_ok = if immediate_flush || stop {
+            let ok = flush_once(&shared, &mut persisted_version);
             due_at = None;
-        }
+            ok
+        } else {
+            true
+        };
         for ack in acks {
-            let _ = ack.send(());
+            let _ = ack.send(flush_ok);
         }
         if stop {
             return;
@@ -641,6 +702,109 @@ mod tests {
             store.shared.write_count.load(Ordering::Relaxed),
             1,
             "无新变更时重复 flush 不得产生多余写盘"
+        );
+    }
+
+    #[test]
+    fn flush_bounded_returns_true_and_persists_while_background_arc_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(RecentKeyUsageStore::for_data_dir(dir.path()));
+        let (park_tx, park_rx) = mpsc::channel::<()>();
+        let bg_store = store.clone();
+        let bg = std::thread::spawn(move || {
+            let _held = bg_store;
+            let _ = park_rx.recv();
+        });
+
+        store.record(TID1, "kimi", "后台持 Arc 时的退出标签", 777);
+        assert!(store.flush(), "有界 flush 必须确认落盘成功");
+        assert!(store.flush(), "无脏数据时重复 flush 应立即成功且幂等");
+        assert!(dir.path().join(DEFAULT_FILE_NAME).is_file());
+        let other_reader = RecentKeyUsageStore::for_data_dir(dir.path());
+        assert_eq!(
+            other_reader.label_for(TID1, "kimi").as_deref(),
+            Some("后台持 Arc 时的退出标签")
+        );
+
+        drop(park_tx);
+        bg.join().unwrap();
+    }
+
+    #[test]
+    fn flush_send_and_ack_deadlines_are_bounded_on_full_or_closed_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = RecentKeyUsageStore::for_data_dir(dir.path());
+        let (dead_tx, dead_rx) = mpsc::sync_channel(1);
+        drop(dead_rx);
+        store.tx = dead_tx;
+        let t0 = Instant::now();
+        assert!(!store.flush_within(Duration::from_millis(100)));
+        assert!(t0.elapsed() < Duration::from_secs(2));
+
+        // 有界通道已满且接收端永不消费：发送重试必须受 budget 截止，不得无限阻塞。
+        let (full_tx, full_rx) = mpsc::sync_channel(1);
+        full_tx.try_send(WorkerCmd::Dirty).unwrap();
+        store.tx = full_tx;
+        let t1 = Instant::now();
+        assert!(!store.flush_within(Duration::from_millis(80)));
+        assert!(
+            t1.elapsed() < Duration::from_secs(2),
+            "flush 发送必须在有界时间内返回"
+        );
+        drop(full_rx);
+    }
+
+    #[test]
+    fn subprocess_arc_held_exit_flush_child_helper() {
+        let Ok(dir_str) = std::env::var("CRS_EXIT_FLUSH_CHILD_DIR") else {
+            return; // 非子进程模式下静默通过
+        };
+        let store = Arc::new(RecentKeyUsageStore::for_data_dir(Path::new(&dir_str)));
+        // 后台线程持有一个永不释放的 Arc 克隆，确保进程退出时 store 的 Drop 绝不执行。
+        let keep_arc = store.clone();
+        std::thread::spawn(move || {
+            let _never_drop = keep_arc;
+            loop {
+                std::thread::park();
+            }
+        });
+        store.record(TID1, "kimi", "子进程退出前已 flush", 999);
+        assert!(store.flush(), "子进程退出前显式有界 flush 必须成功");
+        std::process::exit(0);
+    }
+
+    #[test]
+    fn subprocess_holding_arc_exits_after_bounded_flush_persists_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "recent_key_usage::tests::subprocess_arc_held_exit_flush_child_helper",
+                "--nocapture",
+            ])
+            .env("CRS_EXIT_FLUSH_CHILD_DIR", dir.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("子进程 flush 后退出超时（不得卡住超过有界等待）");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(status.success(), "子进程应正常 exit(0): {status}");
+        let reopened = RecentKeyUsageStore::for_data_dir(dir.path());
+        assert_eq!(
+            reopened.label_for(TID1, "kimi").as_deref(),
+            Some("子进程退出前已 flush"),
+            "后台 Arc 仍持有导致 Drop 未运行时，退出前 flush 也必须保证文件落盘可读"
         );
     }
 

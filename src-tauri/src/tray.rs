@@ -204,7 +204,11 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             }
             "restart" => crate::restart_server(app),
             "autostart" => toggle_autostart(app),
-            "quit" => app.exit(0),
+            "quit" => {
+                // 托盘退出先执行一次有界显式 flush，再交给 app.exit 的 Tauri 退出事件兜底。
+                let _ = crate::flush_recent_key_usage_for_exit(app);
+                app.exit(0)
+            }
             _ => {}
         })
         .build(app)?;

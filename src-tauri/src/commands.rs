@@ -210,6 +210,7 @@ pub async fn update_install(app: AppHandle) -> Result<(), String> {
     }
     helper.spawn().map_err(|error| error.to_string())?;
     state.update.mark_installing();
+    let _ = crate::flush_recent_key_usage_for_exit(&app);
     app.exit(0);
     Ok(())
 }

@@ -309,7 +309,7 @@ pub fn run() {
             tray::show_settings_window(app);
         }));
     }
-    builder
+    let app = builder
         .setup(|app| {
             // release 也写日志文件：开机启动这类问题只有在真实重启之后才能定位，
             // 没有日志就只剩「它没起来」这一个信息。这里不用 plugin 内建 LogDir
@@ -446,6 +446,62 @@ pub fn run() {
                 let _ = window.emit("panel-hidden", ());
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+    app.run(|app_handle, event| {
+        if run_event_flushes_recent_key_usage(&event) {
+            let _ = flush_recent_key_usage_for_exit(app_handle);
+        }
+    });
+}
+
+fn run_event_flushes_recent_key_usage(event: &tauri::RunEvent) -> bool {
+    matches!(
+        event,
+        tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+    )
+}
+
+pub(crate) fn flush_recent_key_usage_store(
+    store: &halcyon_core::recent_key_usage::RecentKeyUsageStore,
+) -> bool {
+    store.flush()
+}
+
+pub(crate) fn flush_recent_key_usage_for_exit(app_handle: &AppHandle) -> bool {
+    let state = app_handle.state::<ShimState>();
+    flush_recent_key_usage_store(state.recent_key_usage.as_ref())
+}
+
+#[cfg(test)]
+mod exit_flush_tests {
+    #[test]
+    fn exit_run_events_and_bounded_store_flush_helper() {
+        assert!(crate::run_event_flushes_recent_key_usage(
+            &tauri::RunEvent::Exit
+        ));
+        assert!(!crate::run_event_flushes_recent_key_usage(
+            &tauri::RunEvent::Ready
+        ));
+
+        let dir =
+            std::env::temp_dir().join(format!("cxs-exit-flush-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = std::sync::Arc::new(
+            halcyon_core::recent_key_usage::RecentKeyUsageStore::for_data_dir(&dir),
+        );
+        let _background_holder = store.clone();
+        let tid = "11111111-1111-4111-8111-111111111111";
+        store.record(tid, "kimi", "退出回调标签", 12345);
+        assert!(crate::flush_recent_key_usage_store(&store));
+        let check = halcyon_core::recent_key_usage::RecentKeyUsageStore::for_data_dir(&dir);
+        assert_eq!(
+            check.label_for(tid, "kimi").as_deref(),
+            Some("退出回调标签")
+        );
+        drop(check);
+        drop(store);
+        drop(_background_holder);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
