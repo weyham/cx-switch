@@ -149,3 +149,96 @@ export function applyBatchOutcomesToTasks(
   });
   return changed ? next : tasks;
 }
+
+/** D2 工作目录修复资格（不含排队状态；排队隔离由选择器统一排除）。 */
+export function isCwdRepairableTask(t: {
+  archived: boolean;
+  cwdExists: boolean | null;
+  source?: string | null;
+}): boolean {
+  return !t.archived && t.cwdExists === false && t.source !== "guardian_review";
+}
+
+/** 在可勾选作用域内切换单个或多个目标（单行与项目全选共用）。 */
+export function toggleTaskSelection(
+  prev: readonly string[],
+  ids: readonly string[],
+  scope: ReadonlySet<string>,
+): string[] {
+  const scoped = prev.filter((id) => scope.has(id));
+  const targets = [...new Set(ids.filter((id) => scope.has(id)))];
+  if (targets.length === 0) return [...prev];
+  const selected = new Set(scoped);
+  return targets.every((id) => selected.has(id))
+    ? scoped.filter((id) => !targets.includes(id))
+    : [...new Set([...scoped, ...targets])];
+}
+
+/** 统一「当前筛选行 + 勾选 + 深扫可修 + 排队」到各动作可用 ID、计数与资格布尔量（保持原有硬门禁口径）。 */
+export function deriveTaskSelection(
+  rows: readonly MergedTaskRow[],
+  selectedIds: readonly string[],
+  selectableIds: ReadonlySet<string>,
+  queuedIds: ReadonlySet<string>,
+) {
+  const visibleCheckableIds: string[] = [];
+  const visibleRepairableIds: string[] = [];
+  for (const row of rows) {
+    const isRepairable = !queuedIds.has(row.threadId) && selectableIds.has(row.threadId);
+    if (row.fromInventory || isRepairable) visibleCheckableIds.push(row.threadId);
+    if (isRepairable) visibleRepairableIds.push(row.threadId);
+  }
+
+  const visibleCheckableIdSet = new Set(visibleCheckableIds);
+  const effectiveSelectedSet = new Set(selectedIds.filter((id) => visibleCheckableIdSet.has(id)));
+  const visibleSelectedRepairIds = visibleRepairableIds.filter((id) => effectiveSelectedSet.has(id));
+
+  const manageSelectedIds: string[] = [];
+  const changeProviderSelectedIds: string[] = [];
+  const cwdRepairSelectedIds: string[] = [];
+  const imageSlimSelectedIds: string[] = [];
+  let anyCheckedCount = 0;
+  let selectedQueuedCount = 0;
+
+  for (const row of rows) {
+    const id = row.threadId;
+    if (!effectiveSelectedSet.has(id)) continue;
+    const isQueued = queuedIds.has(id);
+    anyCheckedCount += 1;
+    if (isQueued) selectedQueuedCount += 1;
+    if (!isQueued && !row.archived && row.oversizedImages > 0) imageSlimSelectedIds.push(id);
+    if (!row.fromInventory) continue;
+    manageSelectedIds.push(id);
+    if (isQueued) continue;
+    changeProviderSelectedIds.push(id);
+    const cwdEligible = isCwdRepairableTask({
+      archived: row.archived,
+      cwdExists: row.cwdExists,
+      source: row.inv?.source,
+    });
+    if (cwdEligible) cwdRepairSelectedIds.push(id);
+  }
+
+  return {
+    visibleCheckableIds,
+    visibleCheckableIdSet,
+    visibleCheckableKey: visibleCheckableIds.join("\n"),
+    effectiveSelectedSet,
+    visibleRepairableIds,
+    visibleSelectedRepairIds,
+    manageSelectedIds,
+    changeProviderSelectedIds,
+    cwdRepairSelectedIds,
+    cwdRepairEligible:
+      cwdRepairSelectedIds.length > 0 && cwdRepairSelectedIds.length === manageSelectedIds.length,
+    imageSlimSelectedIds,
+    imagePreviewEligible:
+      imageSlimSelectedIds.length === 1 && manageSelectedIds.length === 1,
+    anyCheckedCount,
+    selectedQueuedCount,
+    isAllVisuallyChecked:
+      visibleCheckableIds.length > 0 && anyCheckedCount === visibleCheckableIds.length,
+    isIndeterminate:
+      anyCheckedCount > 0 && anyCheckedCount < visibleCheckableIds.length,
+  };
+}

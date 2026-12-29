@@ -3614,3 +3614,71 @@ test('P2-3 翻页指纹漂移不覆盖基准且禁提交，重新预览后更新
     assert.deepEqual(enq[0], { threadId: 'task-img', sourceFingerprint: 'fp-new', overrides: [] });
     assert.equal(ctx.done.length, 1);
 });
+test('A deriveTaskSelection 统一动作资格：排队隔离、补充行、D2 与作用域外勾选边界', () => {
+    const { deriveTaskSelection } = loadTsModule(path.join(__dirname, 'taskMerge.ts'));
+    const row = (id, extra = {}) => ({
+        threadId: id, fromInventory: true, archived: false, cwdExists: true, oversizedImages: 0,
+        inv: { source: 'normal' }, ...extra,
+    });
+    const rows = [
+        row('inv-ok', { oversizedImages: 2 }),
+        row('inv-queued', { cwdExists: false, oversizedImages: 3 }),
+        row('supp-fix', { fromInventory: false, cwdExists: false, oversizedImages: 4 }),
+        row('supp-unfix', { fromInventory: false, cwdExists: false }),
+        row('cwd-ok', { cwdExists: false }),
+        row('cwd-arch', { cwdExists: false, archived: true }),
+        row('cwd-guardian', { cwdExists: false, inv: { source: 'guardian_review' } }),
+        row('healthy-unselected'),
+    ];
+    const selectableIds = new Set(['inv-ok', 'inv-queued', 'supp-fix']);
+    const queuedIds = new Set(['inv-queued', 'supp-unfix']);
+    const selectedIds = ['inv-ok', 'inv-queued', 'supp-fix', 'supp-unfix', 'cwd-ok', 'cwd-arch', 'cwd-guardian', 'outside-id'];
+
+    const s = deriveTaskSelection(rows, selectedIds, selectableIds, queuedIds);
+    assert.deepEqual(s.visibleCheckableIds, ['inv-ok', 'inv-queued', 'supp-fix', 'cwd-ok', 'cwd-arch', 'cwd-guardian', 'healthy-unselected']);
+    assert.equal(s.visibleCheckableIdSet.size, s.visibleCheckableIds.length);
+    assert.equal(s.visibleCheckableKey, s.visibleCheckableIds.join('\n'));
+    assert.deepEqual([...s.effectiveSelectedSet].sort(), [
+        'cwd-arch', 'cwd-guardian', 'cwd-ok', 'inv-ok', 'inv-queued', 'supp-fix',
+    ].sort(), 'supp-unfix 与 outside-id 不可勾选不进入 effectiveSelectedSet');
+
+    assert.deepEqual(s.visibleSelectedRepairIds, ['inv-ok', 'supp-fix']);
+    assert.equal(s.visibleRepairableIds.length, 2);
+    assert.equal(s.visibleSelectedRepairIds.length, 2);
+
+    assert.deepEqual(s.manageSelectedIds, ['inv-ok', 'inv-queued', 'cwd-ok', 'cwd-arch', 'cwd-guardian']);
+    assert.deepEqual(s.changeProviderSelectedIds, ['inv-ok', 'cwd-ok', 'cwd-arch', 'cwd-guardian'], '排队项不可更改提供商，归档管理项按原口径保留');
+    assert.deepEqual(s.cwdRepairSelectedIds, ['cwd-ok'], 'D2 仅非排队、非归档、非 guardian 且 cwdExists=false 的盘点任务');
+    assert.equal(s.cwdRepairEligible, false, '混入非 D2 选中任务时目录修复不可用');
+
+    assert.equal(s.imagePreviewEligible, false, '非单一图片目标时不允许批量入口');
+    assert.equal(s.selectedQueuedCount, 1);
+    assert.equal(s.anyCheckedCount, s.effectiveSelectedSet.size);
+    assert.equal(s.isAllVisuallyChecked, false);
+    assert.equal(s.isIndeterminate, true);
+
+    // 纯 D2 选择时 cwdRepairEligible=true
+    const onlyCwd = deriveTaskSelection(rows, ['cwd-ok'], new Set(), new Set());
+    assert.equal(onlyCwd.cwdRepairEligible, true);
+    assert.deepEqual(onlyCwd.cwdRepairSelectedIds, ['cwd-ok']);
+
+    // 单一图片任务选择时 imagePreviewEligible=true
+    const onlyImg = deriveTaskSelection(rows, ['inv-ok'], selectableIds, queuedIds);
+    assert.equal(onlyImg.imagePreviewEligible, true);
+
+    // 全部可勾选选中
+    const allIds = s.visibleCheckableIds;
+    const allSel = deriveTaskSelection(rows, allIds, selectableIds, queuedIds);
+    assert.equal(allSel.isAllVisuallyChecked, true);
+    assert.equal(allSel.isIndeterminate, false);
+});
+
+test('A toggleTaskSelection 单行与项目切换共用作用域并保持一致语义', () => {
+    const { toggleTaskSelection } = loadTsModule(path.join(__dirname, 'taskMerge.ts'));
+    const scope = new Set(['a', 'b', 'c']);
+    assert.deepEqual(toggleTaskSelection(['a', 'outside'], ['b'], scope), ['a', 'b']);
+    assert.deepEqual(toggleTaskSelection(['a', 'outside'], ['a'], scope), []);
+    assert.deepEqual(toggleTaskSelection(['b'], ['b', 'c', 'b'], scope), ['b', 'c']);
+    assert.deepEqual(toggleTaskSelection(['b', 'c'], ['b', 'c'], scope), []);
+    assert.deepEqual(toggleTaskSelection(['a', 'outside'], ['outside'], scope), ['a', 'outside'], '目标均不可勾选时不改动');
+});

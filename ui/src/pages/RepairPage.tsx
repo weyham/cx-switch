@@ -29,7 +29,7 @@ import {
 } from "../types";
 import { shortThreadId } from "./RepairLogPage";
 import { taskSeverity } from "../repairSeverity";
-import { mergeInventoryAndDiag, type MergedTaskRow } from "../taskMerge";
+import { deriveTaskSelection, isCwdRepairableTask, mergeInventoryAndDiag, toggleTaskSelection, type MergedTaskRow } from "../taskMerge";
 
 function formatMb(bytes: number): string {
   if (bytes <= 0) return "0 MB";
@@ -570,7 +570,6 @@ export default function RepairPage({
   const codexRunning = autoQueue?.codex_running ?? false;
   const queueItems = autoQueue?.queue?.items ?? [];
   const queuedIds = new Set(queueItems.filter((i) => i.status === "pending").map((i) => i.threadId));
-  const pendingCount = queuedIds.size;
 
   // ---------- 统一任务中心状态 ----------
   const [viewTab, setViewTab] = useState<TaskViewTab>("active");
@@ -830,12 +829,24 @@ export default function RepairPage({
     (r) => timestampToMs(r.updatedAt),
   ).map((bucket) => ({ project: bucket.name, rows: bucket.rows }));
 
-  const visibleCheckableIds = filteredRows
-    .filter((r) => r.fromInventory || (!queuedIds.has(r.threadId) && selectableIds.has(r.threadId)))
-    .map((r) => r.threadId);
-  const visibleCheckableIdSet = new Set(visibleCheckableIds);
-  const visibleCheckableKey = visibleCheckableIds.join("\n");
-  const effectiveSelectedSet = new Set(selectedIds.filter((id) => visibleCheckableIdSet.has(id)));
+  const {
+    visibleCheckableIds,
+    visibleCheckableIdSet,
+    visibleCheckableKey,
+    effectiveSelectedSet,
+    visibleRepairableIds,
+    visibleSelectedRepairIds,
+    manageSelectedIds,
+    changeProviderSelectedIds,
+    cwdRepairSelectedIds,
+    cwdRepairEligible,
+    imageSlimSelectedIds,
+    imagePreviewEligible,
+    anyCheckedCount,
+    selectedQueuedCount,
+    isAllVisuallyChecked,
+    isIndeterminate,
+  } = deriveTaskSelection(filteredRows, selectedIds, selectableIds, queuedIds);
 
   useEffect(() => {
     setSelectedIds((prev) => {
@@ -845,91 +856,33 @@ export default function RepairPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visibleCheckableKey]);
 
-  const isRowChecked = (r: UnifiedListRow) => effectiveSelectedSet.has(r.threadId);
-
-  const toggleRow = (r: UnifiedListRow) => {
-    if (!visibleCheckableIdSet.has(r.threadId)) return;
-    setSelectedIds((prev) => {
-      const scoped = prev.filter((id) => visibleCheckableIdSet.has(id));
-      return scoped.includes(r.threadId)
-        ? scoped.filter((x) => x !== r.threadId)
-        : [...scoped, r.threadId];
-    });
-  };
-
-  const toggleGroup = (rows: UnifiedListRow[]) => {
-    const checkableInGroup = rows
-      .filter((r) => visibleCheckableIdSet.has(r.threadId))
-      .map((r) => r.threadId);
-    if (checkableInGroup.length === 0) return;
-    const allCheckedInGroup = checkableInGroup.every((id) => effectiveSelectedSet.has(id));
-    setSelectedIds((prev) => {
-      const scoped = prev.filter((id) => visibleCheckableIdSet.has(id));
-      return allCheckedInGroup
-        ? scoped.filter((id) => !checkableInGroup.includes(id))
-        : [...new Set([...scoped, ...checkableInGroup])];
-    });
-  };
-
-  const visibleRepairableIds = filteredRows
-    .filter((r) => !queuedIds.has(r.threadId) && selectableIds.has(r.threadId))
-    .map((r) => r.threadId);
-  const visibleSelectedRepairIds = visibleRepairableIds.filter((id) => effectiveSelectedSet.has(id));
-  const manageSelectedIds = filteredRows
-    .filter((r) => r.fromInventory && effectiveSelectedSet.has(r.threadId))
-    .map((r) => r.threadId);
-  const changeProviderSelectedIds = manageSelectedIds.filter((id) => !queuedIds.has(id));
-  const isCwdRepairableRow = (row: UnifiedListRow) =>
-    row.fromInventory && !row.archived && row.cwdExists === false && row.inv?.source !== "guardian_review";
-  const cwdRepairSelectedIds = manageSelectedIds.filter((id) => {
-    if (queuedIds.has(id)) return false;
-    const row = filteredRows.find((r) => r.threadId === id);
-    return row ? isCwdRepairableRow(row) : false;
-  });
-  const cwdRepairEligible =
-    cwdRepairSelectedIds.length > 0 && cwdRepairSelectedIds.length === manageSelectedIds.length;
-  const imagePreviewTask = imagePreviewId
-    ? ((inventory ?? []).find((t) => t.threadId === imagePreviewId) ?? null)
-    : null;
-  const imageSlimSelectedIds = filteredRows
-    .filter(
-      (r) =>
-        !r.archived &&
-        !queuedIds.has(r.threadId) &&
-        r.oversizedImages > 0 &&
-        effectiveSelectedSet.has(r.threadId),
-    )
-    .map((r) => r.threadId);
-  const anyCheckedCount = visibleCheckableIds.filter((id) => effectiveSelectedSet.has(id)).length;
-  const selectedQueuedCount = visibleCheckableIds.filter(
-    (id) => effectiveSelectedSet.has(id) && queuedIds.has(id),
-  ).length;
-  const visibleSelectableCount = visibleRepairableIds.length;
-  const visibleSelectedRepairCount = visibleSelectedRepairIds.length;
-  const isAllVisuallyChecked =
-    visibleCheckableIds.length > 0 && anyCheckedCount === visibleCheckableIds.length;
-  const isIndeterminate = anyCheckedCount > 0 && anyCheckedCount < visibleCheckableIds.length;
-
   useEffect(() => {
     if (selectAllRef.current) {
       selectAllRef.current.indeterminate = isIndeterminate;
     }
   }, [isIndeterminate]);
 
+  const isRowChecked = (r: UnifiedListRow) => effectiveSelectedSet.has(r.threadId);
+  const toggleRow = (r: UnifiedListRow) =>
+    setSelectedIds((prev) => toggleTaskSelection(prev, [r.threadId], visibleCheckableIdSet));
+  const toggleGroup = (rows: UnifiedListRow[]) =>
+    setSelectedIds((prev) =>
+      toggleTaskSelection(prev, rows.map((r) => r.threadId), visibleCheckableIdSet),
+    );
+
+  const imagePreviewTask = (inventory ?? []).find((t) => t.threadId === imagePreviewId) ?? null;
   const deleteTargets = (inventory ?? []).filter((t) => deleteTargetIds?.includes(t.threadId));
   const deleteQueuedCount = deleteTargets.filter((t) => queuedIds.has(t.threadId)).length;
-  const cwdRepairTargets = (inventory ?? []).filter(
-    (t) => cwdRepairIds?.includes(t.threadId) && t.cwdExists === false && !t.archived && t.source !== "guardian_review",
-  );
+  const cwdRepairTargets = (inventory ?? []).filter((t) => cwdRepairIds?.includes(t.threadId) && isCwdRepairableTask(t));
   const changeProviderTargets = (inventory ?? []).filter((t) => changeProviderIds?.includes(t.threadId));
   const previewing = preview === "loading";
   const codexDisabledTitle = codexRunning ? "Codex 运行中，请先完全退出 Codex" : undefined;
   const archiveMode = viewTab === "archived" ? "unarchive" : "archive";
   const archiveLabel = archiveMode === "unarchive" ? "取消归档" : "归档";
   const repairDisabledTitle =
-    visibleSelectableCount === 0
+    visibleRepairableIds.length === 0
       ? "请先运行深度诊断并勾选可修复项"
-      : visibleSelectedRepairCount === 0
+      : visibleSelectedRepairIds.length === 0
         ? "请先勾选可修复任务"
         : undefined;
   const mgmtDisabledTitle = codexDisabledTitle ?? (manageSelectedIds.length === 0 ? "请先勾选任务" : undefined);
@@ -950,7 +903,7 @@ export default function RepairPage({
             className="secondary-subtle"
             onClick={() => setShowQueuePanel((v) => !v)}
           >
-            队列 ({pendingCount})
+            队列 ({queuedIds.size})
           </button>
           <button
             className="secondary-subtle"
@@ -1168,7 +1121,7 @@ export default function RepairPage({
                   ? `已选 ${anyCheckedCount} / ${visibleCheckableIds.length}`
                   : `全选 (${visibleCheckableIds.length})`}
                 {selectedQueuedCount > 0 ? ` · 其中排队 ${selectedQueuedCount}` : ""}
-                {visibleSelectableCount > 0 ? ` · 可独立修复 ${visibleSelectableCount}` : ""}
+                {visibleRepairableIds.length > 0 ? ` · 可独立修复 ${visibleRepairableIds.length}` : ""}
               </span>
             </label>
             <div className="tc-batch-actions">
@@ -1189,8 +1142,8 @@ export default function RepairPage({
                 更改提供商 ({changeProviderSelectedIds.length})
               </button>
               <button
-                className={visibleSelectedRepairCount > 0 ? "primary" : "secondary-subtle"}
-                disabled={repairUnavailable || visibleSelectedRepairCount === 0}
+                className={visibleSelectedRepairIds.length > 0 ? "primary" : "secondary-subtle"}
+                disabled={repairUnavailable || visibleSelectedRepairIds.length === 0}
                 title={repairDisabledTitle}
                 onClick={async () => {
                   const ids = [...visibleSelectedRepairIds];
@@ -1201,19 +1154,19 @@ export default function RepairPage({
                 }}
               >
                 {codexRunning
-                  ? `排队修复所选 (${visibleSelectedRepairCount})`
-                  : `修复所选 (${visibleSelectedRepairCount})`}
+                  ? `排队修复所选 (${visibleSelectedRepairIds.length})`
+                  : `修复所选 (${visibleSelectedRepairIds.length})`}
               </button>
               <button
-                disabled={imageSlimSelectedIds.length !== 1 || manageSelectedIds.length !== 1}
+                disabled={!imagePreviewEligible}
                 title={
-                  imageSlimSelectedIds.length === 1 && manageSelectedIds.length === 1
+                  imagePreviewEligible
                     ? "预览并逐张选择要瘦身的图片（仅入队不立即执行）"
                     : "图片瘦身需逐任务预览，请每次只选择 1 个任务"
                 }
                 aria-haspopup="dialog"
                 onClick={() => {
-                  if (imageSlimSelectedIds.length !== 1 || manageSelectedIds.length !== 1) return;
+                  if (!imagePreviewEligible) return;
                   setImagePreviewId(imageSlimSelectedIds[0]);
                 }}
               >
@@ -1278,8 +1231,7 @@ export default function RepairPage({
                   renderRow={(r) => {
                     const queued = queuedIds.has(r.threadId);
                     const severity = taskSeverity(r);
-                    const canCheck = visibleCheckableIdSet.has(r.threadId);
-                    const checkboxDisabled = busy || !canCheck;
+                    const checkboxDisabled = busy || !visibleCheckableIdSet.has(r.threadId);
                     return (
                       <div
                         className={severity ? `tc-row tc-row-${severity}` : "tc-row"}
