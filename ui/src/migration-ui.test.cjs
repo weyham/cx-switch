@@ -4202,3 +4202,67 @@ test('A 920 与 800 默认宽度验收契约：默认侧栏 400/360、正文 520
     assert.ok(containerBlock.includes('"detail reset"'), '自适应用量网格包含 detail reset 区域');
     assert.match(containerBlock, /grid-template-columns:\s*minmax\(0, 1fr\) auto/);
 });
+test('A 偏好边界：1280拖480缩窗500锁死时按键或无效拖拽不覆盖480偏好，变宽恢复480，双击单独回400', async () => {
+    resetAppHarness();
+    const w = withSidebarWindow(1280);
+    try {
+        render();
+        await tick();
+        const target = { setPointerCapture() {}, releasePointerCapture() {} };
+        const ev = (over = {}) => ({ preventDefault() {}, ...over });
+        const nowW = () => sepEl().props['aria-valuenow'];
+
+        // 1280 下拖到 480
+        sepEl().props.onPointerDown(ev({ pointerId: 31, clientX: 100, button: 0, currentTarget: target }));
+        sepEl().props.onPointerMove(ev({ pointerId: 31, clientX: 100 + 200 }));
+        sepEl().props.onPointerUp(ev({ pointerId: 31, currentTarget: target }));
+        render();
+        assert.equal(nowW(), 480);
+        assert.equal(w.store['halcyon.sidebarWidth'], '480');
+
+        // 缩到 500：被动 cap 225（min=now=max=225），偏好与 localStorage 仍为 480
+        w.win.innerWidth = 500;
+        w.fireResize();
+        await tick();
+        assert.deepEqual([sepEl().props['aria-valuemin'], nowW(), sepEl().props['aria-valuemax']], [225, 225, 225]);
+        assert.equal(w.store['halcyon.sidebarWidth'], '480');
+
+        // 锁死区间按右/左与无效拖拽：宽度未变，绝不可写回 localStorage 或覆盖偏好
+        const writesBefore = w.writes.length;
+        sepEl().props.onKeyDown(ev({ key: 'ArrowRight' }));
+        render();
+        sepEl().props.onKeyDown(ev({ key: 'ArrowLeft' }));
+        render();
+        assert.equal(w.writes.length, writesBefore, '锁死区间键盘无效操作不得写 localStorage');
+        assert.equal(w.store['halcyon.sidebarWidth'], '480');
+
+        sepEl().props.onPointerDown(ev({ pointerId: 32, clientX: 100, button: 0, currentTarget: target }));
+        sepEl().props.onPointerMove(ev({ pointerId: 32, clientX: 110 })); // 拖出但仍被钳到 225 == 当前宽
+        sepEl().props.onPointerMove(ev({ pointerId: 32, clientX: 100 })); // 回到原起点也无变化
+        sepEl().props.onPointerUp(ev({ pointerId: 32, currentTarget: target }));
+        render();
+        assert.equal(w.writes.length, writesBefore, '宽度未变化的拖拽移动不得覆盖偏好');
+        assert.equal(w.store['halcyon.sidebarWidth'], '480');
+
+        // 变宽后恢复 480
+        w.win.innerWidth = 1280;
+        w.fireResize();
+        await tick();
+        assert.equal(nowW(), 480, '原 480 偏好未丢失，变宽恢复 480');
+        assert.equal(w.store['halcyon.sidebarWidth'], '480');
+
+        // 双击单独处理：即使在窄窗锁死 225，双击仍显式复位并持久化偏好 400
+        w.win.innerWidth = 500;
+        w.fireResize();
+        await tick();
+        sepEl().props.onDoubleClick(ev({}));
+        await tick();
+        assert.equal(w.store['halcyon.sidebarWidth'], '400');
+        w.win.innerWidth = 1280;
+        w.fireResize();
+        await tick();
+        assert.equal(nowW(), 400, '双击后变宽恢复复位值 400');
+    } finally {
+        w.restore();
+    }
+});

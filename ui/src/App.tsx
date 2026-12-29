@@ -101,6 +101,7 @@ export default function App() {
 
   const applyExplicitSidebarWidth = (raw: number) => {
     const next = clampExplicitWidth(raw, viewportWidth);
+    if (next === sidebar.width) return;
     setSidebarPref(next);
     if (typeof window !== "undefined") {
       try {
