@@ -37,6 +37,8 @@ pub struct AutoRepair {
     data_dir: PathBuf,
     pub queue: AutoRepairQueue,
     halcyon_models: Option<std::collections::HashSet<String>>,
+    live_halcyon_models_provider:
+        Option<std::sync::Arc<dyn Fn() -> Option<std::collections::HashSet<String>> + Send + Sync>>,
 }
 
 fn warn_provider_model_mismatch(provider: &str, model: &str) {

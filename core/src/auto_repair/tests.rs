@@ -2393,6 +2393,168 @@ fn p1a_non_explicit_custom_and_empty_catalog_fail_closed_with_positive_control()
     );
 }
 
+fn fixture_db_model_for_tid(f: &ModelProviderFixture, tid: &str) -> (String, String) {
+    let db = rusqlite::Connection::open(f.home.join("state_5.sqlite")).unwrap();
+    db.query_row(
+        "SELECT model_provider, model FROM threads WHERE id = ?1",
+        [tid],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap()
+}
+
+#[test]
+fn p1b_live_routes_source_rechecked_between_items_and_before_write() {
+    let _serial = crate::MIGRATION_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    // 1) 项间 live 路由移除：第 1 项成功后路由中删掉目标模型，第 2 项不得再写。
+    let f = setup_model_provider_fixture("openai", "gpt-5", &["gpt-5"], "halcyon", "hcy-old-1");
+    let t2 = add_s5_model_task(&f.home, &f.work, "halcyon", "hcy-old-2");
+    let live_cell = std::sync::Arc::new(std::sync::Mutex::new(
+        ["hcy-live/a".to_string()]
+            .into_iter()
+            .collect::<HashSet<_>>(),
+    ));
+    let mut ar = AutoRepair::load(&f.data_dir);
+    // 静态快照故意保留旧值，验证执行不依赖批次初静态快照。
+    ar.set_halcyon_models(live_cell.lock().unwrap().clone());
+    let cell_for_provider = live_cell.clone();
+    ar.set_live_halcyon_models_provider(move || cell_for_provider.lock().ok().map(|s| s.clone()));
+    ar.queue.target_provider = "halcyon".to_string();
+    ar.queue.target_model = "hcy-live/a".to_string();
+    queue_model_item(&mut ar, &f.tid, None);
+    queue_model_item(&mut ar, &t2, None);
+
+    let mut removed_once = false;
+    let summary = ar.execute_with_probe_summary(
+        None,
+        &f.work,
+        &f.home,
+        &mut |settled, _, _, _, _| {
+            if settled == 1 && !removed_once {
+                live_cell
+                    .lock()
+                    .unwrap()
+                    .insert("hcy-live/other".to_string());
+                live_cell.lock().unwrap().remove("hcy-live/a");
+                removed_once = true;
+            }
+        },
+        |_| false,
+    );
+    assert!(!summary.paused, "不应中止: {summary:?}");
+    assert_eq!(summary.done, 1, "仅第 1 项应完成: {summary:?}");
+    assert_eq!(
+        summary.skipped, 1,
+        "第 2 项目标已不在 live 路由必须跳过: {summary:?}"
+    );
+    assert_eq!(summary.failed, 0);
+    assert_eq!(
+        fixture_db_model_for_tid(&f, &t2),
+        ("halcyon".to_string(), "hcy-old-2".to_string())
+    );
+
+    // 2) 同一项内写前 guard 复核：初始检查仍包含目标，到写前 guard 时 live 路由已移除 → 仍不得写入。
+    let f3 =
+        setup_model_provider_fixture("openai", "gpt-5", &["gpt-5"], "halcyon", "hcy-before-guard");
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut ar3 = AutoRepair::load(&f3.data_dir);
+    ar3.set_halcyon_models(["hcy-live/g".to_string()].into_iter().collect());
+    let calls_for_provider = calls.clone();
+    ar3.set_live_halcyon_models_provider(move || {
+        let n = calls_for_provider.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n == 0 {
+            Some(["hcy-live/g".to_string()].into_iter().collect())
+        } else {
+            Some(HashSet::new())
+        }
+    });
+    ar3.queue.target_provider = "halcyon".to_string();
+    ar3.queue.target_model = "hcy-live/g".to_string();
+    queue_model_item(&mut ar3, &f3.tid, None);
+    let summary3 =
+        ar3.execute_with_probe_summary(None, &f3.work, &f3.home, &mut |_, _, _, _, _| {}, |_| {
+            false
+        });
+    assert_eq!(
+        summary3.done, 0,
+        "写前 guard 发现 live 路由移除必须拦截: {summary3:?}"
+    );
+    assert_eq!(summary3.skipped, 1, "应跳过未切换: {summary3:?}");
+    assert_eq!(
+        fixture_db_model(&f3),
+        ("halcyon".to_string(), "hcy-before-guard".to_string())
+    );
+    assert!(
+        calls.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "写前 guard 必须再次调用动态来源"
+    );
+}
+
+#[test]
+fn p1b_catalog_removed_between_items_blocks_remaining_target() {
+    let _serial = crate::MIGRATION_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let f = setup_model_provider_fixture(
+        "openai",
+        "gpt-5",
+        &["gpt-5", "gpt-6"],
+        "openai",
+        "gpt-old-1",
+    );
+    let t2 = add_s5_model_task(&f.home, &f.work, "openai", "gpt-old-2");
+    std::fs::write(
+        f.home.join("models_cache.json"),
+        r#"{"models":[{"slug":"gpt-5"},{"slug":"gpt-6"}]}"#,
+    )
+    .unwrap();
+    let mut ar = AutoRepair::load(&f.data_dir);
+    ar.queue.target_provider = "openai".to_string();
+    ar.queue.target_model = "gpt-5".to_string();
+    queue_model_item(&mut ar, &f.tid, None);
+    queue_model_item(&mut ar, &t2, None);
+
+    let mut mutated = false;
+    let summary = ar.execute_with_probe_summary(
+        None,
+        &f.work,
+        &f.home,
+        &mut |settled, _, _, _, _| {
+            if settled == 1 && !mutated {
+                std::fs::write(
+                    f.home.join("catalog.json"),
+                    r#"{"models":[{"slug":"gpt-6"}]}"#,
+                )
+                .unwrap();
+                std::fs::write(
+                    f.home.join("models_cache.json"),
+                    r#"{"models":[{"slug":"gpt-6"}]}"#,
+                )
+                .unwrap();
+                let cfg = std::fs::read_to_string(f.home.join("config.toml"))
+                    .unwrap()
+                    .replace("model = \"gpt-5\"", "model = \"gpt-6\"");
+                std::fs::write(f.home.join("config.toml"), cfg).unwrap();
+                mutated = true;
+            }
+        },
+        |_| false,
+    );
+    assert_eq!(summary.done, 1, "第 1 项在目录移除前完成: {summary:?}");
+    assert_eq!(
+        summary.skipped, 1,
+        "目录移除 gpt-5 后第 2 项必须跳过: {summary:?}"
+    );
+    assert_eq!(summary.failed, 0);
+    assert_eq!(
+        fixture_db_model_for_tid(&f, &t2),
+        ("openai".to_string(), "gpt-old-2".to_string())
+    );
+}
+
 #[test]
 fn s2_non_explicit_model_repair_rejects_model_only_in_cache_not_provider_catalog() {
     let _serial = crate::MIGRATION_TEST_MUTEX

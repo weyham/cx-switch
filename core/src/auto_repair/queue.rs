@@ -202,6 +202,7 @@ impl AutoRepair {
             data_dir: data_dir.to_path_buf(),
             queue,
             halcyon_models: None,
+            live_halcyon_models_provider: None,
         };
         if dropped {
             ar.save();
@@ -212,6 +213,14 @@ impl AutoRepair {
     /// 注入当前启用的 Halcyon 聚合模型 ID（来自代理当前启用路由），供同提供商非显式模型修复校验目标。
     pub fn set_halcyon_models(&mut self, models: std::collections::HashSet<String>) {
         self.halcyon_models = Some(models);
+    }
+
+    /// 注入动态 live Halcyon 聚合模型来源：每次执行复核实时调用，覆盖批次中途路由变化。
+    pub fn set_live_halcyon_models_provider<F>(&mut self, provider: F)
+    where
+        F: Fn() -> Option<std::collections::HashSet<String>> + Send + Sync + 'static,
+    {
+        self.live_halcyon_models_provider = Some(std::sync::Arc::new(provider));
     }
 
     pub fn save(&self) {

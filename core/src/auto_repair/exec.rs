@@ -323,6 +323,21 @@ pub(super) fn resolve_effective_model_target(
 }
 
 /// 显式迁移 guard 配置一致性：起始指纹必须存在（进入时已可读）且当前内容哈希完全一致。
+fn resolve_halcyon_models_now(
+    provider: &Option<
+        std::sync::Arc<dyn Fn() -> Option<std::collections::HashSet<String>> + Send + Sync>,
+    >,
+    fallback: &Option<std::collections::HashSet<String>>,
+) -> Option<std::collections::HashSet<String>> {
+    if let Some(p) = provider.as_ref() {
+        if let Ok(set) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p())) {
+            if set.is_some() {
+                return set;
+            }
+        }
+    }
+    fallback.clone()
+}
 pub(super) fn config_content_unchanged(path: &Path, initial: Option<[u8; 32]>) -> bool {
     initial
         .zip(crate::config::bounded_file_sha256(
@@ -688,6 +703,8 @@ impl AutoRepair {
         let mut snapshot_attempted = false;
         self.queue.items.sort_by_key(|i| !i.kinds.migration);
         let model_info_cache = crate::rewrite::ModelInfoCache::new(codex_home.to_path_buf());
+        let live_halcyon_provider = self.live_halcyon_models_provider.clone();
+        let fallback_halcyon_models = self.halcyon_models.clone();
         // 同 provider 模型修复复用 app-server：仅 provider 变化或进入非纯模型分支时释放重建。
         let mut model_client: Option<AppServerClient> = None;
         let mut model_client_tag: Option<String> = None;
@@ -975,11 +992,15 @@ impl AutoRepair {
                                     available_models: [target.clone()].into_iter().collect(),
                                 })
                             } else {
+                                let halcyon_now = resolve_halcyon_models_now(
+                                    &live_halcyon_provider,
+                                    &fallback_halcyon_models,
+                                );
                                 let available =
                                     crate::model_repair::task_provider_models_for_execution(
                                         codex_home,
                                         &tp,
-                                        self.halcyon_models.as_ref(),
+                                        halcyon_now.as_ref(),
                                     );
                                 if available.contains(target.trim()) {
                                     Some(ModelInfo {
@@ -1001,11 +1022,15 @@ impl AutoRepair {
                 };
                 if let Some(target_info) = target_info_opt {
                     let task_provider = target_info.default_provider.clone();
+                    let live_for_guard = live_halcyon_provider.clone();
+                    let fallback_for_guard = fallback_halcyon_models.clone();
                     let target_still_allowed = || {
+                        let halcyon_now =
+                            resolve_halcyon_models_now(&live_for_guard, &fallback_for_guard);
                         let available = crate::model_repair::task_provider_models_for_execution(
                             codex_home,
                             &task_provider,
-                            self.halcyon_models.as_ref(),
+                            halcyon_now.as_ref(),
                         );
                         crate::config::is_provider_model_compatible(&task_provider, &target)
                             && (is_explicit || available.contains(target.trim()))

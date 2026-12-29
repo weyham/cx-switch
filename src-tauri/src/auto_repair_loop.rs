@@ -145,6 +145,17 @@ pub fn try_execute(app: &AppHandle) -> Option<(auto_repair::RepairCounts, crate:
                 .collect(),
         );
     }
+    // 批次执行期间配置保存导致路由变化时，每次复核直接读取最新启用路由，而非只用批次初快照。
+    let app_for_live_routes = app.clone();
+    worker.set_live_halcyon_models_provider(move || {
+        let st = app_for_live_routes.state::<ShimState>();
+        let routes = st.routes.lock().ok()?;
+        Some(
+            halcyon_core::config::enabled_aggregated_model_ids(&routes)
+                .into_iter()
+                .collect(),
+        )
+    });
     {
         let total = worker.queue.ready_count(now_ms());
         *state.auto_repair_progress.lock().unwrap() = Some(crate::RepairProgress {
