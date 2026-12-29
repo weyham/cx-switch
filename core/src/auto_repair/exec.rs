@@ -1,7 +1,7 @@
 //! 离线修复执行引擎：Codex 进程守卫、图片瘦身/根目录/模型/迁移执行、快路径与 app-server resume、批处理摘要。
 
 use super::history::RepairRecord;
-use super::queue::{AutoRepairQueue, QueueItem, QueueStatus};
+use super::queue::{AutoRepairQueue, QueueItem, QueueStatus, RepairKinds};
 use super::{clean_path_string, warn_provider_model_mismatch, AutoRepair};
 use crate::appserver::AppServerClient;
 use crate::rewrite::ModelInfo;
@@ -36,6 +36,8 @@ pub struct BatchRepairEntry {
     pub thread_id: String,
     pub title: Option<String>,
     pub project: Option<String>,
+    /// 本实际结算项的修复类型（供 UI 按事件精确清理，兼容旧字段不改动 outcome）。
+    pub kinds: RepairKinds,
     pub outcome: RepairOutcome,
     pub details: Vec<String>,
 }
@@ -1223,6 +1225,7 @@ impl AutoRepair {
                 thread_id: thread_id.clone(),
                 title: display_title,
                 project: display_project,
+                kinds: self.queue.items[i].kinds,
                 outcome,
                 details: batch_details,
             });

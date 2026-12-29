@@ -2265,6 +2265,77 @@ fn s3_perf_execute_batch_current_ownership_avoids_full_inventory_scan_file() {
 }
 
 #[test]
+fn h_batch_repair_entry_serializes_actual_settled_item_kinds_camel_case() {
+    let _serial = crate::MIGRATION_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let f = setup_model_provider_fixture(
+        "openai",
+        "gpt-5",
+        &["hcy-kimi/k3.2-flash", "gpt-5"],
+        "halcyon",
+        "hcy-kimi2/k3.2-flash",
+    );
+    let t2 = add_s5_model_task(&f.home, &f.work, "halcyon", "hcy-kimi2/k3.2-flash");
+    let k1 = RepairKinds {
+        model: true,
+        migration: false,
+        cwd: false,
+        roots: false,
+        lineage: false,
+        images: false,
+    };
+    let k2 = RepairKinds {
+        model: false,
+        migration: false,
+        cwd: false,
+        roots: true,
+        lineage: true,
+        images: false,
+    };
+    let mut ar = AutoRepair::load(&f.data_dir);
+    ar.queue.target_provider = "halcyon".to_string();
+    ar.queue.target_model = "hcy-kimi/k3.2-flash".to_string();
+    queue_model_item(&mut ar, &f.tid, Some(("halcyon", "hcy-kimi/k3.2-flash")));
+    ar.queue.items.last_mut().unwrap().kinds = k1;
+    queue_model_item(&mut ar, &t2, None);
+    ar.queue.items.last_mut().unwrap().kinds = k2;
+
+    let summary =
+        ar.execute_with_probe_summary(None, &f.work, &f.home, &mut |_, _, _, _, _| {}, |_| false);
+    assert_eq!(
+        summary.items.len(),
+        2,
+        "两个实际结算项都应有记录: {summary:?}"
+    );
+    let v = serde_json::to_value(&summary).unwrap();
+    let arr = v["items"].as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    for (tid, expected_kinds) in [(f.tid.as_str(), k1), (t2.as_str(), k2)] {
+        let entry = arr
+            .iter()
+            .find(|e| e["threadId"] == tid)
+            .expect("summary.items 必须按实际结算项保留 threadId");
+        assert!(entry["outcome"].is_string(), "outcome 仍为原有字符串契约");
+        assert!(entry["details"].is_array(), "details 字段保持不变");
+        let ks = &entry["kinds"];
+        assert!(ks.is_object(), "每个结算项必须携带自身 kinds 对象: {entry}");
+        for key in ["model", "migration", "cwd", "roots", "lineage", "images"] {
+            assert!(
+                ks[key].is_boolean(),
+                "kinds.{key} 应为 camelCase 布尔字段: {ks}"
+            );
+        }
+        assert_eq!(ks["model"], expected_kinds.model);
+        assert_eq!(ks["migration"], expected_kinds.migration);
+        assert_eq!(ks["cwd"], expected_kinds.cwd);
+        assert_eq!(ks["roots"], expected_kinds.roots);
+        assert_eq!(ks["lineage"], expected_kinds.lineage);
+        assert_eq!(ks["images"], expected_kinds.images);
+    }
+}
+
+#[test]
 fn p1a_non_explicit_openai_target_from_custom_default_is_skipped() {
     let _serial = crate::MIGRATION_TEST_MUTEX
         .lock()

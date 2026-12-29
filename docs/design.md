@@ -664,6 +664,7 @@ apply 三个入口都是 async，不阻塞 UI 线程。
   `repair-history.jsonl`，随后从队列移除；加载时自动清理非 Pending 条目。
   因此「队列」= 待办清单，「记录」= 结果台账，两处职责不重叠。
 - **取消 = 从队列移除**（「本轮跳过」）。不再保留 Cancelled 状态。
+- **批次结算事件携带实际 `kinds`**：批处理结果 `items[]`（`BatchRepairEntry`）在结算时逐项写入当前结算项的 `kinds`（`{ model, migration, cwd, roots, lineage, images }` 布尔集合，camelCase JSON），原有 `threadId`/`title`/`project`/`outcome`/`details` 字段与 `outcome` 取值不变；同一 `threadId` 多个实际结算项逐条各自携带，不按 tid 去重覆盖。
 - **同一线程只有一行**：模型再次变化时，Failed/Done 的条目原地复活为待执行，
   而不是追加新行（否则队列卡会出现「已完成/失败」残留行 + 新待执行行并存）。
 - 「修复记录」页支持搜索、单条删除、清空；删除按「最新在前」的展示下标定位，
