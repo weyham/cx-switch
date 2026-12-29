@@ -6,10 +6,38 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use halcyon_core::model_repair::{scan_model_mismatches, thread_provider_mismatch};
+use halcyon_core::model_repair::thread_provider_mismatch;
 use halcyon_core::rewrite::ModelInfo;
+use halcyon_core::task_center::{list_tasks, TaskFilter, TaskSummary};
+use halcyon_core::unified_scan::{scan_all_with_options, UnifiedTask};
 use serde_json::{json, Value};
 use tempfile::TempDir;
+
+fn home_of(sessions_root: &Path) -> &Path {
+    if sessions_root.file_name().is_some_and(|n| n == "sessions") {
+        sessions_root.parent().unwrap_or(sessions_root)
+    } else {
+        sessions_root
+    }
+}
+
+/// 当前生产统一扫描接口：返回需要离线处理（模型 / 目录 / 血缘）的问题项。
+fn unified(sessions_root: &Path, info: &ModelInfo) -> Vec<UnifiedTask> {
+    scan_all_with_options(home_of(sessions_root), sessions_root, info, false)
+}
+
+/// 当前生产任务盘点接口：包含 provider 诊断与解析后的当前模型。
+fn summaries(sessions_root: &Path, info: &ModelInfo) -> Vec<TaskSummary> {
+    list_tasks(home_of(sessions_root), Some(info), &TaskFilter::default())
+}
+
+/// 盘点中带模型或提供商问题的任务集合（替代旧测试壳的过滤口径）。
+fn problem_summaries(sessions_root: &Path, info: &ModelInfo) -> Vec<TaskSummary> {
+    summaries(sessions_root, info)
+        .into_iter()
+        .filter(|t| t.model_mismatch.is_some() || t.provider_mismatch.is_some())
+        .collect()
+}
 
 fn model_info() -> ModelInfo {
     ModelInfo {
@@ -20,11 +48,7 @@ fn model_info() -> ModelInfo {
 }
 
 fn ensure_custom_registered(dir: &Path) {
-    let home = if dir.file_name().is_some_and(|n| n == "sessions") {
-        dir.parent().unwrap_or(dir)
-    } else {
-        dir
-    };
+    let home = codex_home_for_fixture(dir);
     let cfg = home.join("config.toml");
     if !cfg.exists() {
         std::fs::write(
@@ -33,6 +57,16 @@ fn ensure_custom_registered(dir: &Path) {
         )
         .unwrap();
     }
+}
+
+/// 分片可能位于 `home/sessions/.tmp*` 子目录，向上找到最近的 `sessions` 父目录作为 `codex_home`。
+fn codex_home_for_fixture(dir: &Path) -> &Path {
+    for anc in dir.ancestors() {
+        if anc.file_name().is_some_and(|n| n == "sessions") {
+            return anc.parent().unwrap_or(anc);
+        }
+    }
+    dir
 }
 
 fn write_real_shape_rollout(
@@ -150,66 +184,60 @@ fn scan_reports_real_rollout_model_mismatch() {
     let dir = TempDir::new().unwrap();
     let path = write_real_shape_rollout(&dir, "01real-thread-id", "deepseek-flash", true);
     let before = std::fs::read(&path).unwrap();
-    let tasks = scan_model_mismatches(dir.path(), &model_info());
+    let info = model_info();
+    let tasks = unified(dir.path(), &info);
 
     assert_eq!(tasks.len(), 1, "真实形状必须能进入结果集");
     assert_eq!(tasks[0].thread_id, "01real-thread-id");
-    assert_eq!(tasks[0].current_model, "deepseek-flash");
-    assert_eq!(tasks[0].target_model, "glm-5.3");
+    assert_eq!(
+        tasks[0].model_mismatch.as_deref(),
+        Some("deepseek-flash"),
+        "当前权威模型 deepseek-flash 不在目录中，必须作为模型失效报出"
+    );
+    assert!(info.available_models.contains(&info.default_model));
+    assert_eq!(info.default_model, "glm-5.3");
     assert_eq!(
         tasks[0].title.as_deref(),
         Some("正文必须保持不动"),
         "无侧边栏标题时回退到首条用户消息"
     );
     assert_eq!(
-        tasks[0].project.as_deref(),
-        Some("codex-responses-shim"),
-        "项目名取 session_meta.cwd 的目录名"
+        tasks[0].project, None,
+        "项目归属只认 assignment / state_db / global-state 项目名，不从 cwd 目录名伪造归属"
     );
-    assert_eq!(tasks[0].files.len(), 1);
-    assert_eq!(tasks[0].files[0].path, path);
-    let report = tasks[0].to_json();
+    let report = serde_json::to_value(&tasks[0]).unwrap();
+    assert_eq!(report["threadId"], "01real-thread-id");
+    assert_eq!(report["modelMismatch"], "deepseek-flash");
+    assert_eq!(report["title"], "正文必须保持不动");
     assert!(
-        report.get("error").is_some_and(Value::is_null),
-        "任务级 JSON 必须显式携带 error=null 契约"
+        report.get("model_mismatch").is_none(),
+        "IPC JSON 使用 camelCase 契约"
     );
-    assert!(tasks[0].fields_contain("thread_settings.model"));
-    assert!(tasks[0].fields_contain("session_meta.base_instructions.provenance.model"));
-    assert!(tasks[0].fields_contain("world_state.state.collaboration_mode.model"));
-    assert!(tasks[0].fields_contain("world_state.state.collaboration_mode.settings.model"));
-    assert!(tasks[0].fields_contain("turn_context.payload.model"));
-    assert_eq!(std::fs::read(&path).unwrap(), before, "扫描必须保持只读");
-}
-trait FieldsContain {
-    fn fields_contain(&self, field: &str) -> bool;
-}
 
-impl FieldsContain for halcyon_core::model_repair::TaskModelReport {
-    fn fields_contain(&self, field: &str) -> bool {
-        self.files
-            .iter()
-            .flat_map(|file| file.fields.iter())
-            .any(|actual| actual == field)
-    }
+    assert_eq!(std::fs::read(&path).unwrap(), before, "扫描必须保持只读");
 }
 
 #[test]
 fn scan_falls_back_to_session_id_and_event_thread_id() {
     let dir = TempDir::new().unwrap();
     write_real_shape_rollout(&dir, "01fallback-thread-id", "k3", false);
-    let tasks = scan_model_mismatches(dir.path(), &model_info());
+    let tasks = unified(dir.path(), &model_info());
 
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].thread_id, "01fallback-thread-id");
-    assert_eq!(tasks[0].current_model, "k3");
+    assert_eq!(tasks[0].model_mismatch.as_deref(), Some("k3"));
 }
 
 #[test]
 fn scan_skips_matching_provider_and_catalog_model() {
     let dir = TempDir::new().unwrap();
     write_real_shape_rollout(&dir, "01current-thread-id", "glm-5.3-flash", true);
-    let tasks = scan_model_mismatches(dir.path(), &model_info());
+    let tasks = unified(dir.path(), &model_info());
     assert!(tasks.is_empty(), "供应商一致且模型合法时不得判为不匹配");
+    assert!(
+        problem_summaries(dir.path(), &model_info()).is_empty(),
+        "任务盘点同样不得报模型或提供商问题"
+    );
 }
 
 fn write_rollout_with_zoned_authority(
@@ -247,7 +275,7 @@ fn scan_ignores_unparseable_zoned_authority_timestamp() {
     write_rollout_with_zoned_authority(&dir, "01zoned-thread-id", "deepseek-flash", "glm-5.3");
     let before = std::fs::read(dir.path().join("rollout-real-01zoned-thread-id.jsonl")).unwrap();
 
-    let tasks = scan_model_mismatches(dir.path(), &model_info());
+    let tasks = unified(dir.path(), &model_info());
 
     assert_eq!(
         tasks.len(),
@@ -255,20 +283,10 @@ fn scan_ignores_unparseable_zoned_authority_timestamp() {
         "坏时间戳记录不构成权威，任务必须仍进入待修复列表"
     );
     assert_eq!(
-        tasks[0].current_model, "deepseek-flash",
+        tasks[0].model_mismatch.as_deref(),
+        Some("deepseek-flash"),
         "权威模型必须取最后一条可解析记录，而不是坏时间戳记录里的目标模型"
     );
-    assert_eq!(
-        tasks[0].unparseable_authority, 1,
-        "任务级必须统计坏时间戳记录"
-    );
-    assert_eq!(
-        tasks[0].files[0].unparseable_authority, 1,
-        "文件级必须统计坏时间戳记录"
-    );
-    let report = tasks[0].to_json();
-    assert_eq!(report["unparseable_authority"], 1);
-    assert_eq!(report["files"][0]["unparseable_authority"], 1);
     assert_eq!(
         std::fs::read(dir.path().join("rollout-real-01zoned-thread-id.jsonl")).unwrap(),
         before,
@@ -335,7 +353,7 @@ fn title_and_project_prefer_state_db() {
     drop(conn);
     write_global_state(&home, json!({ "01title-statedb-id": "全局状态里的描述" }));
 
-    let tasks = scan_model_mismatches(&sessions, &model_info());
+    let tasks = unified(&sessions, &model_info());
 
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].title.as_deref(), Some("侧边栏原标题"));
@@ -344,6 +362,15 @@ fn title_and_project_prefer_state_db() {
         Some("项目分组名"),
         "项目名应来自 projects 连表，而不是 cwd 目录名"
     );
+    assert_eq!(tasks[0].project_source.as_deref(), Some("state_db"));
+    let list = summaries(&sessions, &model_info());
+    let summary = list
+        .iter()
+        .find(|s| s.thread_id == "01title-statedb-id")
+        .unwrap();
+    assert_eq!(summary.model_provider.as_deref(), Some("custom"));
+    assert_eq!(summary.model.as_deref(), Some("deepseek-flash"));
+    assert_eq!(summary.model_mismatch.as_deref(), Some("deepseek-flash"));
 }
 
 #[test]
@@ -361,7 +388,7 @@ fn title_falls_back_to_state_db_title_then_globally() {
     .unwrap();
     drop(conn);
 
-    let tasks = scan_model_mismatches(&sessions, &model_info());
+    let tasks = unified(&sessions, &model_info());
 
     assert_eq!(tasks.len(), 1);
     assert_eq!(
@@ -370,9 +397,8 @@ fn title_falls_back_to_state_db_title_then_globally() {
         "name 为空时回退 threads.title"
     );
     assert_eq!(
-        tasks[0].project.as_deref(),
-        Some("codex-responses-shim"),
-        "project_id 缺失时回退 cwd 目录名"
+        tasks[0].project, None,
+        "project_id 缺失且无项目归属记录时不从 cwd 目录名伪造项目"
     );
 }
 
@@ -404,11 +430,11 @@ fn state_db_picks_highest_version_and_tolerates_missing_columns() {
         .unwrap();
     drop(conn5);
 
-    let tasks = scan_model_mismatches(&sessions, &model_info());
+    let tasks = unified(&sessions, &model_info());
 
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].title.as_deref(), Some("新版本库的标题"));
-    assert_eq!(tasks[0].project.as_deref(), Some("codex-responses-shim"));
+    assert_eq!(tasks[0].project, None);
 }
 
 #[test]
@@ -421,14 +447,14 @@ fn title_prefers_sidebar_global_state() {
     write_real_shape_rollout(&shard_dir, "01title-sidebar-id", "deepseek-flash", true);
     write_global_state(&home, json!({ "01title-sidebar-id": "侧边栏里的任务名" }));
 
-    let tasks = scan_model_mismatches(&sessions, &model_info());
+    let tasks = unified(&sessions, &model_info());
 
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].title.as_deref(), Some("侧边栏里的任务名"));
-    assert_eq!(tasks[0].project.as_deref(), Some("codex-responses-shim"));
-    let report = tasks[0].to_json();
+    assert_eq!(tasks[0].project, None);
+    let report = serde_json::to_value(&tasks[0]).unwrap();
     assert_eq!(report["title"], "侧边栏里的任务名");
-    assert_eq!(report["project"], "codex-responses-shim");
+    assert!(report["project"].is_null());
 }
 
 #[test]
@@ -440,7 +466,7 @@ fn title_falls_back_to_first_user_message_when_sidebar_missing() {
     // global-state 存在但没有该 thread 的条目 → 回退首条用户消息
     write_global_state(&home, json!({ "01another-thread": "别的任务" }));
 
-    let tasks = scan_model_mismatches(&sessions, &model_info());
+    let tasks = unified(&sessions, &model_info());
 
     assert_eq!(tasks.len(), 1);
     assert_eq!(
@@ -454,6 +480,7 @@ fn title_falls_back_to_first_user_message_when_sidebar_missing() {
 fn title_first_user_message_truncates_to_40_chars() {
     let dir = TempDir::new().unwrap();
     let (sessions, _home) = fake_codex_home(&dir);
+    ensure_custom_registered(&sessions);
     let shard_dir = TempDir::new_in(&sessions).unwrap();
     let thread_id = "01title-long-id";
     let path = shard_dir.path().join(format!("rollout-{thread_id}.jsonl"));
@@ -489,11 +516,12 @@ fn title_first_user_message_truncates_to_40_chars() {
     writeln!(file, "{}", serde_json::to_string(&message).unwrap()).unwrap();
     drop(file);
 
-    let tasks = scan_model_mismatches(&sessions, &model_info());
+    let tasks = unified(&sessions, &model_info());
 
     assert_eq!(tasks.len(), 1);
     let title = tasks[0].title.as_deref().unwrap();
     assert_eq!(title.chars().count(), 40, "首条用户消息必须截断到 40 字");
+    assert_eq!(title, "一".repeat(40));
 }
 
 #[test]
@@ -502,6 +530,7 @@ fn title_silently_falls_back_when_global_state_missing_or_invalid() {
     // 由前端回退到短 thread id。
     let dir = TempDir::new().unwrap();
     let (sessions, _home) = fake_codex_home(&dir);
+    ensure_custom_registered(&sessions);
     let shard_dir = TempDir::new_in(&sessions).unwrap();
     let thread_id = "01title-none-id";
     let path = shard_dir.path().join(format!("rollout-{thread_id}.jsonl"));
@@ -526,7 +555,7 @@ fn title_silently_falls_back_when_global_state_missing_or_invalid() {
     writeln!(file, "{}", serde_json::to_string(&turn_context).unwrap()).unwrap();
     drop(file);
 
-    let tasks = scan_model_mismatches(&sessions, &model_info());
+    let tasks = unified(&sessions, &model_info());
     assert_eq!(tasks.len(), 1, "global-state 缺失不得影响扫描");
     assert_eq!(tasks[0].title, None, "两级标题都缺失时留 None 由前端回退");
 
@@ -537,7 +566,7 @@ fn title_silently_falls_back_when_global_state_missing_or_invalid() {
     write_real_shape_rollout(&shard_dir2, "01title-badjson-id", "deepseek-flash", true);
     std::fs::write(home2.join(".codex-global-state.sqlite"), "{ not sqlite").unwrap();
 
-    let tasks2 = scan_model_mismatches(&sessions2, &model_info());
+    let tasks2 = unified(&sessions2, &model_info());
     assert_eq!(tasks2.len(), 1, "global-state 非法不得影响扫描");
     assert_eq!(
         tasks2[0].title.as_deref(),
@@ -550,6 +579,7 @@ fn title_silently_falls_back_when_global_state_missing_or_invalid() {
 fn project_missing_when_no_cwd() {
     let dir = TempDir::new().unwrap();
     let (sessions, _home) = fake_codex_home(&dir);
+    ensure_custom_registered(&sessions);
     let shard_dir = TempDir::new_in(&sessions).unwrap();
     let thread_id = "01project-none-id";
     let path = shard_dir.path().join(format!("rollout-{thread_id}.jsonl"));
@@ -574,7 +604,7 @@ fn project_missing_when_no_cwd() {
     writeln!(file, "{}", serde_json::to_string(&turn_context).unwrap()).unwrap();
     drop(file);
 
-    let tasks = scan_model_mismatches(&sessions, &model_info());
+    let tasks = unified(&sessions, &model_info());
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].project, None, "无 cwd 时项目名留空");
 }
@@ -649,7 +679,7 @@ fn thread_level_verdict_ignores_stale_authority_in_old_shards() {
         None,
     );
 
-    let tasks = scan_model_mismatches(dir.path(), &model_info());
+    let tasks = unified(dir.path(), &model_info());
     assert!(
         tasks.is_empty(),
         "最新分片权威合法时，旧分片的过期权威不得再报: {tasks:?}"
@@ -677,9 +707,9 @@ fn thread_level_verdict_flags_when_latest_shard_authority_stale() {
         None,
     );
 
-    let tasks = scan_model_mismatches(dir.path(), &model_info());
+    let tasks = unified(dir.path(), &model_info());
     assert_eq!(tasks.len(), 1);
-    assert_eq!(tasks[0].current_model, "deepseek-flash");
+    assert_eq!(tasks[0].model_mismatch.as_deref(), Some("deepseek-flash"));
 }
 
 /// 最新分片无权威记录 → 回退该分片最后一条 turn_context.model。
@@ -694,9 +724,9 @@ fn thread_level_verdict_falls_back_to_turn_context() {
         None,
         Some("deepseek-flash"),
     );
-    let tasks = scan_model_mismatches(dir.path(), &model_info());
+    let tasks = unified(dir.path(), &model_info());
     assert_eq!(tasks.len(), 1, "turn_context 旧模型必须可判定并报出");
-    assert_eq!(tasks[0].current_model, "deepseek-flash");
+    assert_eq!(tasks[0].model_mismatch.as_deref(), Some("deepseek-flash"));
 
     // turn_context 合法 → 不报
     let dir2 = TempDir::new().unwrap();
@@ -707,7 +737,7 @@ fn thread_level_verdict_falls_back_to_turn_context() {
         None,
         Some("glm-5.3-flash"),
     );
-    assert!(scan_model_mismatches(dir2.path(), &model_info()).is_empty());
+    assert!(unified(dir2.path(), &model_info()).is_empty());
 }
 
 /// 最新分片既无权威记录也无 turn_context → 无法判定则不报
@@ -732,7 +762,7 @@ fn thread_level_verdict_skips_undecidable_threads() {
         None,
         None,
     );
-    let tasks = scan_model_mismatches(dir.path(), &model_info());
+    let tasks = unified(dir.path(), &model_info());
     assert!(
         tasks.is_empty(),
         "最新分片无权威且无 turn_context 时不得报（无法判定则不报）"
@@ -783,11 +813,21 @@ fn provider_uses_last_valid_setting_without_rewriting_history() {
         ],
     );
     let before = std::fs::read(&path).unwrap();
-    let tasks = scan_model_mismatches(&sessions, &model_info());
+    let info = model_info();
+    let tasks = unified(&sessions, &info);
     assert!(
         tasks.is_empty(),
         "最后有效设置 provider=openai 已登记且模型在目录中，不应因与全局 custom 不同而报问题: {tasks:?}"
     );
+    let list = summaries(&sessions, &info);
+    let summary = list
+        .iter()
+        .find(|s| s.thread_id == tid)
+        .expect("任务盘点必须包含该任务");
+    assert_eq!(summary.model_provider.as_deref(), Some("openai"));
+    assert_eq!(summary.model.as_deref(), Some("glm-5.3"));
+    assert_eq!(summary.provider_mismatch, None);
+    assert_eq!(summary.model_mismatch, None);
     assert_eq!(
         thread_provider_mismatch(&sessions, tid, "custom"),
         Some("openai".into())
@@ -795,7 +835,8 @@ fn provider_uses_last_valid_setting_without_rewriting_history() {
 
     let mut target = model_info();
     target.default_provider = "openai".into();
-    assert!(scan_model_mismatches(&sessions, &target).is_empty());
+    assert!(unified(&sessions, &target).is_empty());
+    assert!(problem_summaries(&sessions, &target).is_empty());
     assert_eq!(thread_provider_mismatch(&sessions, tid, "openai"), None);
     assert_eq!(std::fs::read(path).unwrap(), before);
 }
@@ -815,11 +856,16 @@ fn provider_falls_back_to_meta_without_guessing_from_model() {
     );
     let mut target = model_info();
     target.default_provider = "openai".into();
-    let tasks = scan_model_mismatches(&sessions, &target);
+    let tasks = problem_summaries(&sessions, &target);
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].thread_id, "meta");
     assert_eq!(tasks[0].provider_mismatch.as_deref(), Some("custom"));
-    assert!(tasks[0].current_model.is_empty());
+    assert_eq!(tasks[0].provider_issue_kind.as_deref(), Some("missing"));
+    assert!(
+        tasks[0].model.is_none(),
+        "不从模型名猜测 provider，也不凭空造当前模型"
+    );
+    assert!(tasks[0].model_mismatch.is_none());
     assert_eq!(
         thread_provider_mismatch(&sessions, "meta", "openai"),
         Some("custom".into())
@@ -861,15 +907,19 @@ fn either_authoritative_source_can_block_resume_even_with_valid_model() {
     }
     let mut target = model_info();
     target.default_provider = "openai".into();
-    let tasks = scan_model_mismatches(&sessions, &target);
+    let list = summaries(&sessions, &target);
     // 只读扫描按 DB model_provider 优先：db-conflict 的 custom 未登记 -> 提供商不存在；
     // file-conflict 的 DB provider=openai 已登记且模型合法 -> 不报扫描问题；
     // 但执行前目标复核 thread_provider_mismatch 对两者仍识别 rollout/DB 冲突（不回归）。
-    assert_eq!(tasks.len(), 1);
-    let task = tasks.iter().find(|t| t.thread_id == "db-conflict").unwrap();
+    let task = list.iter().find(|t| t.thread_id == "db-conflict").unwrap();
     assert_eq!(task.provider_mismatch.as_deref(), Some("custom"));
     assert_eq!(task.provider_issue_kind.as_deref(), Some("missing"));
     assert!(task.model_mismatch.is_none());
+    for tid in ["file-conflict", "agree"] {
+        let ok = list.iter().find(|t| t.thread_id == tid).unwrap();
+        assert_eq!(ok.provider_mismatch, None, "tid={tid} 不应报提供商问题");
+        assert_eq!(ok.model_mismatch, None, "tid={tid} 不应报模型问题");
+    }
     for tid in ["db-conflict", "file-conflict"] {
         assert_eq!(
             thread_provider_mismatch(&sessions, tid, "openai"),
@@ -920,11 +970,11 @@ fn active_path_beats_newer_history_and_recheck_reads_fresh_authority() {
     )
     .unwrap();
     drop(conn);
-    let tasks = scan_model_mismatches(&sessions, &model_info());
     assert!(
-        tasks.is_empty(),
+        problem_summaries(&sessions, &model_info()).is_empty(),
         "rollout 权威 provider=openai 已登记且模型合法，不再按与全局 custom 不同报问题"
     );
+    assert!(unified(&sessions, &model_info()).is_empty());
     assert_eq!(
         thread_provider_mismatch(&sessions, tid, "custom"),
         Some("openai".into())
@@ -936,7 +986,8 @@ fn active_path_beats_newer_history_and_recheck_reads_fresh_authority() {
     )
     .unwrap();
     assert_eq!(thread_provider_mismatch(&sessions, tid, "custom"), None);
-    assert!(scan_model_mismatches(&sessions, &model_info()).is_empty());
+    assert!(problem_summaries(&sessions, &model_info()).is_empty());
+    assert!(unified(&sessions, &model_info()).is_empty());
 }
 
 #[test]
@@ -957,9 +1008,13 @@ fn stale_path_and_damaged_record_do_not_mask_later_provider() {
     let event = applied(json!({"model_provider_id":"other"}));
     writeln!(file, "{event}").unwrap();
     drop(file);
-    let tasks = scan_model_mismatches(&sessions, &model_info());
-    assert_eq!(tasks.len(), 1);
-    assert_eq!(tasks[0].provider_mismatch.as_deref(), Some("custom"));
+    let tasks = problem_summaries(&sessions, &model_info());
+    let task = tasks
+        .iter()
+        .find(|t| t.thread_id == tid)
+        .expect("DB provider=custom 未登记必须被标出");
+    assert_eq!(task.provider_mismatch.as_deref(), Some("custom"));
+    assert_eq!(task.provider_issue_kind.as_deref(), Some("missing"));
     assert_eq!(
         thread_provider_mismatch(&sessions, tid, "custom"),
         Some("other".into())
@@ -993,7 +1048,7 @@ fn wrong_db_path_and_partial_id_match_cannot_hide_conflict() {
         thread_provider_mismatch(&sessions, "sample", "custom"),
         Some("openai".into())
     );
-    let tasks = scan_model_mismatches(&sessions, &model_info());
+    let tasks = problem_summaries(&sessions, &model_info());
     let sample = tasks
         .iter()
         .find(|t| t.thread_id == "sample")
@@ -1014,21 +1069,17 @@ fn optional_real_sessions_read_only_probe() {
     let info = ModelInfo::load(&codex_home).expect("读取当前模型配置失败");
     let sessions = codex_home.join("sessions");
     assert!(sessions.is_dir(), "sessions 目录不存在：{sessions:?}");
-    let tasks = scan_model_mismatches(&sessions, &info);
-
+    let tasks = unified(&sessions, &info);
     let mut distribution = BTreeMap::new();
-    let mut files = 0usize;
     for task in &tasks {
-        files += task.files.len();
         *distribution
-            .entry(task.current_model.clone())
+            .entry(task.model_mismatch.clone())
             .or_insert(0usize) += 1;
     }
     println!(
-        "model_repair_probe default_model={} tasks={} files={} distribution={distribution:?}",
+        "model_repair_probe default_model={} unified_tasks={} model_mismatch_distribution={distribution:?}",
         info.default_model,
         tasks.len(),
-        files
     );
 }
 

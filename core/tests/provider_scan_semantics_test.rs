@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 
 use halcyon_core::auto_repair::AutoRepair;
 use halcyon_core::config::{EffectiveCompat, EntryModel, Preset, Route};
-use halcyon_core::model_repair::scan_model_mismatches;
 use halcyon_core::rewrite::ModelInfo;
 use halcyon_core::task_center::{list_tasks, TaskFilter};
 use halcyon_core::unified_scan::scan_all_with_options;
@@ -117,13 +116,6 @@ fn halcyon_and_openai_tasks_not_flagged_provider_mismatch_under_global_openai() 
         let v = serde_json::to_value(s).unwrap();
         assert!(v.get("providerIssueKind").is_none() || v["providerIssueKind"].is_null());
     }
-    let scanned = scan_model_mismatches(&home.join("sessions"), &info);
-    assert!(
-        !scanned
-            .iter()
-            .any(|t| t.thread_id == hcy_tid || t.thread_id == oa_tid),
-        "model_repair 扫描也不应把合法 halcyon/openai 任务标为异常: {scanned:?}"
-    );
     let unified = scan_all_with_options(home, &home.join("sessions"), &info, false);
     assert!(
         !unified
@@ -169,10 +161,15 @@ fn registered_custom_legal_and_unregistered_custom_still_flagged_with_migration_
     );
     assert!(unreg.migrate_block_reason.is_none());
 
-    let scanned = scan_model_mismatches(&home.join("sessions"), &info);
-    assert!(scanned.iter().all(|t| t.thread_id != reg_tid));
-    let sc = scanned.iter().find(|t| t.thread_id == unreg_tid).unwrap();
-    assert_eq!(sc.provider_mismatch.as_deref(), Some("legacy_custom"));
+    let unified = scan_all_with_options(home, &home.join("sessions"), &info, false);
+    assert!(
+        unified.iter().all(|t| t.thread_id != reg_tid),
+        "合法已登记 provider 任务不得进入统一扫描结果"
+    );
+    assert!(
+        unified.iter().all(|t| t.thread_id != unreg_tid),
+        "纯提供商不存在属于只读诊断，不作为离线模型修复项进入统一扫描"
+    );
 }
 
 #[test]
@@ -203,12 +200,6 @@ fn deleted_kimi2_route_only_model_mismatch_not_masked_by_stale_catalog() {
     );
     assert_eq!(s.provider_issue_kind, None);
     assert_eq!(s.model_mismatch.as_deref(), Some("hcy-kimi2/k3.2-flash"));
-
-    let scanned = scan_model_mismatches(&home.join("sessions"), &info);
-    let st = scanned.iter().find(|t| t.thread_id == tid).unwrap();
-    assert_eq!(st.provider_mismatch, None);
-    assert_eq!(st.provider_issue_kind, None);
-    assert_eq!(st.model_mismatch.as_deref(), Some("hcy-kimi2/k3.2-flash"));
 
     let unified = scan_all_with_options(home, &home.join("sessions"), &info, false);
     let ut = unified.iter().find(|t| t.thread_id == tid).unwrap();
@@ -276,10 +267,11 @@ fn registered_halcyon_without_usable_base_url_reports_unavailable_not_model_issu
     assert_eq!(s.provider_issue_kind.as_deref(), Some("unavailable"));
     assert_eq!(s.model_mismatch, None, "提供商失效时不应再叠加模型失效");
 
-    let scanned = scan_model_mismatches(&home.join("sessions"), &info);
-    let st = scanned.iter().find(|t| t.thread_id == tid).unwrap();
-    assert_eq!(st.provider_issue_kind.as_deref(), Some("unavailable"));
-    assert_eq!(st.model_mismatch, None);
+    let unified = scan_all_with_options(home, &home.join("sessions"), &info, false);
+    assert!(
+        unified.iter().all(|t| t.thread_id != tid),
+        "纯提供商失效（模型本身可用）不应进入离线模型修复列表"
+    );
 }
 
 #[test]
@@ -346,26 +338,21 @@ fn s2_task_center_and_model_scan_share_provider_model_chip_sources() {
     let routes = vec![mk_route("kimi", "k3.2-flash")];
     let info = ModelInfo::load_with_routes(home, &routes).unwrap();
     let summaries = list_tasks(home, Some(&info), &TaskFilter::default());
-    let scanned = scan_model_mismatches(&home.join("sessions"), &info);
     let unified = scan_all_with_options(home, &home.join("sessions"), &info, false);
 
     let a_list = summaries.iter().find(|s| s.thread_id == t_a).unwrap();
-    let a_scan = scanned.iter().find(|t| t.thread_id == t_a).unwrap();
     assert_eq!(a_list.provider_mismatch.as_deref(), Some("legacy_unreg"));
     assert_eq!(a_list.provider_issue_kind.as_deref(), Some("missing"));
-    assert_eq!(a_list.provider_mismatch, a_scan.provider_mismatch);
-    assert_eq!(a_list.model_mismatch, a_scan.model_mismatch);
 
     let b_list = summaries.iter().find(|s| s.thread_id == t_b).unwrap();
-    let b_scan = scanned.iter().find(|t| t.thread_id == t_b).unwrap();
     let b_uni = unified.iter().find(|t| t.thread_id == t_b).unwrap();
     assert_eq!(b_list.provider_mismatch, None);
+    assert_eq!(b_list.model.as_deref(), Some("gpt-retired"));
     assert_eq!(
         b_list.model_mismatch.as_deref(),
         Some("gpt-retired"),
         "权威 thread_settings_applied model 与 DB 缓存列不一致时应按权威模型判定"
     );
-    assert_eq!(b_list.model_mismatch, b_scan.model_mismatch);
     assert_eq!(b_list.model_mismatch, b_uni.model_mismatch);
 
     let none_info = list_tasks(home, None, &TaskFilter::default());
@@ -463,10 +450,11 @@ fn s2fix_authority_model_drives_summary_display_and_unified_agree() {
     let u = unified.iter().find(|t| t.thread_id == tid).unwrap();
     assert_eq!(u.model_mismatch, s.model_mismatch);
 
-    let scanned = scan_model_mismatches(&home.join("sessions"), &info);
-    let sm = scanned.iter().find(|t| t.thread_id == tid).unwrap();
-    assert_eq!(sm.model_mismatch, s.model_mismatch);
-    assert_eq!(sm.current_model, s.model.clone().unwrap_or_default());
+    assert_eq!(
+        u.model_mismatch.as_deref(),
+        s.model.as_deref(),
+        "统一扫描报出的失效模型必须与盘点解析的当前模型一致"
+    );
 }
 
 #[test]

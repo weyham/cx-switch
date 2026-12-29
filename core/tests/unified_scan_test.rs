@@ -344,7 +344,6 @@ fn provider_conflicts_do_not_expose_guardian_threads() {
     .unwrap();
     drop(conn);
     let sessions = home.join("sessions");
-    assert!(halcyon_core::model_repair::scan_model_mismatches(&sessions, &target).is_empty());
     assert!(scan_all_with_options(&home, &sessions, &target, false).is_empty());
 }
 
