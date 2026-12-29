@@ -4,7 +4,7 @@
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use sha1::{Digest, Sha1};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::LazyLock;
 
 use super::RewriteReport;
@@ -593,6 +593,161 @@ fn repair_tool_rounds(items: &[Value], report: &mut RewriteReport) -> Vec<Value>
     rewritten
 }
 
+/// 判定 `function_call` 的工具名缺失、非字符串、空串或纯空白。
+/// 只看 `function_call.name`；`name` 正常但 `call_id` 为空属于上游可接受形状，不命中。
+fn is_empty_name_function_call(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) == Some("function_call")
+        && item
+            .get("name")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+}
+
+/// 原样提取文本字段：字符串逐字保留（不去除首尾空白），其他非 null JSON 值序列化为 JSON 文本。
+fn verbatim_text(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(s)) => s.clone(),
+        Some(v) if !v.is_null() => v.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn with_passthrough_metadata(item: &Value, mut message: Value) -> Value {
+    if let Some(md) = item.get("internal_chat_message_metadata_passthrough") {
+        if !is_falsy(Some(md)) {
+            message["internal_chat_message_metadata_passthrough"] = md.clone();
+        }
+    }
+    message
+}
+
+/// 预先计算需要随空 name 调用一并转为说明文本的 `function_call_output` 下标。
+/// 配对存在歧义时保守处理：绝不把正常工具调用的输出改写成说明文本。
+fn plan_empty_name_output_conversions(items: &[Value]) -> HashSet<usize> {
+    let mut to_convert = HashSet::new();
+    if !items.iter().any(is_empty_name_function_call) {
+        return to_convert;
+    }
+
+    let mut normal_cids: HashSet<&str> = HashSet::new();
+    let mut cid_outputs: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, item) in items.iter().enumerate() {
+        match item.get("type").and_then(Value::as_str) {
+            Some("function_call") => {
+                if !is_empty_name_function_call(item) {
+                    if let Some(cid) = call_id_of(item) {
+                        normal_cids.insert(cid);
+                    }
+                }
+            }
+            Some("function_call_output") => {
+                if let Some(cid) = call_id_of(item) {
+                    cid_outputs.entry(cid).or_default().push(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 非空 call_id：仅在该 call_id 未被正常 name 调用占用时，按序消费同名输出（每个输出只消费一次）。
+    let mut cid_cursor: HashMap<&str, usize> = HashMap::new();
+    for item in items.iter().filter(|i| is_empty_name_function_call(i)) {
+        if let Some(cid) = call_id_of(item) {
+            if normal_cids.contains(cid) {
+                continue;
+            }
+            if let Some(outputs) = cid_outputs.get(cid) {
+                let cursor = cid_cursor.entry(cid).or_insert(0);
+                if let Some(&out_idx) = outputs.get(*cursor) {
+                    to_convert.insert(out_idx);
+                    *cursor += 1;
+                }
+            }
+        }
+    }
+
+    // 空 call_id：所有空 call_id 的 call（含正常 name）按出现顺序入队，空 call_id 的 output
+    // 依序弹出配对；只有配到空 name 调用时才转换该 output。无前置未配对调用的 output 保持原样。
+    let mut pending_empty_calls: VecDeque<bool> = VecDeque::new();
+    for (idx, item) in items.iter().enumerate() {
+        match item.get("type").and_then(Value::as_str) {
+            Some("function_call") if call_id_of(item).is_none() => {
+                pending_empty_calls.push_back(is_empty_name_function_call(item));
+            }
+            Some("function_call_output") if call_id_of(item).is_none() => {
+                if let Some(true) = pending_empty_calls.pop_front() {
+                    to_convert.insert(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    to_convert
+}
+
+/// 把空工具名的 `function_call` 及其可归属输出转为普通 user 说明消息，逐字保留原文。
+///
+/// 说明消息缓冲到当前连续工具块边界再插入，避免插在正常并行 calls 与 outputs 之间
+/// 触发后续 `repair_tool_rounds` 重排或误补 `aborted`；也不为无结果的空 name 调用伪造输出。
+/// 转换产物均为普通非空文本 message，重复执行幂等。
+fn normalize_empty_name_function_calls(items: &[Value], report: &mut RewriteReport) -> Vec<Value> {
+    let to_convert_outputs = plan_empty_name_output_conversions(items);
+    if to_convert_outputs.is_empty() && !items.iter().any(is_empty_name_function_call) {
+        return items.to_vec();
+    }
+
+    let mut out: Vec<Value> = Vec::with_capacity(items.len());
+    let mut pending_notes: Vec<Value> = Vec::new();
+    let mut converted_count = 0u32;
+    for (idx, item) in items.iter().enumerate() {
+        if !is_tool_round_item(item) {
+            out.append(&mut pending_notes);
+            out.push(item.clone());
+            continue;
+        }
+
+        if is_empty_name_function_call(item) {
+            let args = verbatim_text(item.get("arguments"));
+            let text = format!(
+                "历史工具调用未执行（工具名为空），未猜测或补写工具名，也未自动执行；原始 arguments 原样保留：\n{args}"
+            );
+            let ordinal = converted_count.to_string();
+            converted_count += 1;
+            let msg = json!({
+                "type": "message",
+                "id": stable_id("msg_fnname_", &[&verbatim_text(item.get("id")), &args, &ordinal]),
+                "role": "user",
+                "content": [{"type": "input_text", "text": text}],
+            });
+            pending_notes.push(with_passthrough_metadata(item, msg));
+            report.empty_function_names_normalized += 1;
+        } else if to_convert_outputs.contains(&idx) {
+            let output = verbatim_text(item.get("output"));
+            let text = format!(
+                "历史工具调用未执行（工具名为空），对应历史输出原样保留（未重新执行）：\n{output}"
+            );
+            let ordinal = converted_count.to_string();
+            converted_count += 1;
+            let msg = json!({
+                "type": "message",
+                "id": stable_id(
+                    "msg_fnout_",
+                    &[&verbatim_text(item.get("id")), &verbatim_text(item.get("call_id")), &output, &ordinal],
+                ),
+                "role": "user",
+                "content": [{"type": "input_text", "text": text}],
+            });
+            pending_notes.push(with_passthrough_metadata(item, msg));
+            report.empty_function_names_normalized += 1;
+        } else {
+            out.push(item.clone());
+        }
+    }
+    out.append(&mut pending_notes);
+    out
+}
+
 /// 带 `strip_encrypted_reasoning` 开关的 `input[]` 条目级改写。
 pub fn rewrite_input_items_with_options(
     items: &[Value],
@@ -670,6 +825,7 @@ pub fn rewrite_input_items_with_options(
         }
         push_sanitized(&mut rewritten, &mut report, item.clone());
     }
+    let rewritten = normalize_empty_name_function_calls(&rewritten, &mut report);
     let rewritten = repair_tool_rounds(&rewritten, &mut report);
     (rewritten, report)
 }

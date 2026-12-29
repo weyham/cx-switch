@@ -117,6 +117,17 @@ Codex 记录成的形状：
 - 正常紧邻 pairing，以及「连续 call + 连续 output」的并行调用顺序不改；
 - 规则只在发现上述非法形状时触发，失败时继续按原请求透传并记日志。
 
+工具名为空（缺失、`null`、空串或纯空白）的 `function_call` 单独在出口归一为普通 `user`
+说明消息（`input_text` 明确「历史工具调用未执行（工具名为空）」并逐字保留原 `arguments`），
+其可明确归属的 `function_call_output` 同步转为说明文本并逐字保留原 `output`（非空 `call_id`
+匹配且未被正常 name 调用占用时按序配对；空 `call_id` 按原始顺序配对且仅命中空 name 调用，
+无前置未配对调用的输出不猜测归属）：
+
+- 不猜测或补写工具名，不为空 name 调用伪造成功/失败（`aborted`）输出；
+- 说明消息统一插在当前连续工具块之后，不切断正常并行 calls 与 outputs 的相邻配对；
+- `name` 正常但仅 `call_id` 为空的工具调用属于合法形状，完全不改写；
+- 转换幂等且只作用于当次出站请求体，不改 rollout；计数见 `empty_function_names_normalized`。
+
 ### 2.4 空文本条目（空 final_answer 消息与跨 provider 加密 reasoning）
 
 两类「上游读到空 assistant 内容」的历史条目：
@@ -165,7 +176,7 @@ multimodal 形状。其他 provider 保持原始形状。
 
 | 类别 | 规则 | 归属 |
 |---|---|---|
-| 空文本消息 / 空 reasoning / 本地加密 reasoning 引用 / agent_message / 旧形状搜索 / 孤儿注入 / 工具回合 | 上游兼容性 | 仅实时（出口改写） |
+| 空文本消息 / 空 reasoning / 本地加密 reasoning 引用 / agent_message / 旧形状搜索 / 孤儿注入 / 空工具名 function_call / 工具回合 | 上游兼容性 | 仅实时（出口改写） |
 | 超大图片条目（view_image base64） | 上游体积限制 | 实时（出口瘦身）+ 离线（rollout 占位替换，血缘回填联动） |
 | 模型权威记录追加 | Codex 恢复语义 | 静态（append-only，优先 app-server resume 官方路径） |
 | 血缘偏移回填 | Codex 启动校验元数据 | 静态（只改首行偏移字段） |
@@ -356,6 +367,7 @@ rollout 立即变为可读不可写；空闲、turn 结束、API 归档都不释
   │    ├─ 孤儿注入条目 → 改写成 user 消息
   │    ├─ agent_message → 改写成等价 assistant 消息
   │    ├─ 旧形状 web_search_call → normalize / drop
+  │    ├─ 空工具名 function_call（及可归属输出）→ user 说明消息（原文保留）
   │    ├─ 工具回合夹层 / 缺 output → 重排或补 aborted
   │    ├─ 空文本消息（全部文本 part 为空串）→ 丢弃；混合内容 / 工具输出中的空文本分片 → 剔除
   │    └─ 其余条目 → 原样保留（含正常配对的 function_call / function_call_output）
@@ -456,7 +468,7 @@ app 侧只做 PowerShell 读写，不再自带判定分支。
 
 | 契约类别 | 处理时机 | 允许修改范围 | 典型能力 |
 |---|---|---|---|
-| **仅实时改写** | 请求出口 | 仅当次出站 HTTP 请求体（不落盘、不改 rollout） | 孤儿注入、`agent_message`、旧 `web_search`、工具回合异常、空文本/空 reasoning、多图工具结果策略、请求体超大图片瘦身 |
+| **仅实时改写** | 请求出口 | 仅当次出站 HTTP 请求体（不落盘、不改 rollout） | 孤儿注入、`agent_message`、旧 `web_search`、空工具名 `function_call`、工具回合异常、空文本/空 reasoning、多图工具结果策略、请求体超大图片瘦身 |
 | **离线仅追加 / 元数据** | Codex 退出期间 | `state_5.sqlite` 索引、活动分片 append-only 权威记录、writable roots 重定向/移除（改前一致快照与备份） | 模型切换修复、`openai ↔ halcyon` 任务迁移、目录失效修复 |
 | **离线图片瘦身与偏移回填** | 独立显式专项 / 血缘修复 | 旧图片 base64 替换（须经独立确认，不随「修复所选」隐式触发）、联动子分片血缘字节偏移回填、重置分页历史投影游标（改前带时间戳备份） | 大体积历史图片专项瘦身、血缘断链偏移校准、投影库重置 |
 

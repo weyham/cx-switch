@@ -25,6 +25,8 @@ use std::collections::{HashMap, HashSet};
 pub struct RewriteReport {
     pub orphan_outputs: u32,
     pub tool_rounds_repaired: u32,
+    /// 工具名为空的 `function_call` 及其可归属输出被转为普通说明消息的条数。
+    pub empty_function_names_normalized: u32,
     pub empty_messages_dropped: u32,
     /// 混合内容消息或工具输出中剔除的空文本分片数（保留其余分片与工具配对）。
     pub empty_parts_stripped: u32,
@@ -47,6 +49,7 @@ impl RewriteReport {
     pub fn changed(&self) -> bool {
         self.orphan_outputs > 0
             || self.tool_rounds_repaired > 0
+            || self.empty_function_names_normalized > 0
             || self.empty_messages_dropped > 0
             || self.empty_parts_stripped > 0
             || self.empty_reasoning_dropped > 0
@@ -1810,5 +1813,292 @@ model_catalog_json = "models.json"
         };
         let (_out2, rep2) = rewrite_request_body_with_options(&b, &RewriteOptions::from(&disabled));
         assert_eq!(rep2.images_slimmed, 0);
+    }
+
+    fn rewrite_public(items: Vec<Value>) -> (Value, RewriteReport) {
+        rewrite_request_body_with_options(&body(items), &RewriteOptions::default())
+    }
+
+    fn user_message_text(item: &Value) -> &str {
+        assert_eq!(item["type"], "message", "应转换为普通 message：{item}");
+        assert_eq!(item["role"], "user", "应转换为 user 消息：{item}");
+        let content = item["content"].as_array().expect("content 数组");
+        assert_eq!(content.len(), 1, "单条文本分片：{item}");
+        assert_eq!(content[0]["type"], "input_text");
+        content[0]["text"].as_str().expect("文本内容")
+    }
+
+    fn assert_no_empty_name_function_call(items: &[Value]) {
+        for item in items {
+            if item["type"] == "function_call" {
+                let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+                assert!(
+                    !name.trim().is_empty(),
+                    "不得残留空 name function_call：{item}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_function_name_minimal_parallel_tail_converts_pair_and_preserves_text() {
+        let c1 = json!({"type": "function_call", "id": "fc_1", "status": "completed", "name": "exec_command", "call_id": "call_1", "arguments": "{\"cmd\":\"dir\"}"});
+        let c2 = json!({"type": "function_call", "id": "fc_2", "status": "completed", "name": "read_file", "call_id": "call_2", "arguments": "{\"path\":\"a.txt\"}"});
+        let args3 = "{\"cmd\": \"echo 你好  world\", \"timeout\": 30, \"nested\": {\"k\": [1, 2]}}";
+        let c3 = json!({"type": "function_call", "id": "fc_3", "status": "completed", "name": "", "call_id": "", "arguments": args3});
+        let out1 = json!({"type": "function_call_output", "call_id": "call_1", "output": "dir output\nline2"});
+        let out2 =
+            json!({"type": "function_call_output", "call_id": "call_2", "output": "file body"});
+        let out3 =
+            json!({"type": "function_call_output", "call_id": "", "output": "unsupported call: "});
+
+        let (out_body, report) = rewrite_public(vec![
+            c1.clone(),
+            c2.clone(),
+            c3,
+            out1.clone(),
+            out2.clone(),
+            out3,
+        ]);
+        assert!(report.changed(), "空工具名必须触发出口改写");
+        assert_eq!(
+            report.tool_rounds_repaired, 0,
+            "正常并行工具回合不得被误修补"
+        );
+        assert_eq!(report.empty_function_names_normalized, 2);
+
+        let items = out_body["input"].as_array().unwrap();
+        assert_eq!(items.len(), 6, "两个无效条目各转为一条说明消息，总数不变");
+        assert_eq!(
+            &items[..4],
+            &[c1, c2, out1, out2],
+            "正常并行 calls 与 outputs 必须逐字节不变且保持相邻"
+        );
+        let call_text = user_message_text(&items[4]);
+        assert!(call_text.contains("历史工具调用未执行（工具名为空）"));
+        assert!(
+            call_text.ends_with(args3),
+            "arguments 原文（含空格与格式）逐字保留"
+        );
+        let out_text = user_message_text(&items[5]);
+        assert!(out_text.contains("历史工具调用未执行（工具名为空）"));
+        assert!(
+            out_text.ends_with("unsupported call: "),
+            "output 尾空格逐字保留"
+        );
+
+        assert_no_empty_name_function_call(items);
+        for item in items {
+            assert_ne!(item["output"], "aborted", "不得伪造失败输出：{item}");
+            if item["type"] == "function_call_output" {
+                assert_ne!(
+                    item["call_id"], "",
+                    "不得残留空 call_id 的异常 output：{item}"
+                );
+            }
+        }
+
+        let (second_body, second_report) =
+            rewrite_request_body_with_options(&out_body, &RewriteOptions::default());
+        assert_eq!(second_body, out_body, "连续两次 rewrite 第二次必须零变化");
+        assert!(!second_report.changed());
+        assert_eq!(second_report.empty_function_names_normalized, 0);
+    }
+
+    #[test]
+    fn empty_function_name_with_valid_call_id_and_missing_output() {
+        for name_value in [
+            Some(json!("")),
+            Some(json!("   \t\n")),
+            Some(Value::Null),
+            None,
+        ] {
+            let mut call = json!({"type": "function_call", "id": "fc_bad", "call_id": "call_bad_1", "arguments": "{\"path\":\"/tmp/带 空格.txt\"}"});
+            if let Some(nv) = name_value {
+                call["name"] = nv;
+            }
+            let output = json!({"type": "function_call_output", "call_id": "call_bad_1", "output": "unsupported call: call_bad_1  "});
+            let (out_body, report) = rewrite_public(vec![call, output]);
+            assert!(report.changed());
+            assert_eq!(report.tool_rounds_repaired, 0);
+            assert_eq!(report.empty_function_names_normalized, 2);
+            let items = out_body["input"].as_array().unwrap();
+            assert_eq!(items.len(), 2);
+            let t0 = user_message_text(&items[0]);
+            assert!(t0.contains("历史工具调用未执行（工具名为空）"));
+            assert!(t0.ends_with("{\"path\":\"/tmp/带 空格.txt\"}"));
+            let t1 = user_message_text(&items[1]);
+            assert!(t1.contains("历史工具调用未执行（工具名为空）"));
+            assert!(
+                t1.ends_with("unsupported call: call_bad_1  "),
+                "output 尾部空格逐字保留"
+            );
+            assert!(items.iter().all(|i| i["type"] != "function_call_output"));
+
+            let (second_body, second_report) =
+                rewrite_request_body_with_options(&out_body, &RewriteOptions::default());
+            assert_eq!(second_body, out_body);
+            assert!(!second_report.changed());
+        }
+
+        // 仅空 name call、无对应 output：只转说明，不合成任何 output。
+        let lonely = json!({"type": "function_call", "name": "", "call_id": "call_lonely", "arguments": "{\"only\":true}"});
+        let (out_body, report) = rewrite_public(vec![lonely]);
+        assert!(report.changed());
+        assert_eq!(
+            report.tool_rounds_repaired, 0,
+            "不得为空 name call 补 aborted"
+        );
+        assert_eq!(report.empty_function_names_normalized, 1);
+        let items = out_body["input"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(user_message_text(&items[0]).ends_with("{\"only\":true}"));
+    }
+
+    #[test]
+    fn empty_function_name_valid_name_empty_call_id_untouched() {
+        let items = vec![
+            json!({"type": "function_call", "id": "fc_a", "name": "exec_command", "call_id": "", "arguments": "{\"cmd\":\"dir\"}"}),
+            json!({"type": "function_call", "id": "fc_b", "name": "read_file", "call_id": "", "arguments": "{\"path\":\"b\"}"}),
+            json!({"type": "function_call_output", "call_id": "", "output": "ok-a"}),
+            json!({"type": "function_call_output", "call_id": "", "output": "ok-b"}),
+        ];
+        let original = body(items);
+        let (out_body, report) =
+            rewrite_request_body_with_options(&original, &RewriteOptions::default());
+        assert!(
+            !report.changed(),
+            "name 正常仅 call_id 为空属于上游 200 合法形状，不得改动"
+        );
+        assert_eq!(report.empty_function_names_normalized, 0);
+        assert_eq!(out_body, original, "整份请求体逐字段保持原样");
+    }
+
+    #[test]
+    fn empty_function_name_normal_tool_rounds_untouched_and_existing_repair_kept() {
+        let items = vec![
+            paired_call(),
+            json!({"type": "function_call", "call_id": "call_2", "name": "read_file", "arguments": "{\"p\":1}"}),
+            paired_output(),
+            json!({"type": "function_call_output", "call_id": "call_2", "output": "ok2"}),
+            plain_message(),
+        ];
+        let original = body(items);
+        let (out_body, report) =
+            rewrite_request_body_with_options(&original, &RewriteOptions::default());
+        assert!(!report.changed());
+        assert_eq!(out_body, original);
+
+        // 与既有工具回合修复并存：正常缺 output 的 call 仍按原规则补 aborted，空 name call 不补。
+        let normal_missing = json!({"type": "function_call", "call_id": "call_missing", "name": "exec_command", "arguments": "{}"});
+        let bad_name =
+            json!({"type": "function_call", "name": "", "call_id": "", "arguments": "{\"x\":1}"});
+        let (mixed_body, mixed_report) = rewrite_public(vec![normal_missing, bad_name]);
+        assert_eq!(
+            mixed_report.tool_rounds_repaired, 1,
+            "正常缺结果 call 的原修补逻辑不回归"
+        );
+        let mixed_items = mixed_body["input"].as_array().unwrap();
+        assert_eq!(mixed_items[0]["type"], "function_call");
+        assert_eq!(mixed_items[1]["type"], "function_call_output");
+        assert_eq!(mixed_items[1]["call_id"], "call_missing");
+        assert_eq!(mixed_items[1]["output"], "aborted");
+        assert_eq!(
+            mixed_items.len(),
+            3,
+            "空 name call 转为一条消息，不额外补 output"
+        );
+        assert!(user_message_text(&mixed_items[2]).ends_with("{\"x\":1}"));
+    }
+
+    #[test]
+    fn empty_function_name_mixed_parallel_conservative_pairing() {
+        // A. 正常空 call_id 与空 name 空 call_id 混合：按序归属，绝不错配正常 output。
+        let a_norm = json!({"type": "function_call", "name": "exec_command", "call_id": "", "arguments": "{\"cmd\":\"a\"}"});
+        let b_bad = json!({"type": "function_call", "name": "", "call_id": "", "arguments": "{\"cmd\":\"b\"}"});
+        let out_a = json!({"type": "function_call_output", "call_id": "", "output": "result-a"});
+        let out_b =
+            json!({"type": "function_call_output", "call_id": "", "output": "unsupported call: "});
+        let (out_body, report) = rewrite_public(vec![a_norm.clone(), b_bad, out_a.clone(), out_b]);
+        assert!(report.changed());
+        assert_eq!(report.tool_rounds_repaired, 0);
+        assert_eq!(report.empty_function_names_normalized, 2);
+        let items = out_body["input"].as_array().unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0], a_norm, "正常空 call_id 调用保持原样");
+        assert_eq!(
+            items[1], out_a,
+            "正常空 call_id 输出不错配、不丢失且与调用相邻"
+        );
+        assert!(user_message_text(&items[2]).ends_with("{\"cmd\":\"b\"}"));
+        assert!(user_message_text(&items[3]).ends_with("unsupported call: "));
+        assert_no_empty_name_function_call(items);
+
+        let (second_body, second_report) =
+            rewrite_request_body_with_options(&out_body, &RewriteOptions::default());
+        assert_eq!(second_body, out_body);
+        assert!(!second_report.changed());
+
+        // B. 前置无空 call_id 调用的孤儿空 call_id output：保守不抢配给后续空 name call。
+        let stray_out =
+            json!({"type": "function_call_output", "call_id": "", "output": "stray output"});
+        let later_bad = json!({"type": "function_call", "name": " ", "call_id": "", "arguments": "{\"later\":1}"});
+        let (out_b_body, _) = rewrite_public(vec![stray_out.clone(), later_bad]);
+        let b_items = out_b_body["input"].as_array().unwrap();
+        assert!(
+            b_items.contains(&stray_out),
+            "无明确归属的 output 不擅自改写或错配"
+        );
+        assert_no_empty_name_function_call(b_items);
+        let converted_notes: Vec<&str> = b_items
+            .iter()
+            .filter(|i| i["type"] == "message")
+            .map(user_message_text)
+            .collect();
+        assert_eq!(
+            converted_notes.len(),
+            1,
+            "只生成空 name call 自身的说明，不伪造配对输出说明"
+        );
+        assert!(converted_notes[0].ends_with("{\"later\":1}"));
+        assert!(!converted_notes[0].contains("stray output"));
+
+        // C. 多个非空 call_id 的空 name 混在正常并行调用中：正常项连续不变，异常项全部转说明。
+        let bad1 = json!({"type": "function_call", "name": "", "call_id": "bad_1", "arguments": "{\"n\":1}"});
+        let good1 = json!({"type": "function_call", "name": "exec_command", "call_id": "g_1", "arguments": "{\"n\":0}"});
+        let bad2 = json!({"type": "function_call", "name": " ", "call_id": "bad_2", "arguments": "{\"n\":2}"});
+        let out_bad1 = json!({"type": "function_call_output", "call_id": "bad_1", "output": "unsupported call: bad_1"});
+        let out_g1 =
+            json!({"type": "function_call_output", "call_id": "g_1", "output": "good result"});
+        let out_bad2 = json!({"type": "function_call_output", "call_id": "bad_2", "output": "unsupported call: bad_2"});
+        let (c_body, c_report) = rewrite_public(vec![
+            bad1,
+            good1.clone(),
+            bad2,
+            out_bad1,
+            out_g1.clone(),
+            out_bad2,
+        ]);
+        assert!(c_report.changed());
+        assert_eq!(c_report.tool_rounds_repaired, 0);
+        assert_eq!(c_report.empty_function_names_normalized, 4);
+        let c_items = c_body["input"].as_array().unwrap();
+        assert_eq!(c_items.len(), 6);
+        assert_eq!(c_items[0], good1);
+        assert_eq!(c_items[1], out_g1);
+        assert_no_empty_name_function_call(c_items);
+        let notes: Vec<&str> = c_items[2..].iter().map(user_message_text).collect();
+        assert_eq!(notes.len(), 4);
+        for expected_tail in [
+            "{\"n\":1}",
+            "{\"n\":2}",
+            "unsupported call: bad_1",
+            "unsupported call: bad_2",
+        ] {
+            assert!(
+                notes.iter().any(|t| t.ends_with(expected_tail)),
+                "缺少原文结尾 {expected_tail}：{notes:?}"
+            );
+        }
     }
 }

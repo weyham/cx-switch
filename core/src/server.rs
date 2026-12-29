@@ -97,6 +97,7 @@ struct StatsInner {
     rewritten_requests: u64,
     orphan_outputs: u64,
     tool_rounds_repaired: u64,
+    empty_function_names_normalized: u64,
     empty_messages_dropped: u64,
     empty_parts_stripped: u64,
     agent_messages_normalized: u64,
@@ -166,6 +167,7 @@ impl Stats {
         }
         g.orphan_outputs += report.orphan_outputs as u64;
         g.tool_rounds_repaired += report.tool_rounds_repaired as u64;
+        g.empty_function_names_normalized += report.empty_function_names_normalized as u64;
         g.empty_messages_dropped += report.empty_messages_dropped as u64;
         g.empty_parts_stripped += report.empty_parts_stripped as u64;
         g.agent_messages_normalized += report.agent_messages_normalized as u64;
@@ -230,6 +232,7 @@ impl Stats {
             "rewritten_requests": g.rewritten_requests,
             "orphan_outputs": g.orphan_outputs,
             "tool_rounds_repaired": g.tool_rounds_repaired,
+            "empty_function_names_normalized": g.empty_function_names_normalized,
             "empty_messages_dropped": g.empty_messages_dropped,
             "empty_parts_stripped": g.empty_parts_stripped,
             "agent_messages_normalized": g.agent_messages_normalized,
@@ -781,7 +784,7 @@ fn log_request_complete(
 ) {
     let elapsed = started.elapsed().as_secs_f64() * 1000.0;
     log::info!(
-        "{} {} route={} originator={} status={} {:.0}ms bytes={}->{} orphan={} tool={} empty_msg={} empty_part={} empty_rs={} enc_strip={} note={} drop={} normalize={} agent_msg={} img_slim={} img_text={}",
+        "{} {} route={} originator={} status={} {:.0}ms bytes={}->{} orphan={} tool={} empty_msg={} empty_part={} empty_rs={} enc_strip={} note={} drop={} normalize={} agent_msg={} img_slim={} img_text={} empty_fn={}",
         req.method,
         path,
         route.name,
@@ -802,6 +805,7 @@ fn log_request_complete(
         report.agent_messages_normalized,
         report.images_slimmed,
         report.image_tool_results_text_only,
+        report.empty_function_names_normalized,
     );
     if !report.notes.is_empty() {
         log::info!("route={} 备注：{}", route.name, report.notes.join("; "));
