@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import UsageDialog from "./UsageDialog";
@@ -38,18 +38,34 @@ import {
 } from "./types";
 import "./App.css";
 
+interface UpdateBadge {
+  version: string;
+  ready: boolean;
+  manualOnly: boolean;
+}
+
+function deriveUpdateBadge(appInfo: AppInfo | null): UpdateBadge | null {
+  if (!appInfo) return null;
+  const st = appInfo.update_status;
+  const version = appInfo.available_version;
+  if (version && (st === "待安装" || st === "有更新" || st === "需手动下载")) {
+    return {
+      version,
+      ready: st === "待安装",
+      manualOnly: st === "需手动下载",
+    };
+  }
+  return null;
+}
+
 export default function App() {
   const [page, setPage] = useState<Page>("usage");
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
-  const [updateBadge, setUpdateBadge] = useState<{
-    version: string;
-    ready: boolean;
-    manualOnly: boolean;
-  } | null>(null);
   const [status, setStatus] = useState<Status | null>(null);
   const [balances, setBalances] = useState<RouteBalance[]>([]);
   const [usageDisplay, setUsageDisplay] = useState<UsageDisplay>("used");
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
+  const updateBadge = useMemo(() => deriveUpdateBadge(appInfo), [appInfo]);
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updateMessage, setUpdateMessage] = useState<string | null>(null);
   const [updateMessageKind, setUpdateMessageKind] = useState<"ok" | "err">("ok");
@@ -77,6 +93,8 @@ export default function App() {
   const [repairInput, setRepairInput] = useState("");
   const [preview, setPreview] = useState<PreviewState>(null);
   const previewRequest = useRef<{ stale: boolean } | null>(null);
+  const scanSeqRef = useRef(0);
+  const scanInFlightRef = useRef(false);
   const submittingRepairs = useRef(false);
   const [unifiedTasks, setUnifiedTasks] = useState<UnifiedTask[] | null>(null);
   const [unifiedBusy, setUnifiedBusy] = useState(false);
@@ -349,6 +367,8 @@ export default function App() {
       setUnifiedError("请先输入任务 ID 或深链，空输入不会执行全量诊断");
       return null;
     }
+    const seq = ++scanSeqRef.current;
+    scanInFlightRef.current = true;
     setUnifiedBusy(true);
     setScanning(true);
     setUnifiedError(null);
@@ -357,6 +377,7 @@ export default function App() {
         input: single ? trimmedTarget : null,
         includeArchived,
       });
+      if (seq !== scanSeqRef.current) return null;
       setUnifiedTasks(res.tasks);
       setDefaultModel(res.default_model);
       setUnifiedScannedAt(
@@ -364,11 +385,15 @@ export default function App() {
       );
       return res.tasks;
     } catch (e) {
+      if (seq !== scanSeqRef.current) return null;
       setUnifiedError(`${e}`);
       return null;
     } finally {
-      setUnifiedBusy(false);
-      setScanning(false);
+      if (seq === scanSeqRef.current) {
+        scanInFlightRef.current = false;
+        setUnifiedBusy(false);
+        setScanning(false);
+      }
     }
   };
 
@@ -424,21 +449,6 @@ export default function App() {
       /* 命令不可用：保持现状 */
     }
   }, []);
-
-  useEffect(() => {
-    if (!appInfo) return;
-    const st = appInfo.update_status;
-    const version = appInfo.available_version;
-    if (version && (st === "待安装" || st === "有更新" || st === "需手动下载")) {
-      setUpdateBadge({
-        version,
-        ready: st === "待安装",
-        manualOnly: st === "需手动下载",
-      });
-    } else {
-      setUpdateBadge(null);
-    }
-  }, [appInfo]);
 
   const handleProviderChangeReport = useCallback((report: ProviderChangeReport) => {
     if (report.enqueued === 0 && report.skipped.length > 0) {
@@ -500,9 +510,15 @@ export default function App() {
       setRepairProgress(payload);
     });
     const unlistenHidden = listen("panel-hidden", () => {
+      scanSeqRef.current += 1;
       setUnifiedTasks(null);
       setUnifiedError(null);
       setUnifiedScannedAt(null);
+      setScanning(false);
+      if (scanInFlightRef.current) {
+        scanInFlightRef.current = false;
+        setUnifiedBusy(false);
+      }
       setBatchSummary(null);
       pendingEnqueueSkipsRef.current = [];
       setPanelHiddenSeq((seq) => seq + 1);

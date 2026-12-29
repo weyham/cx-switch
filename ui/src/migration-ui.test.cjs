@@ -24,6 +24,8 @@ let resolvePreview;
 let nextEnqueueCount;
 let enqueueProviderChangeMock = null;
 let migrationOptionsMock = null;
+let unifiedScanMock = null;
+let appInfoMock = null;
 let validationMock = null;
 let imageListMock = null;
 let imageSlimSubmitMock = null;
@@ -79,12 +81,16 @@ const mocks = {
                 case 'get_entry_api_key_statuses': return { statuses: {} };
                 case 'get_aggregated_models': return { models: [], multi_agent_note: '' };
                 case 'get_compat_report': return null;
+                case 'get_app_info':
+                    if (appInfoMock) return appInfoMock();
+                    return {};
                 case 'get_status':
-                case 'get_runtime_info':
-                case 'get_app_info': return {};
+                case 'get_runtime_info': return {};
                 case 'get_balances': return { routes: [] };
                 case 'get_auto_repair_queue': return queue;
-                case 'scan_unified': return { default_model: 'selected-model', default_provider: target, tasks };
+                case 'scan_unified':
+                    if (unifiedScanMock) return unifiedScanMock(args);
+                    return { default_model: 'selected-model', default_provider: target, tasks };
                 case 'enqueue_unified_repairs': {
                     if (hold)
                         await hold;
@@ -207,6 +213,8 @@ function resetAppHarness() {
     rootOverride = null;
     enqueueProviderChangeMock = null;
     migrationOptionsMock = null;
+    unifiedScanMock = null;
+    appInfoMock = null;
     validationMock = null;
     imageListMock = null;
     imageSlimSubmitMock = null;
@@ -2571,4 +2579,110 @@ test('S1 两批提交中禁用顶部关闭与 Esc 取消且不在关窗后继续
     assert.equal(closeCount, 0);
     assert.equal(results.length, 1);
     assert.equal(results[0].report.enqueued, 2);
+});
+test('S2 panel-hidden 立即使迟到深扫失效、不复活结果且复位 busy', async () => {
+    resetAppHarness();
+    inventoryTasks = [{ threadId: 'scan-a', title: '任务A', project: 'demo', projectSource: 'assignment', cwdExists: true, source: 'normal' }];
+    let resolveScan;
+    unifiedScanMock = () => new Promise(r => { resolveScan = r; });
+    render();
+    await tick();
+    navigate('任务');
+    await tick();
+
+    buttonExact('深度诊断').onClick();
+    await tick();
+    assert.match(html, /诊断中…/);
+
+    events['panel-hidden']?.();
+    await tick();
+    assert.doesNotMatch(html, /上次深度诊断/);
+    assert.equal(buttonExact('深度诊断').disabled, false, 'panel-hidden 后不应卡在诊断中');
+
+    resolveScan({
+        default_model: 'selected-model', default_provider: 'openai',
+        tasks: [task('scan-a', { modelMismatch: 'old-m' })],
+    });
+    await tick();
+    await tick();
+    assert.doesNotMatch(html, /上次深度诊断/);
+    assert.doesNotMatch(html, /模型失效/);
+    assert.equal(buttonExact('深度诊断').disabled, false);
+});
+
+test('S2 隐藏后发起新单行扫描，旧全量迟到不覆盖新结果也不提前清 busy', async () => {
+    resetAppHarness();
+    inventoryTasks = [{ threadId: 'scan-a', title: '任务A', project: 'demo', projectSource: 'assignment', cwdExists: true, source: 'normal' }];
+    const pending = [];
+    unifiedScanMock = (args) => new Promise(r => { pending.push({ args, resolve: r }); });
+    render();
+    await tick();
+    navigate('任务');
+    await tick();
+
+    buttonExact('深度诊断').onClick();
+    await tick();
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].args.input, null);
+
+    events['panel-hidden']?.();
+    await tick();
+    byAria('诊断任务 scan-a').onClick();
+    await tick();
+    assert.equal(pending.length, 2);
+    assert.deepEqual(pending[1].args, { input: 'scan-a', includeArchived: false });
+    assert.match(html, /诊断中…/);
+
+    pending[0].resolve({
+        default_model: 'selected-model', default_provider: 'openai',
+        tasks: [task('old-full', { modelMismatch: 'old-m' })],
+    });
+    await tick();
+    await tick();
+    assert.doesNotMatch(html, /old-full/);
+    assert.doesNotMatch(html, /上次深度诊断/);
+    assert.match(html, /诊断中…/, '旧扫描 finally 不得提前结束新扫描 busy');
+
+    pending[1].resolve({
+        default_model: 'selected-model', default_provider: 'openai',
+        tasks: [task('scan-a', { modelMismatch: 'single-m' })],
+    });
+    await tick();
+    await tick();
+    assert.match(html, /上次深度诊断/);
+    assert.match(html, /模型失效/);
+    assert.match(html, /当前筛选：独立可修复 1 项/);
+    assert.doesNotMatch(html, /old-full/);
+    assert.equal(buttonExact('深度诊断').disabled, false);
+});
+
+test('S2 更新角标由 appInfo 直接派生，有更新/待安装/需手动下载/无更新切换正确', async () => {
+    resetAppHarness();
+    let info = {
+        version: '1.1.0', product: 'Codex Switch', repository: 'weyham/cx-switch', update_source: 'cdn',
+        update_status: '最新', update_note: '', available_version: null,
+    };
+    appInfoMock = async () => info;
+    render();
+    await tick();
+    await tick();
+    const settingsBtn = () => nodes.find(e => e.type === 'button' && e.props.className === 'side-settings-btn').props;
+    const dot = () => nodes.some(e => e.props?.className === 'nav-dot side-settings-dot');
+
+    assert.equal(settingsBtn().title, '打开设置');
+    assert.equal(dot(), false);
+
+    for (const [status, version, expectedTitle, expectedDot] of [
+        ['有更新', '1.2.0', '有更新 1.2.0 可用', true],
+        ['待安装', '1.2.0', '有更新 1.2.0 已就绪，可安装', true],
+        ['需手动下载', '1.2.0', '有更新 1.2.0 可用', true],
+        ['最新', null, '打开设置', false],
+    ]) {
+        info = { ...info, update_status: status, available_version: version };
+        events['update-availability']?.();
+        await tick();
+        await tick();
+        assert.equal(settingsBtn().title, expectedTitle, status);
+        assert.equal(dot(), expectedDot, status);
+    }
 });
