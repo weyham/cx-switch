@@ -1,8 +1,7 @@
 //! 只读诊断线程的模型与提供商是否匹配。
 //!
-//! 扫描全量 `~/.codex/sessions\**\*.jsonl`，按 thread 聚合（同 thread 多分片
-//! 合并到同一 task 的 files）。以状态库指向的活动分片为准，缺失时回退到
-//! 修改时间最新的分片。提供商冲突独立于模型目录，不能通过 resume 切换。
+//! 扫描会话分片，按 thread 聚合后以状态库指向的活动分片（缺失时回退修改时间
+//! 最新的分片）判定当前 provider/model。提供商问题独立于模型目录，不能通过 resume 切换。
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -11,7 +10,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use serde_json::{json, Value};
+use serde_json::Value;
 
 /// 自动审查（Guardian review）线程的 `thread_source` 标记：不进入普通修复结果。
 pub const GUARDIAN_REVIEW_SOURCE: &str = "guardian_review";
@@ -30,32 +29,14 @@ pub fn is_guardian_review_payload(payload: &Value) -> bool {
 
 use crate::rewrite::ModelInfo;
 
-/// 一个文件的扫描/修复结果。
+/// 一个 thread 的模型与提供商只读判定结果（供统一扫描汇总）。
 #[derive(Debug, Clone)]
-pub struct FileModelReport {
-    pub path: PathBuf,
-    /// 发现的字段路径（如 `thread_settings.model`、`session_meta.provenance.model`）。
-    pub fields: Vec<String>,
-    /// 修复后实际改了哪些字段。
-    pub changed_fields: Vec<String>,
-    /// 修复后的备份路径。
-    pub backup_path: Option<PathBuf>,
-    /// 文件内时间戳不可解析的 thread_settings_applied 记录数。
-    pub unparseable_authority: usize,
-    /// 读取/解析错误。
-    pub error: Option<String>,
-}
-
-/// 一个 thread 的聚合报告。
-#[derive(Debug, Clone)]
-pub struct TaskModelReport {
+pub(crate) struct TaskModelReport {
     pub thread_id: String,
-    /// 任务名（侧边栏标题 → 首条用户消息 → 前端回退短 id）。
+    /// 任务名（状态库标题 → 侧边栏标题 → 首条用户消息）。
     pub title: Option<String>,
-    /// 项目名：分片 session_meta.cwd 的目录名。
+    /// 项目名（状态库项目名回退链）。
     pub project: Option<String>,
-    /// 线程来源（state DB `thread_source`，如 `guardian_review`）。
-    pub thread_source: Option<String>,
     /// 任务 provider 未登记（不存在）或配置不可用（失效）时的 provider 标识。
     pub provider_mismatch: Option<String>,
     /// 模型在任务 provider 下不可用或前缀不兼容（模型失效）。
@@ -65,42 +46,6 @@ pub struct TaskModelReport {
     pub can_migrate: bool,
     /// 是否属于已归档任务（只读诊断，禁止自动修复或迁移）。
     pub archived: bool,
-    /// 活动分片的当前模型，缺失时为空字符串。
-    pub current_model: String,
-    pub target_model: String,
-    pub mismatch_count: usize,
-    /// 时间戳不可解析的权威记录总数（各分片合计）。
-    pub unparseable_authority: usize,
-    pub files: Vec<FileModelReport>,
-}
-
-impl TaskModelReport {
-    pub fn to_json(&self) -> Value {
-        json!({
-            "thread_id": self.thread_id,
-            "title": self.title,
-            "project": self.project,
-            "thread_source": self.thread_source,
-            "provider_mismatch": self.provider_mismatch,
-            "model_mismatch": self.model_mismatch,
-            "provider_issue_kind": self.provider_issue_kind,
-            "can_migrate": self.can_migrate,
-            "archived": self.archived,
-            "current_model": self.current_model,
-            "target_model": self.target_model,
-            "mismatch_count": self.mismatch_count,
-            "unparseable_authority": self.unparseable_authority,
-            "error": Value::Null,
-            "files": self.files.iter().map(|f| json!({
-                "path": f.path.to_string_lossy(),
-                "fields": f.fields,
-                "changed_fields": f.changed_fields,
-                "backup_path": f.backup_path.as_ref().map(|b| b.to_string_lossy()),
-                "unparseable_authority": f.unparseable_authority,
-                "error": f.error,
-            })).collect::<Vec<_>>(),
-        })
-    }
 }
 
 /// 单个已扫描文件的最小信息。
@@ -109,7 +54,6 @@ struct ScannedFile {
     path: PathBuf,
     /// 状态库无法定位活动分片时使用的修改时间。
     modified: Option<SystemTime>,
-    fields: Vec<(String, String)>,
     authority: RolloutAuthority,
     /// 本文件最后一条 turn_context 的模型（权威记录缺失时的回退：
     /// Codex resume 实际使用每轮持久化的模型绑定）。
@@ -137,66 +81,6 @@ fn extract_thread_id(payload: &Value) -> Option<&str> {
         .or_else(|| payload.pointer("/thread_id"))
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
-}
-
-/// 从 JSONL 的 payload 中提取模型相关字段路径和当前值。
-fn extract_model_fields(record: &Value, payload: &Value) -> Vec<(String, String)> {
-    let mut fields = Vec::new();
-    let record_type = record.get("type").and_then(Value::as_str);
-
-    // thread_settings.model
-    if let Some(model) = payload
-        .pointer("/thread_settings/model")
-        .and_then(Value::as_str)
-    {
-        fields.push(("thread_settings.model".to_string(), model.to_string()));
-    }
-
-    // world_state 是 Codex 恢复任务设置的主来源，同时存在直接 model 与
-    // settings.model 两种真实形态。
-    if record_type == Some("world_state") {
-        for (path, label) in [
-            (
-                "/state/collaboration_mode/model",
-                "world_state.state.collaboration_mode.model",
-            ),
-            (
-                "/state/collaboration_mode/settings/model",
-                "world_state.state.collaboration_mode.settings.model",
-            ),
-        ] {
-            if let Some(model) = payload.pointer(path).and_then(Value::as_str) {
-                fields.push((label.to_string(), model.to_string()));
-            }
-        }
-    }
-
-    // turn_context 的 payload.model 是每轮请求的持久化模型绑定。
-    if record_type == Some("turn_context") {
-        if let Some(model) = payload.pointer("/model").and_then(Value::as_str) {
-            fields.push(("turn_context.payload.model".to_string(), model.to_string()));
-        }
-    }
-
-    // 只在 session_meta 行提取 provenance.model；event_msg 中不存在这个字段。
-    // payload.model_provider 单独判定，不能拿它和可用模型目录比较。
-    if record_type == Some("session_meta") {
-        if let Some(model) = payload
-            .pointer("/base_instructions/provenance/model")
-            .and_then(Value::as_str)
-        {
-            fields.push((
-                "session_meta.base_instructions.provenance.model".to_string(),
-                model.to_string(),
-            ));
-        }
-    }
-    fields
-}
-
-/// 仅已知且不在目录中的模型构成模型不匹配。
-pub(crate) fn model_mismatches(model: &str, info: &ModelInfo) -> bool {
-    !model.trim().is_empty() && !info.available_models.contains(model)
 }
 
 /// 判断记录是否为权威线程设置事件。
@@ -253,7 +137,6 @@ pub(crate) struct RolloutAuthority {
     pub(crate) provider: Option<String>,
     pub(crate) cwd: Option<PathBuf>,
     pub(crate) guardian: bool,
-    unparseable: usize,
 }
 
 impl RolloutAuthority {
@@ -281,7 +164,6 @@ impl RolloutAuthority {
             return;
         }
         if !has_parseable_rfc3339_timestamp(record) {
-            self.unparseable += 1;
             return;
         }
         if let Some(model) = payload
@@ -1059,21 +941,6 @@ fn active_shard<'a>(files: &'a [ScannedFile], preferred: Option<&Path>) -> Optio
     files.iter().max_by_key(|f| (f.modified, &f.path))
 }
 
-/// 扫描会话目录，返回模型或提供商不匹配的线程（供集成测试与只读诊断复用）。
-/// 历史分片只参与明细展示。
-pub fn scan_model_mismatches(sessions_root: &Path, info: &ModelInfo) -> Vec<TaskModelReport> {
-    scan_for_threads(sessions_root, info, None)
-}
-
-/// 自动扫描仅解析目标线程的模型元数据。完整扫描保留历史明细和标题回退。
-pub(crate) fn scan_for_threads(
-    sessions_root: &Path,
-    info: &ModelInfo,
-    selected: Option<&HashSet<String>>,
-) -> Vec<TaskModelReport> {
-    scan_for_threads_with_options(sessions_root, info, selected, false)
-}
-
 /// 支持可选纳入 `archived_sessions`（归档任务仅只读诊断，`can_migrate` 恒为 `false`）。
 pub(crate) fn scan_for_threads_with_options(
     sessions_root: &Path,
@@ -1120,8 +987,6 @@ pub(crate) fn scan_for_threads_with_options(
                 let mut thread_id = String::new();
                 let mut project: Option<String> = None;
                 let mut first_user_message: Option<String> = None;
-                let mut mismatched: Vec<(String, String)> = Vec::new();
-                let mut seen_fields: HashSet<String> = HashSet::new();
                 let mut authority = RolloutAuthority::default();
                 let mut last_turn_context_model: Option<String> = None;
                 let mut guardian = false;
@@ -1173,11 +1038,6 @@ pub(crate) fn scan_for_threads_with_options(
                             last_turn_context_model = Some(model.to_string());
                         }
                     }
-                    for (field, model) in extract_model_fields(&record, payload) {
-                        if model_mismatches(&model, info) && seen_fields.insert(field.clone()) {
-                            mismatched.push((field, model));
-                        }
-                    }
                 }
 
                 // 线程级判定需要看到该线程的所有分片（最新分片可能完全干净，
@@ -1196,7 +1056,6 @@ pub(crate) fn scan_for_threads_with_options(
                     entry.files.push(ScannedFile {
                         path: p.clone(),
                         modified: p.metadata().and_then(|m| m.modified()).ok(),
-                        fields: mismatched,
                         authority,
                         last_turn_context_model,
                     });
@@ -1205,9 +1064,8 @@ pub(crate) fn scan_for_threads_with_options(
         }
     }
 
-    // 展示信息第一档：app-server 状态库（threads.name → title；projects.name
-    // 连表取项目名）。global-state JSON 的自动摘要、rollout 首条用户消息、
-    // cwd 目录名依次作为回退。全部只读、全容错。
+    // 标题回退：状态库（name → title）→ global-state 侧边栏描述 → 首条用户消息。
+    // 项目名仅取状态库 projects 连表，不从 cwd 推断归属。全部只读、全容错。
     let sidebar_titles = load_sidebar_titles(sessions_root);
     let registry = load_provider_registry_status(
         sessions_codex_home(sessions_root),
@@ -1215,7 +1073,7 @@ pub(crate) fn scan_for_threads_with_options(
         Some(&halcyon_models_from_info(info)),
     );
 
-    let mut tasks: Vec<TaskModelReport> = thread_map
+    thread_map
         .into_iter()
         .filter_map(|(thread_id, scanned)| {
             let thread_source = state_db.sources.get(&thread_id).cloned();
@@ -1247,11 +1105,7 @@ pub(crate) fn scan_for_threads_with_options(
                 &registry,
                 Some(info),
             );
-            let provider_mismatch = issue.provider_mismatch;
-            let model_mismatch = issue.model_mismatch;
-            let provider_issue_kind = issue.provider_issue_kind;
-            let model_issue = model_mismatch.is_some();
-            if !model_issue && provider_mismatch.is_none() {
+            if issue.model_mismatch.is_none() && issue.provider_mismatch.is_none() {
                 return None;
             }
             let (base_can_migrate, _) =
@@ -1279,27 +1133,6 @@ pub(crate) fn scan_for_threads_with_options(
                         })
                 });
 
-            let unparseable_authority = scanned.files.iter().map(|f| f.authority.unparseable).sum();
-            let mut files: Vec<ScannedFile> = scanned
-                .files
-                .into_iter()
-                .filter(|f| model_issue && !f.fields.is_empty())
-                .collect();
-            files.sort_by(|a, b| a.path.cmp(&b.path));
-
-            let mismatch_count = files.iter().map(|f| f.fields.len()).sum();
-            let mut file_reports = Vec::new();
-            for file in files {
-                file_reports.push(FileModelReport {
-                    path: file.path,
-                    fields: file.fields.into_iter().map(|(f, _)| f).collect(),
-                    changed_fields: Vec::new(),
-                    backup_path: None,
-                    unparseable_authority: file.authority.unparseable,
-                    error: None,
-                });
-            }
-
             // 标题回退链：侧边栏标题 → 首条用户消息；都没有则留 None，
             // 由前端回退到短 thread id。
             let title = state_db
@@ -1317,24 +1150,12 @@ pub(crate) fn scan_for_threads_with_options(
                 thread_id,
                 title,
                 project,
-                thread_source,
-                provider_mismatch,
-                model_mismatch,
-                provider_issue_kind,
+                provider_mismatch: issue.provider_mismatch,
+                model_mismatch: issue.model_mismatch,
+                provider_issue_kind: issue.provider_issue_kind,
                 can_migrate,
                 archived,
-                current_model,
-                target_model: info.default_model.clone(),
-                mismatch_count,
-                unparseable_authority,
-                files: file_reports,
             })
         })
-        .collect();
-    tasks.sort_by(|a, b| {
-        b.mismatch_count
-            .cmp(&a.mismatch_count)
-            .then_with(|| a.thread_id.cmp(&b.thread_id))
-    });
-    tasks
+        .collect()
 }
