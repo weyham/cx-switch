@@ -81,45 +81,45 @@ export default function SettingsPanel({
         <h3>{currentLabel}</h3>
       </header>
       <div className="settings-panel-body">
-        {(activeTab === "general" || activeTab === "entries") && (
-<SettingsPage
-section={activeTab}
-rows={rows}
-base={base}
-addr={addr}
-saving={saving}
-message={message}
-setMessage={setMessage}
-runtimeInfo={runtimeInfo}
-runtimeError={runtimeError}
-keyStatuses={keyStatuses}
-aggregatedModels={aggregatedModels}
-multiAgentNote={multiAgentNote}
-onRefreshKeys={onRefreshKeys}
-onRefreshAggregated={onRefreshAggregated}
-onPersistConfig={onPersistConfig}
-onEditUsage={onEditUsage}
-/>
-)}
-{(activeTab === "compat" || activeTab === "about") && (
-<AboutPage
-section={activeTab}
-appInfo={appInfo}
-busy={updateBusy}
-message={updateMessage}
-messageKind={updateMessageKind}
-onCheck={onCheckUpdate}
-onDownload={onDownloadUpdate}
-onInstall={onInstallUpdate}
-onOpenExternal={onOpenExternal}
-compatReport={compatReport}
-compatBusy={compatBusy}
-compatCopied={compatCopied}
-onRunCompatCheck={onRunCompatCheck}
-onCopyCompatSummary={onCopyCompatSummary}
-/>
-)}
-        </div>
+                {(activeTab === "general" || activeTab === "entries") && (
+          <SettingsPage
+            section={activeTab}
+            rows={rows}
+            base={base}
+            addr={addr}
+            saving={saving}
+            message={message}
+            setMessage={setMessage}
+            runtimeInfo={runtimeInfo}
+            runtimeError={runtimeError}
+            keyStatuses={keyStatuses}
+            aggregatedModels={aggregatedModels}
+            multiAgentNote={multiAgentNote}
+            onRefreshKeys={onRefreshKeys}
+            onRefreshAggregated={onRefreshAggregated}
+            onPersistConfig={onPersistConfig}
+            onEditUsage={onEditUsage}
+          />
+        )}
+        {(activeTab === "compat" || activeTab === "about") && (
+          <AboutPage
+            section={activeTab}
+            appInfo={appInfo}
+            busy={updateBusy}
+            message={updateMessage}
+            messageKind={updateMessageKind}
+            onCheck={onCheckUpdate}
+            onDownload={onDownloadUpdate}
+            onInstall={onInstallUpdate}
+            onOpenExternal={onOpenExternal}
+            compatReport={compatReport}
+            compatBusy={compatBusy}
+            compatCopied={compatCopied}
+            onRunCompatCheck={onRunCompatCheck}
+            onCopyCompatSummary={onCopyCompatSummary}
+          />
+        )}
+      </div>
     </div>
   );
 }

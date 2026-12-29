@@ -38,6 +38,7 @@ import {
   type UsageDisplay,
 } from "./types";
 import { applyBatchOutcomesToTasks } from "./taskMerge";
+import { restoreReturnFocus, type FocusTargetLike } from "./focusRestore";
 import {
   SIDEBAR_DEFAULT_WIDTH,
   SIDEBAR_KEY_STEP,
@@ -131,7 +132,8 @@ export default function App() {
   const settingsOpenRef = useRef(false);
   const returnPageRef = useRef<Page>(page);
   const pageRef = useRef<Page>(page);
-  const returnFocusRef = useRef<{ focus?: () => void } | null>(null);
+  const returnFocusRef = useRef<FocusTargetLike | null>(null);
+  const sideSettingsBtnRef = useRef<HTMLButtonElement>(null);
   const backBtnRef = useRef<HTMLButtonElement>(null);
   const prevSettingsOpenRef = useRef(false);
   const [lastSettingsTab, setLastSettingsTab] = useState<SettingsTab>("general");
@@ -146,7 +148,7 @@ export default function App() {
       settingsOpenRef.current = true;
       returnPageRef.current = pageRef.current;
       if (typeof document !== "undefined") {
-        returnFocusRef.current = document.activeElement as { focus?: () => void } | null;
+        returnFocusRef.current = document.activeElement as FocusTargetLike | null;
       }
       setSettingsEverOpened(true);
     }
@@ -164,16 +166,13 @@ export default function App() {
   useEffect(() => {
     const isOpen = settingsTab !== null;
     if (!prevSettingsOpenRef.current && isOpen) {
-      backBtnRef.current?.focus?.();
+      backBtnRef.current?.focus({ preventScroll: true });
     } else if (prevSettingsOpenRef.current && !isOpen) {
-      const target = returnFocusRef.current;
-      if (target && typeof target.focus === "function") {
-        try {
-          target.focus();
-        } catch {
-          /* 忽略焦点恢复失败 */
-        }
-      }
+      restoreReturnFocus(
+        returnFocusRef.current,
+        sideSettingsBtnRef.current,
+        typeof document !== "undefined" ? document.body : undefined,
+      );
     }
     prevSettingsOpenRef.current = isOpen;
   }, [settingsTab]);
@@ -785,96 +784,97 @@ export default function App() {
           </div>
           {addr && <div className="brand-addr">{addr}</div>}
         </div>
-        {settingsTab === null ? (
+                {settingsTab === null ? (
           <>
-<nav className="nav">
-{(
-[
-["usage", "用量"],
-["repair", "任务"],
-["log", "记录"],
-] as [Page, string][]
-).map(([key, label]) => (
-<button
-key={key}
-className={`nav-item ${page === key ? "active" : ""}`}
-onClick={() => setPage(key)}
->
-{label}
-</button>
-))}
-</nav>
-  
-<div className="side-footer">
-<button
-type="button"
-className="side-settings-btn"
-title={
-updateBadge
-? updateBadge.ready
-? `有更新 ${updateBadge.version} 已就绪，可安装`
-: `有更新 ${updateBadge.version} 可用`
-: "打开设置"
-}
-onClick={() => openSettings("general")}
->
-<span className="side-settings-left">
-<svg
-width="15"
-height="15"
-viewBox="0 0 24 24"
-fill="none"
-stroke="currentColor"
-strokeWidth="1.9"
-strokeLinecap="round"
-strokeLinejoin="round"
-aria-hidden="true"
->
-<circle cx="12" cy="12" r="3" />
-<path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
-</svg>
-<span>设置</span>
-{updateBadge && <span className="nav-dot side-settings-dot" />}
-</span>
-<span className="side-settings-ver">v{appInfo?.version ?? "1.1.0"}</span>
-</button>
-</div>
+            <nav className="nav">
+              {(
+                [
+                  ["usage", "用量"],
+                  ["repair", "任务"],
+                  ["log", "记录"],
+                ] as [Page, string][]
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  className={`nav-item ${page === key ? "active" : ""}`}
+                  onClick={() => setPage(key)}
+                >
+                  {label}
+                </button>
+              ))}
+            </nav>
+
+            <div className="side-footer">
+              <button
+                ref={sideSettingsBtnRef}
+                type="button"
+                className="side-settings-btn"
+                title={
+                  updateBadge
+                    ? updateBadge.ready
+                      ? `有更新 ${updateBadge.version} 已就绪，可安装`
+                      : `有更新 ${updateBadge.version} 可用`
+                    : "打开设置"
+                }
+                onClick={() => openSettings("general")}
+              >
+                <span className="side-settings-left">
+                  <svg
+                    width="15"
+                    height="15"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.9"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <circle cx="12" cy="12" r="3" />
+                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+                  </svg>
+                  <span>设置</span>
+                  {updateBadge && <span className="nav-dot side-settings-dot" />}
+                </span>
+                <span className="side-settings-ver">v{appInfo?.version ?? "1.1.0"}</span>
+              </button>
+            </div>
           </>
         ) : (
           <>
-<button
-ref={backBtnRef}
-type="button"
-className="side-back-btn"
-autoFocus
-onClick={closeSettings}
->
-←返回应用
-</button>
-<nav className="settings-side-nav" aria-label="设置分类" onKeyDown={handleSettingsNavKeyDown}>
-{SETTINGS_NAV.map(([key, label]) => (
-<button
-key={key}
-type="button"
-data-tab={key}
-className={`settings-nav-item ${settingsTab === key ? "active" : ""}`}
-aria-current={settingsTab === key ? "page" : undefined}
-onClick={() => openSettings(key)}
->
-<span>{label}</span>
-{key === "about" && updateBadge && (
-<span
-className="nav-dot"
-title={
-updateBadge.ready
-? `有更新 ${updateBadge.version} 已就绪，可安装`
-: `有更新 ${updateBadge.version} 可用`
-}
-/>
-        )}
-</button>
-))}
-</nav>
+            <button
+              ref={backBtnRef}
+              type="button"
+              className="side-back-btn"
+              autoFocus
+              onClick={closeSettings}
+            >
+              ←返回应用
+            </button>
+            <nav className="settings-side-nav" aria-label="设置分类" onKeyDown={handleSettingsNavKeyDown}>
+              {SETTINGS_NAV.map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  data-tab={key}
+                  className={`settings-nav-item ${settingsTab === key ? "active" : ""}`}
+                  aria-current={settingsTab === key ? "page" : undefined}
+                  onClick={() => openSettings(key)}
+                >
+                  <span>{label}</span>
+                  {key === "about" && updateBadge && (
+                    <span
+                      className="nav-dot"
+                      title={
+                        updateBadge.ready
+                          ? `有更新 ${updateBadge.version} 已就绪，可安装`
+                          : `有更新 ${updateBadge.version} 可用`
+                      }
+                    />
+                  )}
+                </button>
+              ))}
+            </nav>
           </>
         )}
       </aside>

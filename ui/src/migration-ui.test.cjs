@@ -4541,3 +4541,29 @@ test('A 偏好边界：1280拖480缩窗500锁死时按键或无效拖拽不覆�
         w.restore();
     }
 });
+test('返回焦点纯函数：优先文档内可用原目标，detached/body/disabled 回退主侧栏设置按钮并 preventScroll', () => {
+    const fr = loadTsModule(path.join(__dirname, 'focusRestore.ts'));
+    const fakeBody = { tag: 'BODY' };
+    const calls = [];
+    const makeEl = (isConnected, extra = {}) => ({ isConnected, focus: (opts) => calls.push([opts]), ...extra });
+
+    const sideFallback = makeEl(true);
+    const connectedPref = makeEl(true);
+    assert.equal(fr.resolveReturnFocusTarget(connectedPref, sideFallback, fakeBody), connectedPref, '仍在文档内的原目标优先');
+    assert.equal(fr.resolveReturnFocusTarget(makeEl(false), sideFallback, fakeBody), sideFallback, 'detached 原目标回退主侧栏设置按钮');
+    assert.equal(fr.resolveReturnFocusTarget(fakeBody, sideFallback, fakeBody), sideFallback, '原目标是 BODY（无有效焦点）时回退主侧栏设置按钮');
+    assert.equal(fr.resolveReturnFocusTarget(makeEl(true, { disabled: true }), sideFallback, fakeBody), sideFallback, '禁用控件视为不可聚焦并回退');
+    assert.equal(fr.resolveReturnFocusTarget(null, sideFallback, fakeBody), sideFallback);
+
+    calls.length = 0;
+    const ok1 = fr.restoreReturnFocus(makeEl(false), sideFallback, fakeBody);
+    assert.equal(ok1, true);
+    assert.deepEqual(calls, [[{ preventScroll: true }]], '回退按钮 focus 必须带 preventScroll:true');
+
+    calls.length = 0;
+    fr.restoreReturnFocus(connectedPref, sideFallback, fakeBody);
+    assert.deepEqual(calls, [[{ preventScroll: true }]], '原目标恢复同样带 preventScroll:true');
+
+    // 两者均不可用时安全返回 false 不抛错
+    assert.equal(fr.restoreReturnFocus(makeEl(false), makeEl(false), fakeBody), false);
+});
