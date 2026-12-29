@@ -886,7 +886,7 @@ impl AutoRepair {
             default_model: tm.to_string(),
             available_models: [tm.to_string()].into_iter().collect(),
         };
-        let inventory = crate::task_center::list_tasks(
+        let inventory = crate::task_center::list_tasks_meta(
             codex_home,
             None,
             &crate::task_center::TaskFilter {
@@ -1104,7 +1104,7 @@ impl AutoRepair {
         mut records: Vec<RepairRecord>,
     ) -> Vec<RepairRecord> {
         let ownership: std::collections::HashMap<String, (Option<String>, Option<String>)> =
-            crate::task_center::list_tasks(
+            crate::task_center::list_tasks_meta(
                 codex_home,
                 None,
                 &crate::task_center::TaskFilter {
@@ -1157,7 +1157,7 @@ impl AutoRepair {
             return Err("发现未完成的迁移，请先核对相邻备份并恢复".to_string());
         }
 
-        let inventory = crate::task_center::list_tasks(
+        let inventory = crate::task_center::list_tasks_meta(
             codex_home,
             None,
             &crate::task_center::TaskFilter {
@@ -1786,7 +1786,7 @@ impl AutoRepair {
         let sessions = crate::codex_paths::sessions_dir(codex_home);
         let display = crate::model_repair::load_display_index(&sessions);
         let current_ownership: std::collections::HashMap<String, (Option<String>, Option<String>)> =
-            crate::task_center::list_tasks(
+            crate::task_center::list_tasks_meta(
                 codex_home,
                 None,
                 &crate::task_center::TaskFilter {
@@ -4631,6 +4631,33 @@ mod tests {
         assert_eq!(
             cwd_resume_skip_reason("no rollout found"),
             Some("找不到任务历史文件")
+        );
+    }
+
+    #[test]
+    fn s3_perf_execute_batch_current_ownership_avoids_full_inventory_scan_file() {
+        let _serial = crate::MIGRATION_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let f = setup_model_provider_fixture(
+            "openai",
+            "gpt-5",
+            &["hcy-kimi/k3.2-flash", "gpt-5"],
+            "halcyon",
+            "hcy-kimi2/k3.2-flash",
+        );
+        let mut ar = AutoRepair::load(&f.data_dir);
+        queue_model_item(&mut ar, &f.tid, Some(("halcyon", "hcy-kimi/k3.2-flash")));
+        crate::repair::reset_test_io_counters();
+        let summary =
+            ar.execute_with_probe_summary(None, &f.work, &f.home, &mut |_, _, _, _, _| {}, |_| {
+                false
+            });
+        assert_eq!(summary.done, 1, "{summary:?}");
+        assert_eq!(
+            crate::repair::test_io_counters(),
+            (0, 0),
+            "execute_with_probe_summary 起始的 current_ownership 不得跑全量图片/scan_file 扫描"
         );
     }
 }

@@ -1685,6 +1685,12 @@ pub async fn manage_codex_tasks(
 
     let outcomes = tauri::async_runtime::spawn_blocking(move || {
         let _gate = gate;
+        // 批量删除前备份只读一次分片首行索引供全部 tid 复用，避免每个 tid 重扫全部目录（O(K×N) → O(N)）。
+        let backup_index = if do_backup {
+            Some(halcyon_core::task_center::index_shard_paths_by_owner(&home))
+        } else {
+            None
+        };
         let outcomes = appserver::execute_batch_actions(
             &codex_exe,
             &home,
@@ -1694,7 +1700,10 @@ pub async fn manage_codex_tasks(
                 if !do_backup {
                     return Ok(None);
                 }
-                let shards = halcyon_core::task_center::collect_thread_shard_paths(&home, tid);
+                let shards = backup_index
+                    .as_ref()
+                    .and_then(|m| m.get(tid).cloned())
+                    .unwrap_or_default();
                 let backup_dir = halcyon_core::task_center::backup_thread_shards(
                     &data_dir, &home, tid, &shards,
                 )?;

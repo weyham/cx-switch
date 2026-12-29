@@ -239,15 +239,15 @@ pub fn scan_selected_with_options(
             if compressed {
                 continue;
             }
-            let scan = crate::repair::scan_file(&p);
-            if scan.image_outputs == 0 {
+            let image_outputs = crate::repair::count_slimmable_images(&p);
+            if image_outputs == 0 {
                 continue;
             }
             let entry = map.entry(thread_id).or_default();
             if entry.project.is_none() {
                 entry.project = project;
             }
-            entry.oversized_images += scan.image_outputs;
+            entry.oversized_images += image_outputs;
         }
     }
 

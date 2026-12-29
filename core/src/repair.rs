@@ -343,8 +343,31 @@ fn payload_of(line: &str) -> Option<Value> {
     record.get("payload").cloned()
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SCAN_FILE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_IMAGE_COUNT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_test_io_counters() {
+    TEST_SCAN_FILE_CALLS.with(|c| c.set(0));
+    TEST_IMAGE_COUNT_SCANS.with(|c| c.set(0));
+}
+
+/// 返回 `(scan_file 全内容扫描次数, 轻量图片计数扫描次数)`（线程局部，并行测试互不影响）。
+#[cfg(test)]
+pub(crate) fn test_io_counters() -> (usize, usize) {
+    (
+        TEST_SCAN_FILE_CALLS.with(std::cell::Cell::get),
+        TEST_IMAGE_COUNT_SCANS.with(std::cell::Cell::get),
+    )
+}
+
 /// 扫描一个文件里的坏条目（支持 `.jsonl` 与 `.jsonl.zst` 只读诊断）。
 pub fn scan_file(path: &Path) -> ScanResult {
+    #[cfg(test)]
+    TEST_SCAN_FILE_CALLS.with(|c| c.set(c.get() + 1));
     let mut result = ScanResult::default();
     let Ok(text) = read_shard_text_limited(path, MAX_SHARD_READ_BYTES) else {
         return result;
@@ -423,6 +446,22 @@ pub fn scan_file(path: &Path) -> ScanResult {
             .push(format!("工具回合需修补 {} 处", result.tool_rounds));
     }
     result
+}
+
+/// 仅统计可瘦身图片行数：结果与 `scan_file(path).image_outputs` 完全一致，
+/// 但不解析未超阈值的小行、不累计全部 payload、不执行无关的内容形态与工具回合检测。
+pub(crate) fn count_slimmable_images(path: &Path) -> usize {
+    #[cfg(test)]
+    TEST_IMAGE_COUNT_SCANS.with(|c| c.set(c.get() + 1));
+    let Ok(text) = read_shard_text_limited(path, MAX_SHARD_READ_BYTES) else {
+        return 0;
+    };
+    text.lines()
+        .filter(|line| {
+            line.len() > crate::codex_paths::MIN_SLIMMABLE_IMAGE_LINE_BYTES
+                && payload_of(line).is_some_and(|p| is_slimmable_image_line(line, &p))
+        })
+        .count()
 }
 
 /// 图片瘦身（离线）结果。
@@ -979,4 +1018,41 @@ pub fn collect_thread_files(roots: &[PathBuf], thread_id: &str) -> Vec<PathBuf> 
         )
     });
     matches
+}
+
+#[cfg(test)]
+mod slim_count_tests {
+    #[test]
+    fn slim_image_count_matches_scan_file_on_boundary_and_decoys() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("a.jsonl");
+        let zst = dir.path().join("b.jsonl.zst");
+        let mk_img = |pad: usize| -> String {
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {"type": "function_call_output", "call_id": "c1", "output": [{"type": "input_image", "image_url": format!("data:image/png;base64,{}", "A".repeat(pad))}]}
+            })
+            .to_string()
+        };
+        let mut lines = Vec::new();
+        for pad in [100, 64_800, 65_000, 70_000] {
+            lines.push(mk_img(pad));
+        }
+        // 超阈值但不是图片输出，以及包含转义字样行。
+        lines.push(
+            serde_json::json!({"type": "response_item", "payload": {"type": "message", "content": [{"type": "input_text", "text": format!("input_image {}", "x".repeat(70_000))}]}})
+                .to_string(),
+        );
+        lines.push("not-json-with-input_image".to_string() + &"y".repeat(70_000));
+        let body = lines.join("\r\n") + "\r\n";
+        std::fs::write(&plain, body.as_bytes()).unwrap();
+        std::fs::write(&zst, zstd::stream::encode_all(body.as_bytes(), 3).unwrap()).unwrap();
+        for p in [&plain, &zst] {
+            assert_eq!(
+                super::count_slimmable_images(p),
+                super::scan_file(p).image_outputs,
+                "轻量计数必须与 scan_file.image_outputs 一致: {p:?}"
+            );
+        }
+    }
 }

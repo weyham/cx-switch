@@ -276,7 +276,32 @@ fn load_db_threads(sessions_root: &Path) -> (Vec<DbThreadRow>, bool, HashMap<Str
     (rows_out, migration_schema, project_names)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SHARD_META_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_test_shard_meta_scans() {
+    TEST_SHARD_META_SCANS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn test_shard_meta_scans() -> usize {
+    TEST_SHARD_META_SCANS.with(std::cell::Cell::get)
+}
+
 fn scan_shard_metadata(path: &Path, in_archived_dir: bool) -> Option<ScannedShard> {
+    scan_shard_metadata_inner(path, in_archived_dir, true)
+}
+
+fn scan_shard_metadata_inner(
+    path: &Path,
+    in_archived_dir: bool,
+    include_images: bool,
+) -> Option<ScannedShard> {
+    #[cfg(test)]
+    TEST_SHARD_META_SCANS.with(|c| c.set(c.get() + 1));
     let meta = std::fs::metadata(path).ok()?;
     let bytes = meta.len();
     let compressed = is_compressed_shard(path);
@@ -375,7 +400,11 @@ fn scan_shard_metadata(path: &Path, in_archived_dir: bool) -> Option<ScannedShar
                 });
             }
         }
-        crate::repair::scan_file(path).image_outputs
+        if include_images {
+            crate::repair::count_slimmable_images(path)
+        } else {
+            0
+        }
     };
 
     Some(ScannedShard {
@@ -395,7 +424,7 @@ fn scan_shard_metadata(path: &Path, in_archived_dir: bool) -> Option<ScannedShar
     })
 }
 
-fn collect_all_shards(codex_home: &Path) -> Vec<ScannedShard> {
+fn collect_all_shards(codex_home: &Path, include_images: bool) -> Vec<ScannedShard> {
     let mut shards = Vec::new();
     let mut stack = Vec::new();
     let sessions_root = crate::codex_paths::sessions_dir(codex_home);
@@ -415,7 +444,12 @@ fn collect_all_shards(codex_home: &Path) -> Vec<ScannedShard> {
             if p.is_dir() {
                 stack.push((p, in_archived));
             } else if is_rollout_shard(&p) {
-                if let Some(shard) = scan_shard_metadata(&p, in_archived) {
+                let shard = if include_images {
+                    scan_shard_metadata(&p, in_archived)
+                } else {
+                    scan_shard_metadata_inner(&p, in_archived, false)
+                };
+                if let Some(shard) = shard {
                     shards.push(shard);
                 }
             }
@@ -511,11 +545,20 @@ fn build_inventory(
     info: Option<&ModelInfo>,
     data_dir: Option<&Path>,
 ) -> Vec<BuiltTask> {
+    build_inventory_with_images(codex_home, info, data_dir, true)
+}
+
+fn build_inventory_with_images(
+    codex_home: &Path,
+    info: Option<&ModelInfo>,
+    data_dir: Option<&Path>,
+    include_images: bool,
+) -> Vec<BuiltTask> {
     let sessions_root = crate::codex_paths::sessions_dir(codex_home);
     let display = load_display_index(&sessions_root);
     let (db_rows, migration_schema, project_names) = load_db_threads(&sessions_root);
     let assignment_projects = crate::model_repair::global_project_names(codex_home);
-    let shards = collect_all_shards(codex_home);
+    let shards = collect_all_shards(codex_home, include_images);
 
     // 全局父分片引用表（优先按 `(owner_id, ref_id)` 隔离，未命中时回退全局表以兼容跨线程 fork）：
     // - is_parent_of_others：仅在存在不同 thread_id 引用时为 true，避免误标同线程续写分片；
@@ -1126,6 +1169,21 @@ fn list_tasks_inner(
         .collect()
 }
 
+/// 元数据/子集入队轻量列表：与 `list_tasks` 共用 `build_one_task` 与 `resolve_parent_projects`，
+/// 保证除 `oversized_images` 外的字段、排序与过滤完全一致；调用方不得读取 `oversized_images`
+/// 或传入依赖该字段的 `status = "has_images"` 过滤。
+pub(crate) fn list_tasks_meta(
+    codex_home: &Path,
+    info: Option<&ModelInfo>,
+    filter: &TaskFilter,
+) -> Vec<TaskSummary> {
+    build_inventory_with_images(codex_home, info, None, false)
+        .into_iter()
+        .map(|b| b.summary)
+        .filter(|t| matches_filter(t, filter))
+        .collect()
+}
+
 /// 列出 Codex 任务中心的任务摘要（纯只读，不读取 CXS 管理目录标记）。
 pub fn list_tasks(
     codex_home: &Path,
@@ -1189,13 +1247,54 @@ pub fn get_task_detail_with_data_dir(
 }
 
 /// 获取指定任务在 `codex_home` 内归属的全部物理分片路径（供删前备份与目录定位用）。
+pub fn index_shard_paths_by_owner(codex_home: &Path) -> HashMap<String, Vec<PathBuf>> {
+    let mut map: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut stack = Vec::new();
+    for root in [
+        crate::codex_paths::sessions_dir(codex_home),
+        crate::codex_paths::archived_sessions_dir(codex_home),
+    ] {
+        if root.is_dir() {
+            stack.push(root);
+        }
+    }
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if is_rollout_shard(&p) {
+                let Ok(first) = crate::repair::read_shard_first_line(&p) else {
+                    continue;
+                };
+                let Ok(record) = serde_json::from_str::<Value>(&first) else {
+                    continue;
+                };
+                let owner = record
+                    .get("payload")
+                    .and_then(|pl| pl.get("id").or_else(|| pl.get("session_id")))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if let Some(owner) = owner {
+                    map.entry(owner).or_default().push(p);
+                }
+            }
+        }
+    }
+    for paths in map.values_mut() {
+        paths.sort();
+    }
+    map
+}
+
 pub fn collect_thread_shard_paths(codex_home: &Path, thread_id: &str) -> Vec<PathBuf> {
     let tid = crate::repair::parse_thread_id(thread_id);
-    collect_all_shards(codex_home)
-        .into_iter()
-        .filter(|s| s.owner_id.as_deref() == Some(tid.as_str()))
-        .map(|s| s.path)
-        .collect()
+    index_shard_paths_by_owner(codex_home)
+        .remove(&tid)
+        .unwrap_or_default()
 }
 
 fn valid_backup_thread_id(thread_id: &str) -> bool {
@@ -2293,5 +2392,230 @@ mod tests {
         assert_eq!(find("t-unassigned").project, None);
         assert_eq!(find("t-unassigned").project_source, None);
         assert_eq!(find("t-unassigned").parent_thread_id, None);
+    }
+
+    fn s3_perf_fixture() -> (tempfile::TempDir, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::create_dir_all(home.join("sessions")).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            "model_provider = \"openai\"\nmodel = \"gpt-5\"\n\n[model_providers.halcyon]\nbase_url = \"http://127.0.0.1:8788/v1\"\n",
+        )
+        .unwrap();
+        let conn = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT);
+             INSERT INTO projects VALUES ('p1', 'ProjOne');
+             CREATE TABLE threads (
+                id TEXT PRIMARY KEY, title TEXT, name TEXT, project_id TEXT, cwd TEXT,
+                model_provider TEXT, model TEXT, reasoning_effort TEXT, thread_source TEXT,
+                archived INTEGER, created_at INTEGER, updated_at INTEGER, rollout_path TEXT,
+                source TEXT, attached_thread_parent_id TEXT
+             );",
+        )
+        .unwrap();
+        let tids: Vec<String> = (0..4).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+        let missing_cwd = home.join("definitely-missing-cwd");
+        for (i, tid) in tids.iter().enumerate() {
+            let cwd = if i == 2 {
+                missing_cwd.clone()
+            } else {
+                home.to_path_buf()
+            };
+            let project_id = if i == 0 { Some("p1") } else { None };
+            let parent = if i == 3 { Some(tids[0].as_str()) } else { None };
+            let shard = home
+                .join("sessions")
+                .join(format!("rollout-2026-01-01T00-00-00-{tid}.jsonl"));
+            let mut lines = vec![serde_json::json!({
+                "timestamp": "2026-01-01T00:00:00Z", "ordinal": 1, "type": "session_meta",
+                "payload": {"id": tid, "session_id": tid, "model_provider": "halcyon", "cwd": cwd}
+            })
+            .to_string()];
+            let img_count = match i {
+                0 => 6,
+                1 => 1,
+                _ => 0,
+            };
+            for k in 0..img_count {
+                let big = "A".repeat(70_000);
+                lines.push(
+                    serde_json::json!({
+                        "timestamp": "2026-01-01T00:00:01Z", "type": "response_item",
+                        "payload": {"type": "function_call_output", "call_id": format!("c{k}"), "output": [{"type": "input_image", "image_url": format!("data:image/png;base64,{big}")}]}
+                    })
+                    .to_string(),
+                );
+            }
+            if i == 1 {
+                // 超 64KB 且含 input_image 字样但不是图片输出的行：不得误计。
+                lines.push(
+                    serde_json::json!({
+                        "type": "response_item",
+                        "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": format!("input_image {}", "B".repeat(70_000))}]}
+                    })
+                    .to_string(),
+                );
+            }
+            std::fs::write(&shard, lines.join("\n") + "\n").unwrap();
+            conn.execute(
+                "INSERT INTO threads (id, title, project_id, cwd, model_provider, model, reasoning_effort, thread_source, archived, created_at, updated_at, rollout_path, source, attached_thread_parent_id) VALUES (?1, 't', ?2, ?3, 'halcyon', 'hcy-kimi/k3.2-flash', 'low', 'user', 0, 1, 2, ?4, 'vscode', ?5)",
+                rusqlite::params![
+                    tid,
+                    project_id,
+                    cwd.to_string_lossy(),
+                    format!("sessions/rollout-2026-01-01T00-00-00-{tid}.jsonl"),
+                    parent
+                ],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        (dir, tids)
+    }
+
+    #[test]
+    fn s3_perf_list_and_unified_avoid_scan_file_with_identical_json() {
+        let (dir, _) = s3_perf_fixture();
+        let home = dir.path();
+        let info = crate::rewrite::ModelInfo {
+            default_provider: "openai".to_string(),
+            default_model: "gpt-5".to_string(),
+            available_models: ["gpt-5".to_string(), "hcy-kimi/k3.2-flash".to_string()]
+                .into_iter()
+                .collect(),
+        };
+        let filter = TaskFilter {
+            include_archived: true,
+            include_guardian_review: true,
+            ..Default::default()
+        };
+        let golden_list = serde_json::to_value(list_tasks(home, Some(&info), &filter)).unwrap();
+        let sessions = home.join("sessions");
+        let golden_uni = serde_json::to_value(crate::unified_scan::scan_all_with_options(
+            home, &sessions, &info, true,
+        ))
+        .unwrap();
+
+        crate::repair::reset_test_io_counters();
+        let after_list = serde_json::to_value(list_tasks(home, Some(&info), &filter)).unwrap();
+        let after_uni = serde_json::to_value(crate::unified_scan::scan_all_with_options(
+            home, &sessions, &info, true,
+        ))
+        .unwrap();
+        assert_eq!(after_list, golden_list, "list_tasks 输出必须逐字不变");
+        assert_eq!(after_uni, golden_uni, "unified_scan 输出必须逐字不变");
+        let (scan_file_calls, _) = crate::repair::test_io_counters();
+        assert_eq!(
+            scan_file_calls, 0,
+            "盘点与统一扫描不得再调用全内容 scan_file（实测调用 {scan_file_calls} 次）"
+        );
+    }
+
+    #[test]
+    fn s3_perf_history_and_subset_enqueue_avoid_full_inventory_io() {
+        use crate::auto_repair::{AutoRepair, RepairKinds, RepairRecord};
+        let (dir, tids) = s3_perf_fixture();
+        let home = dir.path();
+        let rec = |tid: &str| RepairRecord {
+            thread_id: tid.to_string(),
+            title: Some("old".to_string()),
+            project: Some("OldProj".to_string()),
+            project_source: Some("assignment".to_string()),
+            target_cwd: None,
+            kinds: RepairKinds::model_only(),
+            outcome: "done".to_string(),
+            details: Vec::new(),
+            executed_at: "2026-01-01 00:00:00".to_string(),
+            elapsed_ms: None,
+        };
+        let records = vec![rec(&tids[0]), rec(&tids[3])];
+        let golden_reproj =
+            serde_json::to_value(AutoRepair::reproject_history(home, records.clone())).unwrap();
+        crate::repair::reset_test_io_counters();
+        let after_reproj =
+            serde_json::to_value(AutoRepair::reproject_history(home, records)).unwrap();
+        assert_eq!(after_reproj, golden_reproj, "reproject_history 输出不变");
+        assert_eq!(
+            crate::repair::test_io_counters(),
+            (0, 0),
+            "reproject_history 不应触发全内容 scan_file 或逐分片图片计数"
+        );
+
+        let data_dir = home.join("data");
+        // 1) 显式提供商/模型变更只查选中项：报告一致且 scan_shard_metadata 调用少于全分片数。
+        let mut ar = AutoRepair::load(&data_dir);
+        let golden_p = serde_json::to_value(
+            ar.enqueue_provider_change(home, &[tids[1].clone()], "halcyon", "hcy-kimi/new-model")
+                .unwrap(),
+        )
+        .unwrap();
+        ar.queue.items.clear();
+        crate::repair::reset_test_io_counters();
+        let after_p = serde_json::to_value(
+            ar.enqueue_provider_change(home, &[tids[1].clone()], "halcyon", "hcy-kimi/new-model")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(after_p, golden_p);
+        assert_eq!(crate::repair::test_io_counters(), (0, 0));
+
+        // 2) CWD 子集入队。
+        ar.queue.items.clear();
+        let target_dir = home.to_string_lossy().to_string();
+        let golden_cwd = serde_json::to_value(
+            ar.enqueue_cwd_repair(home, &[tids[2].clone()], &target_dir)
+                .unwrap(),
+        )
+        .unwrap();
+        ar.queue.items.clear();
+        crate::repair::reset_test_io_counters();
+        let after_cwd = serde_json::to_value(
+            ar.enqueue_cwd_repair(home, &[tids[2].clone()], &target_dir)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(after_cwd, golden_cwd);
+        assert_eq!(crate::repair::test_io_counters(), (0, 0));
+
+        // 3) 图片瘦身子集入队（读取 oversized_images）：数量结果一致且不跑 scan_file。
+        ar.queue.items.clear();
+        let sel_img = vec![tids[0].clone(), tids[1].clone()];
+        let golden_img =
+            serde_json::to_value(ar.enqueue_image_slim(home, &sel_img).unwrap()).unwrap();
+        ar.queue.items.clear();
+        reset_test_shard_meta_scans();
+        crate::repair::reset_test_io_counters();
+        let after_img =
+            serde_json::to_value(ar.enqueue_image_slim(home, &sel_img).unwrap()).unwrap();
+        assert_eq!(after_img, golden_img);
+        assert_eq!(
+            crate::repair::test_io_counters().0,
+            0,
+            "图片入队不应调用 scan_file"
+        );
+    }
+
+    #[test]
+    fn s3_perf_collect_thread_shards_skips_heavy_shard_metadata() {
+        let (dir, tids) = s3_perf_fixture();
+        let index = index_shard_paths_by_owner(dir.path());
+        for tid in &tids {
+            assert_eq!(
+                index.get(tid).cloned().unwrap_or_default(),
+                collect_thread_shard_paths(dir.path(), tid),
+                "owner 索引查表结果必须与逐任务 collect_thread_shard_paths 完全一致"
+            );
+            assert_eq!(index.get(tid).map(|v| v.len()), Some(1));
+        }
+        reset_test_shard_meta_scans();
+        let paths = collect_thread_shard_paths(dir.path(), &tids[0]);
+        assert_eq!(paths.len(), 1);
+        assert_eq!(
+            test_shard_meta_scans(),
+            0,
+            "collect_thread_shard_paths 不得对每个分片跑 scan_shard_metadata（含 compacted/图片扫描）"
+        );
     }
 }
