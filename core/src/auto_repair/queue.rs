@@ -151,6 +151,29 @@ pub(super) fn prune_image_selections(queue: &mut AutoRepairQueue) {
         .retain(|tid, _| active.contains(tid));
 }
 
+/// 不可变工作身份匹配：忽略执行状态、`retry_after_ms` 与展示标题，避免同 tid 多项互相错配。
+/// 允许执行期把非显式 `migration` 降级为普通项（`migration` / `migration_from` 被清空）后的身份延续。
+fn same_batch_item_identity(orig: &QueueItem, other: &QueueItem) -> bool {
+    let migration_same = (orig.kinds.migration == other.kinds.migration
+        && orig.migration_from == other.migration_from)
+        || (orig.kinds.migration
+            && orig.explicit_target().is_none()
+            && !other.kinds.migration
+            && other.migration_from.is_none());
+    orig.thread_id == other.thread_id
+        && orig.target_provider == other.target_provider
+        && orig.target_model == other.target_model
+        && orig.target_cwd == other.target_cwd
+        && orig.requires_validation == other.requires_validation
+        && orig.automatic == other.automatic
+        && orig.kinds.model == other.kinds.model
+        && orig.kinds.cwd == other.kinds.cwd
+        && orig.kinds.roots == other.kinds.roots
+        && orig.kinds.lineage == other.kinds.lineage
+        && orig.kinds.images == other.kinds.images
+        && migration_same
+}
+
 impl AutoRepairQueue {
     pub(super) fn matches_target(&self, info: &ModelInfo) -> bool {
         self.target_model == info.default_model && self.target_provider == info.default_provider
@@ -861,6 +884,36 @@ impl AutoRepair {
         }) {
             return Ok(skipped_report("请先完成或取消该任务的工作目录修复"));
         }
+        if self.queue.items.iter().any(|item| {
+            item.thread_id == tid && item.status == QueueStatus::Pending && item.requires_validation
+        }) {
+            return Ok(skipped_report(
+                "该任务已有待副本验收的任务项，请先完成验收或取消后再提交",
+            ));
+        }
+        // 与 `enqueue_image_slim` 一致：已有同任务普通待执行项时并入该项，不新增同 tid 双项。
+        if let Some(existing) = self.queue.items.iter_mut().find(|item| {
+            item.thread_id == tid
+                && item.status == QueueStatus::Pending
+                && item.explicit_target().is_none()
+                && !item.kinds.migration
+                && !item.kinds.cwd
+                && !item.kinds.images
+        }) {
+            existing.kinds.images = true;
+            self.queue.image_slim_selections.insert(
+                tid,
+                crate::image_slim::ImageSlimSelection {
+                    source_fingerprint: resolved.source_fingerprint,
+                    slim_image_ids: resolved.slim_image_ids,
+                },
+            );
+            self.save();
+            return Ok(ProviderChangeReport {
+                enqueued: 1,
+                skipped: Vec::new(),
+            });
+        }
         self.queue.items.push(QueueItem {
             thread_id: tid.clone(),
             title: resolved.title.clone(),
@@ -1025,35 +1078,81 @@ impl AutoRepair {
     /// 结果在结算时已逐条写入修复历史（append_history），移除不丢信息。
     /// 批次结算回调：仅从共享队列移除与批次开始时快照一致的原项。
     /// 同 tid 新入队或已被用户修改的项与快照不相等，不会被误删。
+    /// 同 tid 在原批次有多项时，回调只有 tid 无法区分具体哪一项：仅在当前队列恰好剩一个
+    /// 精确等于某原项的项时才移除，否则保守不删，交由 `merge_batch_result` 按工作身份收尾。
     pub fn remove_batch_item(&mut self, original_items: &[QueueItem], thread_id: &str) -> bool {
-        let Some(orig) = original_items.iter().find(|o| o.thread_id == thread_id) else {
+        let orig_count = original_items
+            .iter()
+            .filter(|o| o.thread_id == thread_id)
+            .count();
+        if orig_count == 0 {
+            return false;
+        }
+        let has_multiple_origs = orig_count > 1;
+        let mut candidates = self
+            .queue
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                original_items
+                    .iter()
+                    .any(|orig| orig.thread_id == thread_id && orig == *item)
+            })
+            .map(|(idx, _)| idx);
+        let Some(first) = candidates.next() else {
             return false;
         };
-        let before = self.queue.items.len();
-        self.queue.items.retain(|item| item != orig);
-        self.queue.items.len() != before
+        if has_multiple_origs && candidates.next().is_some() {
+            return false;
+        }
+        // 同一内容重复入队也只移除回调对应的一项，避免连带删除其它相同项。
+        self.queue.items.remove(first);
+        true
     }
 
     /// 批次结束：以共享队列当前状态为基底做身份感知的增量合并（不全量替换）。
     /// - 与快照完全相等的原批次项：worker 仍保留 Pending 的采用 worker 结果（如 retry_after_ms），已结算的移除；
     /// - 用户新增、修改、取消后缺失或同 tid 重入队的项，以及队列级 target 元数据：保留当前共享队列的值。
+    ///
+    /// 原项与 worker 剩余 Pending 项按不可变工作身份一一消费配对，不按 tid 取第一个。
     pub fn merge_batch_result(
         &mut self,
         original_items: &[QueueItem],
         worker_queue: &AutoRepairQueue,
     ) {
+        let worker_pending: Vec<&QueueItem> = worker_queue
+            .items
+            .iter()
+            .filter(|w| w.status == QueueStatus::Pending)
+            .collect();
+        let mut worker_used = vec![false; worker_pending.len()];
+        let mut worker_rem_by_orig: Vec<Option<QueueItem>> =
+            Vec::with_capacity(original_items.len());
+        for orig in original_items {
+            let matched = worker_pending
+                .iter()
+                .enumerate()
+                .find(|(wi, w)| !worker_used[*wi] && same_batch_item_identity(orig, w));
+            match matched {
+                Some((wi, w)) => {
+                    worker_used[wi] = true;
+                    worker_rem_by_orig.push(Some((*w).clone()));
+                }
+                None => worker_rem_by_orig.push(None),
+            }
+        }
+
+        let mut orig_used = vec![false; original_items.len()];
         let mut merged_items = Vec::with_capacity(self.queue.items.len());
         for cur in &self.queue.items {
-            let unchanged_orig = original_items
-                .iter()
-                .find(|orig| orig.thread_id == cur.thread_id && *orig == cur);
-            match unchanged_orig {
-                Some(orig) => {
-                    if let Some(rem) = worker_queue
-                        .items
-                        .iter()
-                        .find(|w| w.status == QueueStatus::Pending && w.thread_id == orig.thread_id)
-                    {
+            let orig_idx = original_items.iter().enumerate().position(|(oi, orig)| {
+                !orig_used[oi] && orig.thread_id == cur.thread_id && orig == cur
+            });
+            match orig_idx {
+                Some(oi) => {
+                    orig_used[oi] = true;
+                    if let Some(rem) = &worker_rem_by_orig[oi] {
                         merged_items.push(rem.clone());
                     }
                 }

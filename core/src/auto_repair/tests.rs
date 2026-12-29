@@ -3191,3 +3191,226 @@ fn s5_model_repair_app_server_reuses_consecutive_provider_only() {
         "连续同 provider 项只发起一次 spawn；provider 变化再切回时各重启一次"
     );
 }
+
+fn p1i_image_item(tid: &str) -> QueueItem {
+    QueueItem {
+        thread_id: tid.to_string(),
+        title: None,
+        project: None,
+        status: QueueStatus::Pending,
+        migration_from: None,
+        target_provider: None,
+        target_model: None,
+        target_cwd: None,
+        requires_validation: false,
+        automatic: false,
+        retry_after_ms: 0,
+        kinds: RepairKinds {
+            model: false,
+            migration: false,
+            cwd: false,
+            roots: false,
+            lineage: false,
+            images: true,
+        },
+    }
+}
+
+#[test]
+fn p1i_enqueue_image_selection_merges_with_model_and_survives_interrupted_batch() {
+    use base64::Engine;
+
+    let _serial = crate::MIGRATION_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let f = setup_model_provider_fixture("openai", "gpt-5", &["gpt-5"], "openai", "gpt-4o");
+
+    let img = image::RgbImage::from_pixel(8, 8, image::Rgb([10, 20, 30]));
+    let mut buf = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut buf, image::ImageFormat::Png)
+        .unwrap();
+    let url = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(buf.into_inner())
+    );
+    let mut body = std::fs::read_to_string(&f.shard).unwrap();
+    for (ordinal, ts) in [(3, "2026-01-01T00:00:03Z"), (4, "2026-01-01T00:00:04Z")] {
+        let line = serde_json::json!({
+            "timestamp": ts, "ordinal": ordinal, "type": "response_item",
+            "payload": {
+                "type": "function_call_output", "call_id": format!("c{ordinal}"),
+                "output": [{ "type": "input_image", "image_url": url }]
+            }
+        });
+        body.push_str(&format!("{}\n", line));
+    }
+    std::fs::write(&f.shard, body).unwrap();
+
+    let mut ar = AutoRepair::load(&f.data_dir);
+    let info = ModelInfo {
+        default_provider: "openai".to_string(),
+        default_model: "gpt-5".to_string(),
+        available_models: HashSet::from(["gpt-5".to_string()]),
+    };
+    let task = UnifiedTask {
+        thread_id: f.tid.clone(),
+        title: Some("合成任务".to_string()),
+        project: None,
+        project_source: None,
+        parent_thread_id: None,
+        cwd_exists: None,
+        model_mismatch: Some("gpt-4o".to_string()),
+        provider_mismatch: None,
+        provider_issue_kind: None,
+        can_migrate: false,
+        archived: false,
+        stale_roots: Vec::new(),
+        lineage_breaks: Vec::new(),
+        oversized_images: 1,
+    };
+    assert_eq!(ar.enqueue_unified(&info, &[task]), 1);
+    assert_eq!(ar.queue.items.len(), 1);
+    assert!(ar.queue.items[0].kinds.model);
+
+    let page = crate::image_slim::list_thread_images(&f.home, &f.tid, None, None).unwrap();
+    assert!(page.writable);
+    let overrides = vec![crate::image_slim::ImageSlimOverride {
+        image_id: page.items[0].image_id.clone(),
+        action: crate::image_slim::ImageSlimAction::Slim,
+    }];
+    let rep = ar
+        .enqueue_image_slim_selection(&f.home, &f.tid, &page.source_fingerprint, &overrides)
+        .unwrap();
+    assert_eq!(rep.enqueued, 1, "图片选择应入队: {rep:?}");
+    assert!(
+        ar.queue.items.len() == 1
+            && ar.queue.items[0].kinds.model
+            && ar.queue.items[0].kinds.images,
+        "同任务普通模型项与图片选择不得产生无序双项，应安全合并保留两种 kinds: {:?}",
+        ar.queue.items
+    );
+    let expected_sel = crate::image_slim::ImageSlimSelection {
+        source_fingerprint: page.source_fingerprint.clone(),
+        slim_image_ids: vec![page.items[0].image_id.clone()],
+    };
+    assert_eq!(
+        ar.queue.image_slim_selections.get(&f.tid),
+        Some(&expected_sel)
+    );
+
+    // 顾问流程：clone worker -> running=true 立即中止 -> merge -> save/reload。
+    let mut worker = ar.clone();
+    let original_items = worker.queue.items.clone();
+    let mut live = ar.clone();
+    let summary = {
+        let mut cb = |_: usize, _: usize, tid: &str, _: RepairOutcome, _: u64| {
+            live.remove_batch_item(&original_items, tid);
+        };
+        worker.execute_with_probe_summary(None, &f.work, &f.home, &mut cb, |_| true)
+    };
+    assert!(summary.paused);
+    assert_eq!(summary.remaining, 1);
+    live.merge_batch_result(&original_items, &worker.queue);
+    live.save();
+    let reloaded = AutoRepair::load(&f.data_dir);
+    for q in [&live.queue, &reloaded.queue] {
+        assert_eq!(q.items.len(), 1, "中止合并不应丢项或复制项");
+        assert!(q.items[0].kinds.model && q.items[0].kinds.images);
+        assert_eq!(q.image_slim_selections.get(&f.tid), Some(&expected_sel));
+    }
+
+    // 待副本验收项不可被静默合并图片选择。
+    let mut guarded = AutoRepair::load(&f.data_dir);
+    guarded.queue.items.clear();
+    guarded.queue.image_slim_selections.clear();
+    let mut val_item = merge_test_item(&f.tid, "m-val", true);
+    val_item.kinds.migration = false;
+    val_item.migration_from = None;
+    guarded.queue.items.push(val_item.clone());
+    let rep2 = guarded
+        .enqueue_image_slim_selection(&f.home, &f.tid, &page.source_fingerprint, &overrides)
+        .unwrap();
+    assert_eq!(rep2.enqueued, 0);
+    assert_eq!(guarded.queue.items, vec![val_item]);
+    assert!(guarded.queue.image_slim_selections.is_empty());
+}
+
+#[test]
+fn p1i_legacy_same_tid_two_items_merge_and_remove_by_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let tid = uuid::Uuid::new_v4().to_string();
+    let item_a = merge_test_item(&tid, "m-a", false);
+    let item_b = p1i_image_item(&tid);
+    let sel = crate::image_slim::ImageSlimSelection {
+        source_fingerprint: "fp-legacy".to_string(),
+        slim_image_ids: vec!["img-1".to_string()],
+    };
+    let mut ar = AutoRepair::load(dir.path());
+    ar.queue.items = vec![item_a.clone(), item_b.clone()];
+    ar.queue
+        .image_slim_selections
+        .insert(tid.clone(), sel.clone());
+    ar.save();
+    let original_items = ar.queue.items.clone();
+
+    // 1) 已落盘双项 [(model), (images)] 在 running=true 中止后按各自身份保留，不退化为两个 model。
+    let mut worker = ar.clone();
+    let summary = worker.execute_with_probe_summary(
+        None,
+        dir.path(),
+        &dir.path().join("codex"),
+        &mut |_, _, _, _, _| {},
+        |_| true,
+    );
+    assert!(summary.paused);
+    ar.merge_batch_result(&original_items, &worker.queue);
+    ar.save();
+    let reloaded = AutoRepair::load(dir.path());
+    assert_eq!(
+        ar.queue.items,
+        vec![item_a.clone(), item_b.clone()],
+        "同 tid 双项必须各自保留原 kinds"
+    );
+    assert_eq!(reloaded.queue.items, ar.queue.items);
+    assert_eq!(ar.queue.image_slim_selections.get(&tid), Some(&sel));
+    assert_eq!(reloaded.queue.image_slim_selections.get(&tid), Some(&sel));
+
+    // 2) remove_batch_item：同 tid 两个原项都在时不盲删第一个；只剩唯一精确原项时可删该项。
+    assert!(!ar.remove_batch_item(&original_items, &tid));
+    assert_eq!(ar.queue.items, vec![item_a.clone(), item_b.clone()]);
+    ar.queue.items = vec![item_b.clone()];
+    assert!(
+        ar.remove_batch_item(&original_items, &tid),
+        "A 已结算移除后，B 作为唯一精确匹配原项应被结算回调移除"
+    );
+    assert!(ar.queue.items.is_empty());
+    assert_eq!(ar.queue.image_slim_selections.get(&tid), Some(&sel));
+
+    // 3) 部分结算 + 反序 worker 剩余项 + 并发重入队：B 保留、A 不复活、新项 C 不被覆盖。
+    let mut live = AutoRepair::load(dir.path());
+    live.queue.items = vec![item_a.clone(), item_b.clone()];
+    let mut w_b = item_b.clone();
+    w_b.retry_after_ms = 55_000;
+    let wq = AutoRepairQueue {
+        items: vec![w_b.clone()],
+        image_slim_selections: live.queue.image_slim_selections.clone(),
+        ..Default::default()
+    };
+    live.merge_batch_result(&original_items, &wq);
+    assert_eq!(live.queue.items, vec![w_b.clone()]);
+    assert_eq!(live.queue.image_slim_selections.get(&tid), Some(&sel));
+
+    // B 也已结算，仅剩用户重入队的 C：merge 移除 A/B，保留 C。
+    let mut c_item = item_b.clone();
+    c_item.kinds.images = false;
+    c_item.kinds.model = true;
+    let empty_wq = AutoRepairQueue::default();
+    live.queue.items = vec![item_a.clone(), item_b.clone(), c_item.clone()];
+    live.merge_batch_result(&original_items, &empty_wq);
+    assert_eq!(live.queue.items, vec![c_item]);
+    assert!(
+        !live.queue.image_slim_selections.contains_key(&tid),
+        "没有任何 Pending 图片项后残留选择应被清理"
+    );
+}
