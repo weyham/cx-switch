@@ -59,28 +59,77 @@ export function getFocusableElements(container: TrapContainerLike | null | undef
   return items;
 }
 
-/** 计算把弹窗内目标滚动进可视区域所需的容器 scrollTop（只作用于弹窗自身滚动容器，不滚动主页面）。 */
+/** 计算把弹窗内目标滚动进可视区域所需的 scrollTop（带 [0, maxScrollTop] 钳制，不超出该容器可滚动余量）。 */
 export function nextModalScrollTop(
   containerRect: { top: number; bottom: number },
   targetRect: { top: number; bottom: number },
   currentScrollTop: number,
   margin = 8,
+  maxScrollTop = Number.POSITIVE_INFINITY,
 ): number {
   const minTop = containerRect.top + margin;
   const maxBottom = containerRect.bottom - margin;
-  if (targetRect.top < minTop) return Math.max(0, currentScrollTop + (targetRect.top - minTop));
-  if (targetRect.bottom > maxBottom) return Math.max(0, currentScrollTop + (targetRect.bottom - maxBottom));
-  return currentScrollTop;
+  let next = currentScrollTop;
+  if (targetRect.top < minTop) next = currentScrollTop + (targetRect.top - minTop);
+  else if (targetRect.bottom > maxBottom) next = currentScrollTop + (targetRect.bottom - maxBottom);
+  return Math.max(0, Math.min(maxScrollTop, next));
 }
 
-/** 弹窗内部移动焦点：preventScroll 防止带动外部页面滚动，再仅调整弹窗自身 scrollTop 保证目标可见。 */
+interface ScrollNodeLike {
+  scrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+  getBoundingClientRect: () => { top: number; bottom: number };
+}
+
+function asScrollNode(node: unknown): ScrollNodeLike | null {
+  if (!node || typeof node !== "object") return null;
+  const c = node as Partial<ScrollNodeLike>;
+  if (typeof c.getBoundingClientRect !== "function" || typeof c.scrollTop !== "number") return null;
+  return node as ScrollNodeLike;
+}
+
+/**
+ * 目标 → trap 容器的「从内向外」可滚动链：只含目标与 trap 根之间的祖先（含 trap 根本身），绝不越过 trap 根触及主页面/window。
+ * 内层非根容器必须确有垂直滚动余量且 overflow-y 可滚。
+ */
+function collectInnerOutScrollChain(container: TrapContainerLike, target: FocusableLike): ScrollNodeLike[] {
+  const rootNode = asScrollNode(container);
+  const innerNodes: ScrollNodeLike[] = [];
+  let cur = parentOf(target);
+  let reachedRoot = false;
+  const seen = new Set<unknown>();
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    if (cur === container) {
+      reachedRoot = true;
+      break;
+    }
+    const sc = asScrollNode(cur);
+    if (sc) {
+      const maxScroll = Math.max(0, (sc.scrollHeight || 0) - (sc.clientHeight || 0));
+      let overflowOk = true;
+      if (typeof getComputedStyle === "function") {
+        const oy = getComputedStyle(cur as Element).overflowY;
+        overflowOk = oy === "auto" || oy === "scroll" || oy === "overlay";
+      }
+      if (maxScroll > 0 && overflowOk) innerNodes.push(sc);
+    }
+    cur = parentOf(cur);
+  }
+  if (reachedRoot && rootNode) return [...innerNodes, rootNode];
+  return rootNode ? [rootNode] : [];
+}
+
+/** 弹窗内部移动焦点：preventScroll 防止浏览器带动外部页面，再从内向外逐层校正可滚动祖先 scrollTop（每层后重读目标 rect）。 */
 export function focusInModal(container: TrapContainerLike, target: FocusableLike): void {
   target.focus({ preventScroll: true });
-  if (typeof container.getBoundingClientRect !== "function" || typeof target.getBoundingClientRect !== "function") return;
-  if (typeof container.scrollTop !== "number") return;
-  const nextScrollTop = nextModalScrollTop(container.getBoundingClientRect(), target.getBoundingClientRect(), container.scrollTop);
-  if (nextScrollTop !== container.scrollTop) {
-    (container as { scrollTop: number }).scrollTop = nextScrollTop;
+  if (typeof target.getBoundingClientRect !== "function") return;
+  for (const sc of collectInnerOutScrollChain(container, target)) {
+    const current = sc.scrollTop;
+    const maxScroll = Math.max(0, (sc.scrollHeight || 0) - (sc.clientHeight || 0));
+    const next = nextModalScrollTop(sc.getBoundingClientRect(), target.getBoundingClientRect(), current, 8, maxScroll > 0 ? maxScroll : Number.POSITIVE_INFINITY);
+    if (next !== current) sc.scrollTop = next;
   }
 }
 

@@ -4928,3 +4928,91 @@ test('P2复审③ 嵌套焦点圈定注册与恢复目标回退：外层在内�
     resetAppHarness();
     assert.equal(ft.activeModalTrapCount(), 0, '全部卸载后注册清零');
 });
+
+test('P2复审补口 嵌套滚动：从内向外依次校正列表与弹窗 scrollTop、只滚必要层且不滚 trap 外祖先', () => {
+    const ft = loadTsModule(path.join(__dirname, 'focusTrap.ts'));
+
+    function makeFixture(listOffset) {
+        const state = { modalScroll: 0, listScroll: 0, wrapperWrites: 0, outerWrites: 0 };
+        const modalRect = { top: 32, bottom: 608 };
+        const outerWorkspace = {
+            get scrollTop() { return state.outerWrites; },
+            set scrollTop(v) { state.outerWrites += 1; throw new Error('不得写 trap 外主工作区 scrollTop: ' + v); },
+            getBoundingClientRect: () => ({ top: 0, bottom: 640 }),
+        };
+        const modalBox = {
+            scrollHeight: 980, clientHeight: 576,
+            get scrollTop() { return state.modalScroll; },
+            set scrollTop(v) { state.modalScroll = v; },
+            getBoundingClientRect: () => modalRect,
+            parentElement: outerWorkspace,
+            querySelectorAll: () => [],
+            focus() {},
+        };
+        const listBox = {
+            scrollHeight: 1320, clientHeight: 360,
+            get scrollTop() { return state.listScroll; },
+            set scrollTop(v) { state.listScroll = v; },
+            getBoundingClientRect: () => ({ top: modalRect.top + listOffset - state.modalScroll, bottom: modalRect.top + listOffset - state.modalScroll + 360 }),
+            parentElement: modalBox,
+        };
+        const nonScrollWrapper = {
+            scrollHeight: 40, clientHeight: 40,
+            get scrollTop() { return 0; },
+            set scrollTop(v) { state.wrapperWrites += 1; throw new Error('非滚动包装层不得写 scrollTop: ' + v); },
+            getBoundingClientRect: () => listBox.getBoundingClientRect(),
+            parentElement: listBox,
+        };
+        const makeTargetAt = (index) => ({
+            isConnected: true, focusOpts: [],
+            focus(opts) { this.focusOpts.push(opts); },
+            getBoundingClientRect: () => {
+                const top = listBox.getBoundingClientRect().top + index * 44 - state.listScroll;
+                return { top, bottom: top + 32 };
+            },
+            parentElement: nonScrollWrapper,
+        });
+        const assertInsideBoth = (target, label) => {
+            const tr = target.getBoundingClientRect();
+            const lr = listBox.getBoundingClientRect();
+            const mr = modalBox.getBoundingClientRect();
+            assert.ok(tr.top >= lr.top - 0.5 && tr.bottom <= lr.bottom + 0.5, label + ' 同时在 .picker-list 可视区内: ' + JSON.stringify({ tr, lr }));
+            assert.ok(tr.top >= mr.top - 0.5 && tr.bottom <= mr.bottom + 0.5, label + ' 同时在 .modal 可视区内: ' + JSON.stringify({ tr, mr }));
+        };
+        return { state, modalBox, listBox, makeTargetAt, assertInsideBoth };
+    }
+
+    // 情形 1：列表整体已在弹窗可视区内 → 只滚内层列表，外层无必要不乱滚
+    const a = makeFixture(120); // list 视口初始 152..512，在 modal 32..608 内
+    const deepA = a.makeTargetAt(26);
+    ft.focusInModal(a.modalBox, deepA);
+    assert.ok(a.state.listScroll > 0, '内层 .picker-list scrollTop 实际增加');
+    assert.equal(a.state.modalScroll, 0, '列表本身已在弹窗内时外层弹窗不额外乱滚');
+    a.assertInsideBoth(deepA, '情形1深部目标');
+    assert.equal(a.state.wrapperWrites, 0);
+    assert.equal(a.state.outerWrites, 0, 'trap 外主工作区 scrollTop 未被触碰');
+
+    // 情形 2：列表部分越出弹窗下沿且弹窗也可滚 → 先内后外两层都调整且最终同时在两层可视区
+    const b = makeFixture(380); // list 视口初始 412..772，底部超出 modal 底 608
+    const deepB = b.makeTargetAt(26);
+    ft.focusInModal(b.modalBox, deepB);
+    assert.ok(b.state.listScroll > 0, '情形2内层 listScroll 调整');
+    assert.ok(b.state.modalScroll > 0, '情形2必要的外层 modalScroll 同步调整');
+    b.assertInsideBoth(deepB, '情形2深部目标');
+    assert.equal(b.state.wrapperWrites, 0);
+    assert.equal(b.state.outerWrites, 0);
+
+    // 情形 3：弹窗已向下滚动、列表偏上 → 回顶部目标时内层与外层均向上减 scrollTop
+    b.state.modalScroll = 400;
+    b.state.listScroll = 900;
+    const prevList = b.state.listScroll;
+    const prevModal = b.state.modalScroll;
+    const topB = b.makeTargetAt(0);
+    ft.focusInModal(b.modalBox, topB);
+    assert.ok(b.state.listScroll < prevList, '向上回跳内层 listScroll 减少');
+    assert.ok(b.state.modalScroll < prevModal, '向上回跳外层 modalScroll 减少');
+    b.assertInsideBoth(topB, '情形3顶部目标');
+    assert.equal(b.state.outerWrites, 0);
+
+    assert.equal(ft.nextModalScrollTop({ top: 0, bottom: 300 }, { top: 500, bottom: 530 }, 0, 8, 50), 50, 'maxScrollTop 上限钳制生效');
+});
