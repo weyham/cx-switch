@@ -390,6 +390,47 @@ fn catalog_halcyon_fallback(codex_home: &Path) -> HashSet<String> {
         .collect()
 }
 
+/// 离线模型修复执行专用的「任务 provider 正证据可用模型集合」。
+///
+/// 与扫描「未知不误报」严格区分：只收集该 provider 自身的目录 / 缓存证据，
+/// 绝不把全局 `ModelInfo.default_model` 并入其他 provider 的可用集合；
+/// 集合为空即表示无正面证据，执行侧必须 fail closed（`contains` 为 false）。
+pub(crate) fn task_provider_models_for_execution(
+    codex_home: &Path,
+    task_provider: &str,
+    halcyon_models: Option<&HashSet<String>>,
+) -> HashSet<String> {
+    if task_provider == crate::config::HALCYON_PROVIDER_ID {
+        return match halcyon_models {
+            // 已注入 live 路由模型时以 live 路由为准，磁盘目录残留不覆盖 live。
+            Some(live) => live
+                .iter()
+                .filter(|m| crate::config::is_provider_model_compatible(task_provider, m))
+                .map(|m| m.trim().to_string())
+                .collect(),
+            None => catalog_halcyon_fallback(codex_home),
+        };
+    }
+
+    let mut slugs = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(codex_home.join("config.toml")) {
+        if let Ok(val) = toml::from_str::<toml::Value>(text.trim_start_matches('\u{feff}')) {
+            if let Some(rel) = val.get("model_catalog_json").and_then(toml::Value::as_str) {
+                slugs.extend(catalog_slugs_at(&codex_home.join(rel)));
+            }
+        }
+    }
+    slugs.extend(crate::migration::read_models_cache_candidates(
+        codex_home,
+        task_provider,
+    ));
+    slugs
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && crate::config::is_provider_model_compatible(task_provider, s))
+        .collect()
+}
+
 /// 从 `ModelInfo` 提取 halcyon 可用模型子集（`load_with_routes` 的该子集即当前启用路由模型）。
 pub(crate) fn halcyon_models_from_info(info: &ModelInfo) -> HashSet<String> {
     info.available_models
@@ -540,8 +581,8 @@ pub(crate) fn evaluate_provider_issue_and_model(
     }
 }
 
-/// 扫描与离线模型修复共用的单一模型可用性判定：前缀兼容 + 该 provider 自身可用集合。
-/// 不引用其他 provider 的目录，非 halcyon 未提供独立目录时不误判模型不存在。
+/// 只读扫描专用的模型可用性判定：前缀兼容 + 该 provider 自身目录；目录未知时不误报。
+/// 离线模型修复执行要求正面证据，不走「空集合视为可用」回退，见 `task_provider_models_for_execution`。
 pub(crate) fn is_model_available_for_task_provider(
     model: &str,
     task_provider: &str,

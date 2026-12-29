@@ -688,12 +688,6 @@ impl AutoRepair {
         let mut snapshot_attempted = false;
         self.queue.items.sort_by_key(|i| !i.kinds.migration);
         let model_info_cache = crate::rewrite::ModelInfoCache::new(codex_home.to_path_buf());
-        let model_registry_info = model_info_cache.get();
-        let model_registry = crate::model_repair::load_provider_registry_status(
-            codex_home,
-            model_registry_info.as_ref(),
-            self.halcyon_models.as_ref(),
-        );
         // 同 provider 模型修复复用 app-server：仅 provider 变化或进入非纯模型分支时释放重建。
         let mut model_client: Option<AppServerClient> = None;
         let mut model_client_tag: Option<String> = None;
@@ -981,11 +975,13 @@ impl AutoRepair {
                                     available_models: [target.clone()].into_iter().collect(),
                                 })
                             } else {
-                                if crate::model_repair::is_model_available_for_task_provider(
-                                    &target,
-                                    &tp,
-                                    &model_registry,
-                                ) {
+                                let available =
+                                    crate::model_repair::task_provider_models_for_execution(
+                                        codex_home,
+                                        &tp,
+                                        self.halcyon_models.as_ref(),
+                                    );
+                                if available.contains(target.trim()) {
                                     Some(ModelInfo {
                                         default_provider: tp.clone(),
                                         default_model: target.clone(),
@@ -1006,13 +1002,13 @@ impl AutoRepair {
                 if let Some(target_info) = target_info_opt {
                     let task_provider = target_info.default_provider.clone();
                     let target_still_allowed = || {
+                        let available = crate::model_repair::task_provider_models_for_execution(
+                            codex_home,
+                            &task_provider,
+                            self.halcyon_models.as_ref(),
+                        );
                         crate::config::is_provider_model_compatible(&task_provider, &target)
-                            && (is_explicit
-                                || crate::model_repair::is_model_available_for_task_provider(
-                                    &target,
-                                    &task_provider,
-                                    &model_registry,
-                                ))
+                            && (is_explicit || available.contains(target.trim()))
                     };
                     // 连续同 provider 模型项复用 model_client；先关闭 cwd 遗留 client，保证同一时刻最多一个代理子进程。
                     client = None;

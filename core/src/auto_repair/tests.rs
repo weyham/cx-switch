@@ -2265,6 +2265,135 @@ fn s3_perf_execute_batch_current_ownership_avoids_full_inventory_scan_file() {
 }
 
 #[test]
+fn p1a_non_explicit_openai_target_from_custom_default_is_skipped() {
+    let _serial = crate::MIGRATION_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // 顾问探针：原任务 openai/hcy-removed/old，全局已登记 relay/relay-only，
+    // models_cache 只有 gpt-5，非显式目标 relay/relay-only（执行模型值 relay-only 与任务 provider=openai 前缀兼容）。
+    let f = setup_model_provider_fixture(
+        "relay",
+        "relay-only",
+        &["gpt-5"],
+        "openai",
+        "hcy-removed/old",
+    );
+    let mut cfg = std::fs::read_to_string(f.home.join("config.toml")).unwrap();
+    cfg.push_str(
+        "\n[model_providers.relay]\nname = \"Relay\"\nbase_url = \"https://relay.invalid/v1\"\n",
+    );
+    std::fs::write(f.home.join("config.toml"), cfg).unwrap();
+    std::fs::write(
+        f.home.join("models_cache.json"),
+        r#"{"models":[{"slug":"gpt-5"}]}"#,
+    )
+    .unwrap();
+
+    let before_shard = std::fs::read(&f.shard).unwrap();
+    let mut ar = AutoRepair::load(&f.data_dir);
+    ar.queue.target_provider = "relay".to_string();
+    ar.queue.target_model = "relay-only".to_string();
+    queue_model_item(&mut ar, &f.tid, None);
+
+    let summary =
+        ar.execute_with_probe_summary(None, &f.work, &f.home, &mut |_, _, _, _, _| {}, |_| false);
+    assert!(!summary.paused, "单项跳过不应中止批次: {summary:?}");
+    assert_eq!(
+        summary.done, 0,
+        "无 openai 正证据的 relay-only 不得写入: {summary:?}"
+    );
+    assert_eq!(summary.failed, 0);
+    assert_eq!(summary.skipped, 1, "应单项 skipped: {summary:?}");
+    assert_eq!(
+        fixture_db_model(&f),
+        ("openai".to_string(), "hcy-removed/old".to_string()),
+        "DB 模型不得被改成无证据目标"
+    );
+    assert_eq!(
+        std::fs::read(&f.shard).unwrap(),
+        before_shard,
+        "rollout 不得被修改"
+    );
+}
+
+#[test]
+fn p1a_non_explicit_custom_and_empty_catalog_fail_closed_with_positive_control() {
+    let _serial = crate::MIGRATION_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    // 非默认已注册 provider `other`：models_by_provider 无条目时不得回退“未知即可写”。
+    let f = setup_model_provider_fixture("openai", "gpt-5", &["gpt-5"], "other", "old-m");
+    let mut cfg = std::fs::read_to_string(f.home.join("config.toml")).unwrap();
+    cfg.push_str(
+        "\n[model_providers.other]\nname = \"Other\"\nbase_url = \"https://other.invalid/v1\"\n",
+    );
+    std::fs::write(f.home.join("config.toml"), cfg).unwrap();
+    std::fs::write(
+        f.home.join("models_cache.json"),
+        r#"{"models":[{"slug":"gpt-5"}]}"#,
+    )
+    .unwrap();
+    let before_shard = std::fs::read(&f.shard).unwrap();
+    let mut ar = AutoRepair::load(&f.data_dir);
+    ar.queue.target_provider = "openai".to_string();
+    ar.queue.target_model = "target-not-in-catalog".to_string();
+    queue_model_item(&mut ar, &f.tid, None);
+    let summary =
+        ar.execute_with_probe_summary(None, &f.work, &f.home, &mut |_, _, _, _, _| {}, |_| false);
+    assert_eq!(
+        summary.done, 0,
+        "other provider 无正证据目标不得执行: {summary:?}"
+    );
+    assert_eq!(summary.skipped, 1);
+    assert_eq!(
+        fixture_db_model(&f),
+        ("other".to_string(), "old-m".to_string())
+    );
+    assert_eq!(std::fs::read(&f.shard).unwrap(), before_shard);
+
+    // 非 halcyon 完全无目录证据（含全局 openai 默认 hcy 遗留错配导致 openai 集合为空）→ fail closed。
+    let f2 = setup_model_provider_fixture("openai", "hcy-kimi2/legacy", &[], "openai", "gpt-old");
+    let mut ar2 = AutoRepair::load(&f2.data_dir);
+    ar2.queue.target_provider = "openai".to_string();
+    ar2.queue.target_model = "gpt-unlisted".to_string();
+    queue_model_item(&mut ar2, &f2.tid, None);
+    let summary2 =
+        ar2.execute_with_probe_summary(None, &f2.work, &f2.home, &mut |_, _, _, _, _| {}, |_| {
+            false
+        });
+    assert_eq!(
+        summary2.done, 0,
+        "空目录非 halcyon 执行必须 fail closed: {summary2:?}"
+    );
+    assert_eq!(summary2.skipped, 1);
+    assert_eq!(
+        fixture_db_model(&f2),
+        ("openai".to_string(), "gpt-old".to_string())
+    );
+
+    // 正向对照：models_cache 提供 openai 目标正证据时，非显式 openai 模型修复照常成功。
+    std::fs::write(
+        f2.home.join("models_cache.json"),
+        r#"{"models":[{"slug":"gpt-5"}]}"#,
+    )
+    .unwrap();
+    let mut ar3 = AutoRepair::load(&f2.data_dir);
+    ar3.queue.target_provider = "openai".to_string();
+    ar3.queue.target_model = "gpt-5".to_string();
+    queue_model_item(&mut ar3, &f2.tid, None);
+    let summary3 =
+        ar3.execute_with_probe_summary(None, &f2.work, &f2.home, &mut |_, _, _, _, _| {}, |_| {
+            false
+        });
+    assert_eq!(summary3.done, 1, "有正证据的目标应正常执行: {summary3:?}");
+    assert_eq!(
+        fixture_db_model(&f2),
+        ("openai".to_string(), "gpt-5".to_string())
+    );
+}
+
+#[test]
 fn s2_non_explicit_model_repair_rejects_model_only_in_cache_not_provider_catalog() {
     let _serial = crate::MIGRATION_TEST_MUTEX
         .lock()
