@@ -963,22 +963,29 @@ fn build_one_task(
     } else {
         (display.projects.get(&thread_id).cloned(), None)
     };
-    let model_provider = db_row.as_ref().and_then(|r| r.model_provider.clone());
-    let model = db_row.as_ref().and_then(|r| r.model.clone());
+    let db_model_provider = db_row.as_ref().and_then(|r| r.model_provider.clone());
+    let db_model = db_row.as_ref().and_then(|r| r.model.clone());
     let reasoning_effort = db_row.as_ref().and_then(|r| r.reasoning_effort.clone());
     let created_at = db_row.as_ref().and_then(|r| r.created_at);
     let updated_at = db_row.as_ref().and_then(|r| r.updated_at);
 
     let eval_provider = crate::model_repair::resolve_task_provider_id(
-        model_provider.as_deref(),
+        db_model_provider.as_deref(),
         active_shard.and_then(|s| s.authority_provider.as_deref()),
     );
     let eval_model = crate::model_repair::resolve_task_model_name(
         active_shard.and_then(|s| s.authority_model.as_deref()),
         active_shard.and_then(|s| s.turn_context_model.as_deref()),
-        model.as_deref(),
+        db_model.as_deref(),
     );
-    let issue = evaluate_provider_issue_and_model(eval_provider, eval_model, registry, info);
+    let model_provider = eval_provider.map(str::to_string);
+    let model = eval_model.map(str::to_string);
+    let issue = evaluate_provider_issue_and_model(
+        model_provider.as_deref(),
+        model.as_deref(),
+        registry,
+        info,
+    );
     let provider_mismatch = issue.provider_mismatch;
     let model_mismatch = issue.model_mismatch;
     let provider_issue_kind = issue.provider_issue_kind;
@@ -1211,6 +1218,44 @@ pub(crate) fn list_tasks_meta(
         .map(|b| b.summary)
         .filter(|t| matches_filter(t, filter))
         .collect()
+}
+
+/// 内部消费者专用的原始 DB 缓存列 `(model_provider, model)`：与公开展示 `TaskSummary` 的当前解析值区分。
+/// 例如「更改提供商」的“已是目标”去重按 DB 索引原值判定，保持原有入队结果逐字不变。
+pub(crate) fn db_provider_model_map(
+    codex_home: &Path,
+) -> HashMap<String, (Option<String>, Option<String>)> {
+    let sessions_root = crate::codex_paths::sessions_dir(codex_home);
+    let Some((conn, columns)) = open_state_db(&sessions_root) else {
+        return HashMap::new();
+    };
+    let p = if columns.contains("model_provider") {
+        "model_provider"
+    } else {
+        "NULL"
+    };
+    let m = if columns.contains("model") {
+        "model"
+    } else {
+        "NULL"
+    };
+    let mut out = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(&format!("SELECT id, {p}, {m} FROM threads")) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                (
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ),
+            ))
+        }) {
+            for row in rows.flatten() {
+                out.insert(row.0, row.1);
+            }
+        }
+    }
+    out
 }
 
 /// 列出 Codex 任务中心的任务摘要（纯只读，不读取 CXS 管理目录标记）。

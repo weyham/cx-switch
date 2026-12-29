@@ -372,3 +372,98 @@ fn s2_task_center_and_model_scan_share_provider_model_chip_sources() {
     assert_eq!(a_none.provider_mismatch.as_deref(), Some("legacy_unreg"));
     assert_eq!(a_none.model_mismatch, None);
 }
+
+#[test]
+fn s2fix_null_db_provider_falls_back_for_display_filter_and_migration() {
+    let dir = setup_home("");
+    let home = dir.path();
+    let (t1, _) = add_task(home, "halcyon", "hcy-kimi/k3.2-flash");
+    let (t2, _) = add_task(home, "openai", "gpt-5");
+    let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+    db.execute(
+        "UPDATE threads SET model_provider = NULL WHERE id IN (?1, ?2)",
+        rusqlite::params![t1, t2],
+    )
+    .unwrap();
+    drop(db);
+    let routes = vec![mk_route("kimi", "k3.2-flash")];
+    let info = ModelInfo::load_with_routes(home, &routes).unwrap();
+
+    let summaries = list_tasks(home, Some(&info), &TaskFilter::default());
+    let s1 = summaries.iter().find(|s| s.thread_id == t1).unwrap();
+    assert_eq!(s1.provider_mismatch, None);
+    assert_eq!(
+        s1.model_provider.as_deref(),
+        Some("halcyon"),
+        "公开 TaskSummary.model_provider 应与诊断所用有效 provider 一致"
+    );
+    assert!(
+        s1.can_migrate,
+        "DB provider=NULL 但分片 provider=halcyon 时迁移源应为 halcyon: {:?}",
+        s1.migrate_block_reason
+    );
+    assert_eq!(s1.migrate_block_reason, None);
+
+    let s2 = summaries.iter().find(|s| s.thread_id == t2).unwrap();
+    assert_eq!(s2.model_provider.as_deref(), Some("openai"));
+    assert!(!s2.can_migrate);
+    assert_eq!(
+        s2.migrate_block_reason.as_deref(),
+        Some("提供商已与当前活跃提供商一致，无需迁移"),
+        "源 provider 已从分片权威识别为全局默认时阻断原因应准确"
+    );
+
+    let halcyon_only = list_tasks(
+        home,
+        Some(&info),
+        &TaskFilter {
+            provider: Some("halcyon".to_string()),
+            ..Default::default()
+        },
+    );
+    assert!(halcyon_only.iter().any(|s| s.thread_id == t1));
+    assert!(!halcyon_only.iter().any(|s| s.thread_id == t2));
+
+    let openai_only = list_tasks(
+        home,
+        Some(&info),
+        &TaskFilter {
+            provider: Some("openai".to_string()),
+            ..Default::default()
+        },
+    );
+    assert!(openai_only.iter().any(|s| s.thread_id == t2));
+    assert!(!openai_only.iter().any(|s| s.thread_id == t1));
+}
+
+#[test]
+fn s2fix_authority_model_drives_summary_display_and_unified_agree() {
+    let dir = setup_home("");
+    let home = dir.path();
+    std::fs::write(
+        home.join("models_cache.json"),
+        r#"{"models":[{"slug":"gpt-5"}]}"#,
+    )
+    .unwrap();
+    let (tid, shard) = add_task(home, "openai", "gpt-5");
+    let raw = std::fs::read_to_string(&shard)
+        .unwrap()
+        .replace("gpt-5", "gpt-auth-model");
+    std::fs::write(&shard, raw).unwrap();
+    let routes = vec![mk_route("kimi", "k3.2-flash")];
+    let info = ModelInfo::load_with_routes(home, &routes).unwrap();
+
+    let summaries = list_tasks(home, Some(&info), &TaskFilter::default());
+    let s = summaries.iter().find(|s| s.thread_id == tid).unwrap();
+    assert_eq!(s.model.as_deref(), Some("gpt-auth-model"));
+    assert_eq!(s.model_mismatch.as_deref(), Some("gpt-auth-model"));
+
+    let unified = scan_all_with_options(home, &home.join("sessions"), &info, false);
+    let u = unified.iter().find(|t| t.thread_id == tid).unwrap();
+    assert_eq!(u.model_mismatch, s.model_mismatch);
+
+    let scanned = scan_model_mismatches(&home.join("sessions"), &info);
+    let sm = scanned.iter().find(|t| t.thread_id == tid).unwrap();
+    assert_eq!(sm.model_mismatch, s.model_mismatch);
+    assert_eq!(sm.current_model, s.model.clone().unwrap_or_default());
+}

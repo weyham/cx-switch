@@ -858,6 +858,7 @@ impl AutoRepair {
             .iter()
             .map(|t| (t.thread_id.as_str(), t))
             .collect();
+        let raw_db_models = crate::task_center::db_provider_model_map(codex_home);
 
         // 与前端一致的后端硬门禁：子代理与普通任务不得混入同一批更改提供商，
         // 绕过 UI 直接调用也不能写队列；纯子代理批次仍需逐条副本验收后放行。
@@ -932,11 +933,10 @@ impl AutoRepair {
                 });
                 continue;
             }
-            let Some(src) = task
-                .model_provider
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-            else {
+            let raw_pair = raw_db_models.get(tid);
+            let raw_provider = raw_pair.and_then(|p| p.0.clone());
+            let raw_model = raw_pair.and_then(|p| p.1.clone());
+            let Some(src) = raw_provider.as_deref().filter(|s| !s.trim().is_empty()) else {
                 skipped.push(ProviderChangeSkip {
                     thread_id: tid.to_string(),
                     title: task.title.clone(),
@@ -945,7 +945,7 @@ impl AutoRepair {
                 continue;
             };
             if src == tp {
-                if task.model.as_deref() == Some(tm) {
+                if raw_model.as_deref() == Some(tm) {
                     skipped.push(ProviderChangeSkip {
                         thread_id: tid.to_string(),
                         title: task.title.clone(),
