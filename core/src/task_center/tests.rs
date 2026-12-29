@@ -276,7 +276,7 @@ fn inventory_filters_and_detects_parent_and_complex_checkpoint() {
 fn backup_thread_shards_verifies_sha256_and_rejects_escape() {
     let (dir, id_normal, ..) = make_synthetic_env();
     let data_dir = dir.join("cxs-data");
-    let shards = collect_thread_shard_paths(&dir, &id_normal);
+    let shards = collect_thread_shard_paths(&dir, &id_normal).unwrap();
     assert_eq!(shards.len(), 1);
     let backup_dir = backup_thread_shards(&data_dir, &dir, &id_normal, &shards).unwrap();
     assert!(backup_dir.join("manifest.json").is_file());
@@ -679,6 +679,49 @@ fn task_filter_status_matches_healthy_needs_repair_and_complex() {
             ..Default::default()
         }
     ));
+}
+
+#[test]
+fn first_line_strict_limit_distinguishes_boundary_oversize_and_unreadable() {
+    use crate::repair::FirstLineReadError;
+    let dir = tempfile::tempdir().unwrap();
+    // 恰好上限 + 换行：内容长度 == limit → 允许。
+    let exact = dir.path().join("exact.jsonl");
+    std::fs::write(&exact, format!("{}\nsecond\n", "a".repeat(64))).unwrap();
+    assert_eq!(
+        crate::repair::read_shard_first_line_strict_limit(&exact, 64).unwrap(),
+        "a".repeat(64)
+    );
+    // 超出 1 字节且无换行：TooLong，绝不截断返回前 64 字节。
+    let over = dir.path().join("over.jsonl");
+    std::fs::write(&over, format!("{}\nsecond\n", "a".repeat(65))).unwrap();
+    assert_eq!(
+        crate::repair::read_shard_first_line_strict_limit(&over, 64),
+        Err(FirstLineReadError::TooLong)
+    );
+    // 空文件 / 不存在：Unreadable，不是 TooLong。
+    let empty = dir.path().join("empty.jsonl");
+    std::fs::write(&empty, b"").unwrap();
+    assert_eq!(
+        crate::repair::read_shard_first_line_strict_limit(&empty, 64),
+        Err(FirstLineReadError::Unreadable)
+    );
+    assert_eq!(
+        crate::repair::read_shard_first_line_strict_limit(&dir.path().join("missing.jsonl"), 64),
+        Err(FirstLineReadError::Unreadable)
+    );
+    // 压缩分片同样受解压字节有界限制：超限 TooLong，不无限解压。
+    let zst = dir.path().join("over.jsonl.zst");
+    let raw = format!("{}\nsecond\n", "z".repeat(200));
+    std::fs::write(&zst, zstd::stream::encode_all(raw.as_bytes(), 3).unwrap()).unwrap();
+    assert_eq!(
+        crate::repair::read_shard_first_line_strict_limit(&zst, 64),
+        Err(FirstLineReadError::TooLong)
+    );
+    assert_eq!(
+        crate::repair::read_shard_first_line_strict_limit(&zst, 256).unwrap(),
+        "z".repeat(200)
+    );
 }
 
 #[test]
@@ -1249,17 +1292,17 @@ fn s3_perf_history_and_subset_enqueue_avoid_full_inventory_io() {
 #[test]
 fn s3_perf_collect_thread_shards_skips_heavy_shard_metadata() {
     let (dir, tids) = s3_perf_fixture();
-    let index = index_shard_paths_by_owner(dir.path());
+    let index = index_shard_paths_by_owner(dir.path()).unwrap();
     for tid in &tids {
         assert_eq!(
             index.get(tid).cloned().unwrap_or_default(),
-            collect_thread_shard_paths(dir.path(), tid),
+            collect_thread_shard_paths(dir.path(), tid).unwrap(),
             "owner 索引查表结果必须与逐任务 collect_thread_shard_paths 完全一致"
         );
         assert_eq!(index.get(tid).map(|v| v.len()), Some(1));
     }
     reset_test_shard_meta_scans();
-    let paths = collect_thread_shard_paths(dir.path(), &tids[0]);
+    let paths = collect_thread_shard_paths(dir.path(), &tids[0]).unwrap();
     assert_eq!(paths.len(), 1);
     assert_eq!(
         test_shard_meta_scans(),

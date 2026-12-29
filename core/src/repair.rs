@@ -145,6 +145,48 @@ pub fn read_shard_first_line(path: &Path) -> Result<String, String> {
     Ok(line)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FirstLineReadError {
+    /// 首行内容字节数超过上限仍未遇到换行，拒绝截断后当完整首行解析。
+    TooLong,
+    /// 文件不可读、为空、解压失败或非合法 UTF-8。
+    Unreadable,
+}
+
+/// 严格完整读取分片首行（默认 `MAX_LINE_BYTES` 上限）：绝不把超限截断行冒充完整首行返回。
+pub(crate) fn read_shard_first_line_strict(path: &Path) -> Result<String, FirstLineReadError> {
+    read_shard_first_line_strict_limit(path, crate::codex_paths::MAX_LINE_BYTES)
+}
+
+pub(crate) fn read_shard_first_line_strict_limit(
+    path: &Path,
+    max_line_bytes: u64,
+) -> Result<String, FirstLineReadError> {
+    use std::io::{BufRead, Read};
+    let file = std::fs::File::open(path).map_err(|_| FirstLineReadError::Unreadable)?;
+    let reader: Box<dyn Read> = if is_compressed_shard(path) {
+        Box::new(open_zstd_decoder(file, path).map_err(|_| FirstLineReadError::Unreadable)?)
+    } else {
+        Box::new(file)
+    };
+    let mut reader = std::io::BufReader::new(reader.take(max_line_bytes.saturating_add(1)));
+    let mut raw = Vec::new();
+    let n = reader
+        .read_until(b'\n', &mut raw)
+        .map_err(|_| FirstLineReadError::Unreadable)?;
+    if n == 0 {
+        return Err(FirstLineReadError::Unreadable);
+    }
+    if raw.len() as u64 > max_line_bytes && !raw.ends_with(b"\n") {
+        return Err(FirstLineReadError::TooLong);
+    }
+    let mut line = String::from_utf8(raw).map_err(|_| FirstLineReadError::Unreadable)?;
+    while line.ends_with(['\n', '\r']) {
+        line.pop();
+    }
+    Ok(line)
+}
+
 /// 读取分片完整文本（自动支持 `.jsonl` 与 `.jsonl.zst`，带字节上限）。
 pub fn read_shard_text_limited(path: &Path, max_bytes: u64) -> Result<String, String> {
     use std::io::Read;

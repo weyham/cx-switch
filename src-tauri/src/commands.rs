@@ -1771,8 +1771,11 @@ pub async fn manage_codex_tasks(
     let outcomes = tauri::async_runtime::spawn_blocking(move || {
         let _gate = gate;
         // 批量删除前备份只读一次分片首行索引供全部 tid 复用，避免每个 tid 重扫全部目录（O(K×N) → O(N)）。
+        // 索引无法完整建立（如超大首行分片）时直接返回 Err，在调用官方删除前 fail closed。
         let backup_index = if do_backup {
-            Some(halcyon_core::task_center::index_shard_paths_by_owner(&home))
+            Some(halcyon_core::task_center::index_shard_paths_by_owner(
+                &home,
+            )?)
         } else {
             None
         };
@@ -1844,7 +1847,7 @@ pub async fn open_task_folder(app: AppHandle, thread_id: String) -> Result<Value
                 return Ok::<std::path::PathBuf, String>(p.to_path_buf());
             }
         }
-        let shards = halcyon_core::task_center::collect_thread_shard_paths(&home, &thread_id);
+        let shards = halcyon_core::task_center::collect_thread_shard_paths(&home, &thread_id)?;
         if let Some(parent) = shards.first().and_then(|s| s.parent()) {
             return Ok(parent.to_path_buf());
         }

@@ -211,8 +211,11 @@ pub fn get_task_detail_with_data_dir(
     get_task_detail_inner(codex_home, Some(data_dir), info, thread_id)
 }
 
-/// 获取指定任务在 `codex_home` 内归属的全部物理分片路径（供删前备份与目录定位用）。
-pub fn index_shard_paths_by_owner(codex_home: &Path) -> HashMap<String, Vec<PathBuf>> {
+/// 只读建立 owner → 全部物理分片路径索引（供删前备份与目录定位用）。
+/// 任一 rollout 分片首行超过安全上限无法完整解析时显式 `Err`，绝不返回静默漏片的残缺索引。
+pub fn index_shard_paths_by_owner(
+    codex_home: &Path,
+) -> Result<HashMap<String, Vec<PathBuf>>, String> {
     let mut map: HashMap<String, Vec<PathBuf>> = HashMap::new();
     let mut stack = Vec::new();
     for root in [
@@ -232,8 +235,19 @@ pub fn index_shard_paths_by_owner(codex_home: &Path) -> HashMap<String, Vec<Path
             if p.is_dir() {
                 stack.push(p);
             } else if is_rollout_shard(&p) {
-                let Ok(first) = crate::repair::read_shard_first_line(&p) else {
-                    continue;
+                let first = match crate::repair::read_shard_first_line_strict(&p) {
+                    Ok(first) => first,
+                    Err(crate::repair::FirstLineReadError::TooLong) => {
+                        let fname = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        return Err(format!(
+                            "会话分片首行超过 {} MiB 安全上限，无法完整建立备份分片索引，已中止以防漏备删除：{fname}",
+                            crate::codex_paths::MAX_LINE_BYTES / (1024 * 1024)
+                        ));
+                    }
+                    Err(crate::repair::FirstLineReadError::Unreadable) => continue,
                 };
                 let Ok(record) = serde_json::from_str::<Value>(&first) else {
                     continue;
@@ -252,12 +266,15 @@ pub fn index_shard_paths_by_owner(codex_home: &Path) -> HashMap<String, Vec<Path
     for paths in map.values_mut() {
         paths.sort();
     }
-    map
+    Ok(map)
 }
 
-pub fn collect_thread_shard_paths(codex_home: &Path, thread_id: &str) -> Vec<PathBuf> {
+/// 获取指定任务归属的全部分片路径；索引不完整（如超大首行）时返回 `Err` 而非残缺列表。
+pub fn collect_thread_shard_paths(
+    codex_home: &Path,
+    thread_id: &str,
+) -> Result<Vec<PathBuf>, String> {
     let tid = crate::repair::parse_thread_id(thread_id);
-    index_shard_paths_by_owner(codex_home)
-        .remove(&tid)
-        .unwrap_or_default()
+    let mut map = index_shard_paths_by_owner(codex_home)?;
+    Ok(map.remove(&tid).unwrap_or_default())
 }

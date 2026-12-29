@@ -762,6 +762,7 @@ apply 三个入口都是 async，不阻塞 UI 线程。
 - **官方操作边界**：任务的归档、取消归档、删除与重命名只调用官方 `codex app-server` 的
   `thread/*` 接口；CXS 不直接改写 `state_5.sqlite`、不手工删除或移动 rollout 分片。
   每项操作前重新探测桌面进程，检测到 Codex 启动时当前及剩余项返回 `aborted`。
+- **删前备份索引 fail closed**：开启删除前备份时只读一次全量 owner → 分片路径首行索引；首行按完整行有界读取（上限 64 MiB），任一 rollout 分片首行超出该上限无法完整解析时，索引与分片列表接口显式报错并在拉起官方 app-server 删除前中止（不写删除标记、不取消队列项、无备份动作），绝不返回静默漏片的残缺列表放行删除。
 - **删除标记防复活**：`manage_codex_tasks(action = "delete")` 仅对官方返回 `Done` 的任务写入
   CXS 管理数据目录下的 `deleted-task-tombstones.json`。该文件为排序去重后的 UUID 字符串
   JSON 数组，不存路径、标题或正文，也不写入 Codex 目录；写入采用临时文件原子替换，重复记录幂等。

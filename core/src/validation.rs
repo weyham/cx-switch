@@ -526,7 +526,7 @@ fn validate_inner(
 
     let sessions_root = crate::codex_paths::sessions_dir(&real_home_canon);
     let mut original_files =
-        crate::task_center::collect_thread_shard_paths(&real_home_canon, &uuid_id);
+        crate::task_center::collect_thread_shard_paths(&real_home_canon, &uuid_id)?;
     original_files.push(real_home_canon.join("state_5.sqlite"));
     original_files.sort();
     original_files.dedup();
