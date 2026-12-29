@@ -1656,17 +1656,6 @@ impl AutoRepair {
     }
 
     /// 仅在桌面已退出时逐项执行。等待重试的项不写入已结算记录。
-    pub fn execute_pending(
-        &mut self,
-        codex_exe: Option<&Path>,
-        work_cwd: &Path,
-        codex_home: &Path,
-        on_progress: &mut dyn FnMut(usize, usize, &str, RepairOutcome, u64),
-    ) -> RepairCounts {
-        self.execute_pending_summary(codex_exe, work_cwd, codex_home, on_progress)
-            .counts()
-    }
-
     pub fn execute_pending_summary(
         &mut self,
         codex_exe: Option<&Path>,
