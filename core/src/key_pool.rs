@@ -193,6 +193,32 @@ impl KeyPoolState {
         provider: Provider,
         observed_at_ms: i64,
     ) {
+        // 失败快照（无成功 fetched_at_ms）：只更新失败状态，保留上次成功的 rows/windows/fetched_at_ms/seq，
+        // 不推进冷却代次 seq（避免提前解除“冷却到下一有效快照”的无 reset 冷却）；成功空结果走下方正常替换。
+        if fetched_at_ms.is_none() {
+            if let Some(prev) = self
+                .snapshots
+                .get_mut(entry_key)
+                .and_then(|m| m.get_mut(key_id))
+            {
+                prev.status = status;
+            } else {
+                self.snapshots
+                    .entry(entry_key.to_string())
+                    .or_default()
+                    .insert(
+                        key_id.to_string(),
+                        KeyUsageSnapshot {
+                            rows: Vec::new(),
+                            windows: Vec::new(),
+                            status,
+                            fetched_at_ms: None,
+                            seq: 0,
+                        },
+                    );
+            }
+            return;
+        }
         let windows = windows_from_rows(&rows, observed_at_ms, provider);
         self.seq_counter = self.seq_counter.wrapping_add(1).max(1);
         let seq = self.seq_counter;
@@ -744,6 +770,84 @@ mod tests {
         ids.iter().map(|s| s.to_string()).collect()
     }
 
+    #[test]
+    fn failed_put_snapshot_preserves_known_windows_seq_and_cooldown() {
+        let now = 10_000_000i64;
+        let mut pool = KeyPoolState::new();
+        put(
+            &mut pool,
+            "k1",
+            vec![m_code(Some(100), None)],
+            Provider::Kimi,
+            now,
+        );
+        let s0 = pool.snapshot("e", "k1").unwrap().clone();
+        assert!(s0.windows.iter().any(|w| w.exhausted));
+        pool.record_quota_cooldown("e", "k1", WindowKind::MonthCode, now);
+        assert!(pool.cooldown_active("e", "k1", WindowKind::MonthCode, now));
+
+        // 失败轮询（fetched_at_ms=None）：保留已知窗口与 seq，但状态必须反映失败。
+        pool.put_snapshot(
+            "e",
+            "k1",
+            Vec::new(),
+            "查询失败：mock timeout".to_string(),
+            None,
+            Provider::Kimi,
+            now + 5_000,
+        );
+        {
+            let s = pool.snapshot("e", "k1").unwrap();
+            assert_eq!(
+                s.rows.iter().map(|r| r.pct).collect::<Vec<_>>(),
+                vec![Some(100)]
+            );
+            assert_eq!(s.windows, s0.windows);
+            assert_eq!(s.fetched_at_ms, s0.fetched_at_ms);
+            assert_eq!(s.seq, s0.seq, "失败快照不得推进冷却代次 seq");
+            assert_eq!(s.status, "查询失败：mock timeout");
+            assert!(
+                pool.cooldown_active("e", "k1", WindowKind::MonthCode, now),
+                "失败轮询不得解除无 reset 时间的配额冷却"
+            );
+        }
+
+        // 成功但空结果（fetched_at_ms=Some）：是真正的新空快照，推进 seq 并解除等待快照冷却。
+        pool.put_snapshot(
+            "e",
+            "k1",
+            Vec::new(),
+            "ok".to_string(),
+            Some(now + 10_000),
+            Provider::Kimi,
+            now + 10_000,
+        );
+        {
+            let s = pool.snapshot("e", "k1").unwrap();
+            assert!(s.rows.is_empty() && s.windows.is_empty());
+            assert_eq!(s.fetched_at_ms, Some(now + 10_000));
+            assert!(s.seq > s0.seq);
+            assert_eq!(s.status, "ok");
+            assert!(!pool.cooldown_active("e", "k1", WindowKind::MonthCode, now));
+        }
+
+        // 边界：尚未有任何快照就先记录了冷却，失败快照也不能把它冲掉。
+        pool.record_quota_cooldown("e", "k-fresh", WindowKind::FiveHour, now);
+        pool.put_snapshot(
+            "e",
+            "k-fresh",
+            Vec::new(),
+            "查询失败：offline".to_string(),
+            None,
+            Provider::Kimi,
+            now + 1_000,
+        );
+        assert!(pool.cooldown_active("e", "k-fresh", WindowKind::FiveHour, now));
+        assert_eq!(
+            pool.snapshot("e", "k-fresh").unwrap().status,
+            "查询失败：offline"
+        );
+    }
     #[test]
     fn structured_windows_ignore_reset_text_and_reset_passed_unknown() {
         let r = windows_from_rows(&[h5(Some(100), Some(T0 + 100_000))], T0, Provider::Glm);

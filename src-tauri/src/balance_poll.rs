@@ -134,7 +134,26 @@ pub(crate) fn poll_route_snapshot(
             provider,
             observed,
         );
-        per_key.push((km.clone(), res));
+        let entry = if res.fetched_at_ms.is_none() {
+            // 失败时沿用上次成功缓存的额度数据（若有），但保留失败 status 供 UI 区分。
+            let last = key_pool
+                .lock()
+                .unwrap()
+                .snapshot(&route.name, &km.id)
+                .map(|s| (s.rows.clone(), s.fetched_at_ms));
+            match last {
+                Some((last_rows, last_ts)) if !last_rows.is_empty() => RouteBalance {
+                    rows: last_rows,
+                    status: res.status.clone(),
+                    raw: res.raw.clone(),
+                    fetched_at_ms: last_ts,
+                },
+                _ => res,
+            }
+        } else {
+            res
+        };
+        per_key.push((km.clone(), entry));
     }
 
     if route.keys.is_empty() {
@@ -334,5 +353,74 @@ mod tests {
         assert_eq!(single_top.rows, def_snap.rows);
         assert_eq!(single_top.status, def_snap.status);
         assert_eq!(single_top.fetched_at_ms, def_snap.fetched_at_ms);
+    }
+    #[test]
+    fn failed_poll_keeps_last_good_snapshot_and_success_recovers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let tmp = TmpDir::new();
+        let mut store = halcyon_core::secrets::SecretsStore::empty(tmp.path().join("secrets.json"));
+        store.set_for_key("k1", "default", "sk-poll-key-1").unwrap();
+        let secrets = Mutex::new(store);
+        let route = make_route(Vec::new());
+        let pool = halcyon_core::key_pool::KeyPoolState::shared();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_bg = calls.clone();
+        let fetch = move |_url: &str, _auth: &str| -> Result<serde_json::Value, String> {
+            let n = calls_bg.fetch_add(1, Ordering::SeqCst) + 1;
+            match n {
+                1 => Ok(serde_json::json!({
+                    "data": { "limits": [
+                        { "unit": 3, "type": "TOKENS_LIMIT", "percentage": 100, "nextResetTime": 4_000_000_000_000i64 }
+                    ] }
+                })),
+                2 => Err("simulated network timeout".to_string()),
+                _ => Ok(serde_json::json!({
+                    "data": { "limits": [
+                        { "unit": 3, "type": "TOKENS_LIMIT", "percentage": 20, "nextResetTime": 4_000_000_000_000i64 }
+                    ] }
+                })),
+            }
+        };
+        poll_route_snapshot(&route, &secrets, &pool, &fetch);
+        let s1 = pool
+            .lock()
+            .unwrap()
+            .snapshot("k1", "default")
+            .unwrap()
+            .clone();
+        assert!(s1.windows.iter().any(|w| w.exhausted), "首次应有耗尽窗口");
+
+        let failed_top = poll_route_snapshot(&route, &secrets, &pool, &fetch);
+        {
+            assert_eq!(
+                failed_top.rows, s1.rows,
+                "返回给旧 balance_rows 的行也不闪空"
+            );
+            assert!(failed_top.status.contains("失败"));
+            let p = pool.lock().unwrap();
+            let s = p.snapshot("k1", "default").unwrap();
+            assert!(
+                s.windows.iter().any(|w| w.exhausted),
+                "失败轮询不得清空已知耗尽窗口"
+            );
+            assert_eq!(s.rows, s1.rows, "失败轮询不得清空已知 rows");
+            assert_eq!(s.fetched_at_ms, s1.fetched_at_ms);
+            assert_eq!(s.seq, s1.seq, "失败轮询不得推进 seq");
+            assert_ne!(s.status, "ok", "失败状态必须与成功快照区分");
+            assert!(
+                s.status.contains("失败"),
+                "status 应为失败说明: {}",
+                s.status
+            );
+        }
+
+        poll_route_snapshot(&route, &secrets, &pool, &fetch);
+        {
+            let p = pool.lock().unwrap();
+            let s = p.snapshot("k1", "default").unwrap();
+            assert_eq!(s.status, "ok");
+            assert!(s.seq > s1.seq);
+            assert!(!s.windows.iter().any(|w| w.exhausted));
+        }
     }
 }
