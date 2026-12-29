@@ -91,7 +91,15 @@ struct ModelConfig {
 
 impl ModelSettings {
     fn load(home: &std::path::Path) -> Option<Self> {
-        let text = std::fs::read_to_string(home.join("config.toml")).ok()?;
+        let bytes = crate::config::read_bounded_bytes(
+            &home.join("config.toml"),
+            crate::config::MAX_CONFIG_FILE_BYTES,
+        )?;
+        let text = std::str::from_utf8(&bytes).ok()?;
+        Self::from_toml_str(text)
+    }
+
+    fn from_toml_str(text: &str) -> Option<Self> {
         let config: ModelConfig = toml::from_str(text.trim_start_matches('\u{feff}')).ok()?;
         let mut settings = ModelSettings {
             model: config.model,
@@ -111,35 +119,38 @@ impl ModelSettings {
     }
 }
 
-const MAX_CATALOG_FILE_BYTES: u64 = 32 * 1024 * 1024;
-
-/// 可选文件内容指纹：缺失或不可读使用固定标记哈希，与空文件内容哈希区分（与 from_settings 容忍缺失语义一致）。
-fn optional_file_hash(path: &std::path::Path, max_bytes: u64) -> [u8; 32] {
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
-    match crate::config::read_bounded_bytes(path, max_bytes) {
+    Sha256::digest(bytes).into()
+}
+
+/// 已成功完成有界读取的可选文件内容指纹：`None` 仅表示确认缺失（NotFound），与存在文件内容哈希区分。
+fn optional_content_hash(bytes: Option<&[u8]>) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    match bytes {
         Some(bytes) => {
             let mut hasher = Sha256::new();
             hasher.update(b"present\0");
-            hasher.update(&bytes);
+            hasher.update(bytes);
             hasher.finalize().into()
         }
-        None => Sha256::digest(b"absent").into(),
+        None => Sha256::digest(b"missing\0").into(),
     }
 }
 
 #[derive(Debug)]
 struct CachedModelInfo {
     settings: ModelSettings,
-    /// `None` 表示未配置目录文件；`Some` 为目录文件的内容或缺失标记哈希。
+    /// `None` 表示未配置目录文件路径；`Some` 为目录文件的内容哈希或缺失标记哈希。
     catalog_hash: Option<[u8; 32]>,
-    /// 仅 openai 默认 provider 时读取 `models_cache.json`，记录其内容或缺失标记哈希。
+    /// 仅 openai 默认 provider 时跟踪 `models_cache.json`（内容哈希或缺失标记哈希）。
     models_cache_hash: Option<[u8; 32]>,
     config_hash: [u8; 32],
     info: ModelInfo,
 }
 
 /// 缓存 `ModelInfo`：按 SHA-256 内容指纹判断 `config.toml`、目录文件与 `models_cache.json` 是否变化。
-/// 内容未变时直接返回缓存，不重解析 TOML/JSON；`config.toml` 读取失败时 fail closed 返回 `None`。
+/// 内容未变时直接返回缓存，不重解析 TOML/JSON；`config.toml` 或任一已配置可选文件超限/读取失败时 fail closed 返回 `None`。
 #[derive(Debug)]
 pub struct ModelInfoCache {
     codex_home: std::path::PathBuf,
@@ -155,37 +166,85 @@ impl ModelInfoCache {
     }
 
     pub fn get(&self) -> Option<ModelInfo> {
-        let catalog_hash_of = |rel: Option<&str>| {
-            rel.map(|rel| optional_file_hash(&self.codex_home.join(rel), MAX_CATALOG_FILE_BYTES))
-        };
-        let models_cache_hash_of = |provider: &str| {
-            (provider == "openai").then(|| {
-                optional_file_hash(
-                    &self.codex_home.join("models_cache.json"),
-                    MAX_CATALOG_FILE_BYTES,
+        let cfg_path = self.codex_home.join("config.toml");
+        let cfg_bytes =
+            crate::config::read_bounded_bytes(&cfg_path, crate::config::MAX_CONFIG_FILE_BYTES)?;
+        let cfg_hash = sha256_bytes(&cfg_bytes);
+
+        let read_catalog = |rel: Option<&str>| -> Option<Option<Vec<u8>>> {
+            match rel {
+                Some(rel) => crate::config::read_bounded_optional_bytes(
+                    &self.codex_home.join(rel),
+                    crate::config::MAX_OPTIONAL_MODEL_JSON_BYTES,
                 )
-            })
+                .ok(),
+                None => Some(None),
+            }
+        };
+        let read_mc = |provider: &str| -> Option<Option<Vec<u8>>> {
+            if provider == "openai" {
+                crate::config::read_bounded_optional_bytes(
+                    &self.codex_home.join("models_cache.json"),
+                    crate::config::MAX_OPTIONAL_MODEL_JSON_BYTES,
+                )
+                .ok()
+            } else {
+                Some(None)
+            }
         };
 
-        let cfg_path = self.codex_home.join("config.toml");
-        let cfg_hash =
-            crate::config::bounded_file_sha256(&cfg_path, crate::config::MAX_CONFIG_FILE_BYTES)?;
-        {
+        let hit_hint = {
+            let guard = self.inner.lock().unwrap();
+            guard.as_ref().and_then(|cache| {
+                (cache.config_hash == cfg_hash).then(|| {
+                    (
+                        cache.settings.model_catalog_json.clone(),
+                        cache.info.default_provider.clone(),
+                    )
+                })
+            })
+        };
+        if let Some((rel, provider)) = hit_hint {
+            // 任一已配置可选文件超限或读取失败：外层 None 直接 fail closed，绝不回退返回旧缓存。
+            let cat_bytes = read_catalog(rel.as_deref())?;
+            let mc_bytes = read_mc(&provider)?;
+            let cat_hash = rel
+                .as_deref()
+                .map(|_| optional_content_hash(cat_bytes.as_deref()));
+            let mc_hash =
+                (provider == "openai").then(|| optional_content_hash(mc_bytes.as_deref()));
             let guard = self.inner.lock().unwrap();
             if let Some(cache) = guard.as_ref() {
-                if cache.config_hash == cfg_hash {
-                    let cat_hash = catalog_hash_of(cache.settings.model_catalog_json.as_deref());
-                    let mc_hash = models_cache_hash_of(&cache.info.default_provider);
-                    if cache.catalog_hash == cat_hash && cache.models_cache_hash == mc_hash {
-                        return Some(cache.info.clone());
-                    }
+                if cache.config_hash == cfg_hash
+                    && cache.catalog_hash == cat_hash
+                    && cache.models_cache_hash == mc_hash
+                {
+                    return Some(cache.info.clone());
                 }
             }
         }
-        let settings = ModelSettings::load(&self.codex_home)?;
-        let info = ModelInfo::from_settings(&self.codex_home, &settings)?;
-        let catalog_hash = catalog_hash_of(settings.model_catalog_json.as_deref());
-        let models_cache_hash = models_cache_hash_of(&info.default_provider);
+
+        // 未命中：解析已读取的 config 字节，并用同一份目录 / models_cache 字节计算哈希与解析模型。
+        let settings = ModelSettings::from_toml_str(std::str::from_utf8(&cfg_bytes).ok()?)?;
+        let cat_bytes = read_catalog(settings.model_catalog_json.as_deref())?;
+        let default_provider = settings
+            .model_provider
+            .as_deref()
+            .unwrap_or("openai")
+            .trim()
+            .to_string();
+        let mc_bytes = read_mc(&default_provider)?;
+        let catalog_hash = settings
+            .model_catalog_json
+            .as_deref()
+            .map(|_| optional_content_hash(cat_bytes.as_deref()));
+        let models_cache_hash =
+            (default_provider == "openai").then(|| optional_content_hash(mc_bytes.as_deref()));
+        let info = ModelInfo::from_settings_and_files(
+            &settings,
+            cat_bytes.as_deref(),
+            mc_bytes.as_deref(),
+        )?;
         *self.inner.lock().unwrap() = Some(CachedModelInfo {
             settings,
             catalog_hash,
@@ -214,7 +273,30 @@ pub(crate) fn test_model_info_builds() -> usize {
 
 impl ModelInfo {
     pub fn load(codex_home: &std::path::Path) -> Option<Self> {
-        Self::from_settings(codex_home, &ModelSettings::load(codex_home)?)
+        let settings = ModelSettings::load(codex_home)?;
+        let cat_bytes = match settings.model_catalog_json.as_deref() {
+            Some(rel) => crate::config::read_bounded_optional_bytes(
+                &codex_home.join(rel),
+                crate::config::MAX_OPTIONAL_MODEL_JSON_BYTES,
+            )
+            .ok()?,
+            None => None,
+        };
+        let provider = settings
+            .model_provider
+            .as_deref()
+            .unwrap_or("openai")
+            .trim();
+        let mc_bytes = if provider == "openai" {
+            crate::config::read_bounded_optional_bytes(
+                &codex_home.join("models_cache.json"),
+                crate::config::MAX_OPTIONAL_MODEL_JSON_BYTES,
+            )
+            .ok()?
+        } else {
+            None
+        };
+        Self::from_settings_and_files(&settings, cat_bytes.as_deref(), mc_bytes.as_deref())
     }
 
     /// 加载模型信息，并在 `default_provider == "halcyon"` 时并入当前已启用入口的聚合模型。
@@ -245,7 +327,13 @@ impl ModelInfo {
         }
     }
 
-    fn from_settings(codex_home: &std::path::Path, settings: &ModelSettings) -> Option<Self> {
+    /// 从已读取的字节切片构建 `ModelInfo`：目录与 `models_cache` 的内容哈希与解析复用同一字节，
+    /// 调用方负责有界读取（超限在调用方已 fail closed），不在此处无界读文件。
+    fn from_settings_and_files(
+        settings: &ModelSettings,
+        catalog_bytes: Option<&[u8]>,
+        models_cache_bytes: Option<&[u8]>,
+    ) -> Option<Self> {
         #[cfg(test)]
         TEST_MODEL_INFO_BUILDS.with(|c| c.set(c.get() + 1));
         let default_model = settings.model.as_deref()?.trim().to_string();
@@ -258,19 +346,13 @@ impl ModelInfo {
         if default_model.is_empty() || default_provider.is_empty() {
             return None;
         }
-        let catalog_path = settings
-            .model_catalog_json
-            .as_deref()
-            .map(|rel| codex_home.join(rel));
         let mut available = HashSet::new();
-        if let Some(catalog_path) = catalog_path.as_deref() {
-            if let Ok(catalog_text) = std::fs::read_to_string(catalog_path) {
-                if let Ok(catalog) = serde_json::from_str::<serde_json::Value>(&catalog_text) {
-                    if let Some(models) = catalog.get("models").and_then(Value::as_array) {
-                        for model in models {
-                            if let Some(slug) = model.get("slug").and_then(Value::as_str) {
-                                available.insert(slug.to_string());
-                            }
+        if let Some(catalog_bytes) = catalog_bytes {
+            if let Ok(catalog) = serde_json::from_slice::<serde_json::Value>(catalog_bytes) {
+                if let Some(models) = catalog.get("models").and_then(Value::as_array) {
+                    for model in models {
+                        if let Some(slug) = model.get("slug").and_then(Value::as_str) {
+                            available.insert(slug.to_string());
                         }
                     }
                 }
@@ -285,9 +367,11 @@ impl ModelInfo {
             available_models: available,
         };
         if info.default_provider == "openai" {
-            info.merge_available_models(crate::migration::read_models_cache_candidates(
-                codex_home, "openai",
-            ));
+            if let Some(mc_bytes) = models_cache_bytes {
+                info.merge_available_models(crate::migration::models_cache_candidates_from_bytes(
+                    mc_bytes, "openai",
+                ));
+            }
         }
         Some(info)
     }
@@ -1085,6 +1169,68 @@ model_catalog_json = "models.json"
                 "models_cache.json 等长连写必须反映到可用模型（第 {i} 轮）"
             );
         }
+    }
+    #[test]
+    fn p2c_oversize_optional_files_fail_closed_and_never_hit_stale_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::write(
+            home.join("config.toml"),
+            "model = \"first\"\nmodel_provider = \"openai\"\nmodel_catalog_json = \"models.json\"\n",
+        )
+        .unwrap();
+        let cache = ModelInfoCache::new(home.to_path_buf());
+        let warm = cache.get().expect("catalog 缺失时正常返回缓存");
+        assert!(warm.available_models.contains("first"));
+        assert!(!warm.available_models.contains("other"));
+
+        // 构造 >32MiB 前导空白的合法 JSON catalog（slug=other）：文件体积超上限但语法完全合法。
+        let mut oversize_catalog = vec![b' '; (32 * 1024 * 1024) + 1];
+        oversize_catalog.extend_from_slice(br#"{"models":[{"slug":"other"}]}"#);
+        std::fs::write(home.join("models.json"), &oversize_catalog).unwrap();
+        assert!(
+            cache.get().is_none(),
+            "catalog 超限必须 fail closed，不得当缺失命中旧缓存返回 first"
+        );
+        assert!(
+            ModelInfo::load(home).is_none(),
+            "ModelInfo::load 的 from_settings 不得无界读取超限目录"
+        );
+
+        // 恢复小目录（含 other）→ 缓存恢复正常并能解析新值。
+        std::fs::write(home.join("models.json"), r#"{"models":[{"slug":"other"}]}"#).unwrap();
+        let recovered = cache.get().expect("小目录恢复后缓存恢复工作");
+        assert!(recovered.available_models.contains("other"));
+
+        // 同槽缺失与超限的哈希必须区分：缺失时正常，再次超限立即 fail closed。
+        std::fs::remove_file(home.join("models.json")).unwrap();
+        assert!(cache.get().is_some(), "目录缺失时按既有缺失语义正常返回");
+        std::fs::write(home.join("models.json"), &oversize_catalog).unwrap();
+        assert!(
+            cache.get().is_none(),
+            "缺失缓存后写入超限目录不得命中缺失态缓存"
+        );
+    }
+
+    #[test]
+    fn p2c_oversize_models_cache_fail_closed_on_openai() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::write(
+            home.join("config.toml"),
+            "model = \"base-m\"\nmodel_provider = \"openai\"\n",
+        )
+        .unwrap();
+        let cache = ModelInfoCache::new(home.to_path_buf());
+        assert!(cache.get().is_some());
+        let mut oversize_mc = vec![b' '; (32 * 1024 * 1024) + 1];
+        oversize_mc.extend_from_slice(br#"{"models":[{"slug":"mc-new"}]}"#);
+        std::fs::write(home.join("models_cache.json"), &oversize_mc).unwrap();
+        assert!(
+            cache.get().is_none(),
+            "models_cache.json 超限不得当缺失命中旧缓存"
+        );
+        assert!(ModelInfo::load(home).is_none());
     }
     #[test]
     fn empty_text_message_is_dropped() {

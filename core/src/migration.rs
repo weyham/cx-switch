@@ -350,10 +350,21 @@ pub(crate) fn read_models_cache_candidates(
     codex_home: &Path,
     target_provider: &str,
 ) -> Vec<String> {
-    let Ok(bytes) = std::fs::read(codex_home.join("models_cache.json")) else {
-        return Vec::new();
-    };
-    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+    crate::config::read_bounded_optional_bytes(
+        &codex_home.join("models_cache.json"),
+        crate::config::MAX_OPTIONAL_MODEL_JSON_BYTES,
+    )
+    .ok()
+    .flatten()
+    .map(|bytes| models_cache_candidates_from_bytes(&bytes, target_provider))
+    .unwrap_or_default()
+}
+
+pub(crate) fn models_cache_candidates_from_bytes(
+    bytes: &[u8],
+    target_provider: &str,
+) -> Vec<String> {
+    let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
         return Vec::new();
     };
     let items: Option<(&[Value], &str)> = val

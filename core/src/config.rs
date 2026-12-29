@@ -24,6 +24,9 @@ pub const HALCYON_PROVIDER_ID: &str = "halcyon";
 /// 配置文件内容指纹允许读取的最大字节数（防止异常超大文件撑爆内存）。
 pub(crate) const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
+/// 模型目录 / `models_cache` 等可选 JSON 文件允许读取的最大字节数。
+pub(crate) const MAX_OPTIONAL_MODEL_JSON_BYTES: u64 = 32 * 1024 * 1024;
+
 /// 有界读取文件全部字节；读取失败或超过 `max_bytes` 返回 `None`（fail closed，不返回截断内容）。
 pub(crate) fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
     use std::io::Read;
@@ -38,11 +41,28 @@ pub(crate) fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Option<Vec<u8>>
     Some(bytes)
 }
 
-/// 有界读取并计算 SHA-256 内容指纹；读取失败或超限返回 `None`。
-pub(crate) fn bounded_file_sha256(path: &Path, max_bytes: u64) -> Option<[u8; 32]> {
-    use sha2::{Digest, Sha256};
-    let bytes = read_bounded_bytes(path, max_bytes)?;
-    Some(Sha256::digest(&bytes).into())
+/// 可选文件有界读取：`Ok(None)` 仅表示文件确实不存在（NotFound）；
+/// 超限、权限或其他 I/O 错误一律 `Err`，绝不把超限或读取失败误当“缺失”。
+pub(crate) fn read_bounded_optional_bytes(
+    path: &Path,
+    max_bytes: u64,
+) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "optional file exceeds size limit",
+        ));
+    }
+    Ok(Some(bytes))
 }
 
 /// 校验 `(provider, model)` 是否符合 Halcyon 聚合前缀约束：
@@ -1198,7 +1218,7 @@ mod tests {
     }
 
     #[test]
-    fn bounded_file_sha256_handles_equal_length_writes_missing_and_oversize() {
+    fn bounded_reads_handle_equal_length_missing_and_oversize() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let mut prev = None;
@@ -1209,25 +1229,28 @@ mod tests {
                 b"model_provider='bravo'\n".as_slice()
             };
             std::fs::write(&path, content).unwrap();
-            let hash = bounded_file_sha256(&path, MAX_CONFIG_FILE_BYTES).unwrap();
+            let read = read_bounded_bytes(&path, MAX_CONFIG_FILE_BYTES).unwrap();
             if let Some(p) = prev.take() {
-                assert_ne!(hash, p, "等长快速交替写入必须产生不同内容指纹");
+                assert_ne!(read, p, "等长快速交替写入必须读到最新内容");
             }
-            assert_eq!(
-                read_bounded_bytes(&path, MAX_CONFIG_FILE_BYTES).unwrap(),
-                content
-            );
-            prev = Some(hash);
+            assert_eq!(read, content);
+            prev = Some(read);
         }
 
         assert!(
-            bounded_file_sha256(&dir.path().join("missing.toml"), MAX_CONFIG_FILE_BYTES).is_none()
+            read_bounded_bytes(&dir.path().join("missing.toml"), MAX_CONFIG_FILE_BYTES).is_none()
+        );
+        let missing_opt = dir.path().join("missing.toml");
+        assert_eq!(
+            read_bounded_optional_bytes(&missing_opt, MAX_CONFIG_FILE_BYTES).unwrap(),
+            None,
+            "可选文件确实不存在时必须 Ok(None)"
         );
         std::fs::write(&path, b"123456789").unwrap();
-        assert!(
-            bounded_file_sha256(&path, 8).is_none(),
-            "超限文件必须 fail closed 而非返回截断哈希"
-        );
         assert!(read_bounded_bytes(&path, 8).is_none());
+        assert!(
+            read_bounded_optional_bytes(&path, 8).is_err(),
+            "可选文件超限必须 Err，绝不能返回 Ok(None) 冒充缺失"
+        );
     }
 }
