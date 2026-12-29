@@ -667,7 +667,7 @@ apply 三个入口都是 async，不阻塞 UI 线程。
   因此「队列」= 待办清单，「记录」= 结果台账，两处职责不重叠。
 - **取消 = 从队列移除**（「本轮跳过」）。不再保留 Cancelled 状态。
 - **批次结算事件携带实际 `kinds`**：批处理结果 `items[]`（`BatchRepairEntry`）在结算时逐项写入当前结算项的 `kinds`（`{ model, migration, cwd, roots, lineage, images }` 布尔集合，camelCase JSON），原有 `threadId`/`title`/`project`/`outcome`/`details` 字段与 `outcome` 取值不变；同一 `threadId` 多个实际结算项逐条各自携带，不按 tid 去重覆盖。
-- **批次队列合并按原项身份配对**：进度回调仅在共享队列能唯一精确匹配原快照项时移除该项（同 tid 多个原项并存时保守留给收尾合并）；批次结束合并将每个原批次项按不可变工作身份一一映射到 worker 剩余 `Pending` 项（不按 tid 取第一个），已结算项移除、未结算项保留 worker 状态，用户并发新增/修改/重入队项保留。
+- **批次队列合并按原项身份配对与分门结算**：队列项内 `images`（含联动血缘）/`roots`/`lineage`/`cwd`/`migration` 每类执行成功后立即清除该项待执行 `kinds` 位并消费 `imageSlimSelections`；暂停或 `RetryLater` 项保持 `Pending`（仅留未完成 `kinds` 位与剩余重试时间），不写完成历史与批结果事件。`model` 实际完成后才清 `model` 位并结算；仅成功（`done`）历史与 `BatchRepairEntry.kinds` 记本次实际完成 `kinds`，失败/跳过保留本次请求 `kinds`。进度回调仅在共享队列能唯一精确匹配原快照项时移除该项；批次结束合并先按精确身份（`kinds` 相等）一一配对，未精确匹配项再按合法 `kinds` 收缩子集做互唯一 1:1 配对，子集匹配有歧义时保守保留当前队列原项与选择，采用 worker 剩余项时合并后不含已成功分类，随后按队列中剩余 `Pending` 图片项修剪选择。
 - **同一线程只有一行**：模型再次变化时，Failed/Done 的条目原地复活为待执行，
   而不是追加新行（否则队列卡会出现「已完成/失败」残留行 + 新待执行行并存）。
 - 「修复记录」页支持搜索、单条删除、清空；删除按「最新在前」的展示下标定位，

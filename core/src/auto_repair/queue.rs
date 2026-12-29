@@ -151,27 +151,48 @@ pub(super) fn prune_image_selections(queue: &mut AutoRepairQueue) {
         .retain(|tid, _| active.contains(tid));
 }
 
-/// 不可变工作身份匹配：忽略执行状态、`retry_after_ms` 与展示标题，避免同 tid 多项互相错配。
-/// 允许执行期把非显式 `migration` 降级为普通项（`migration` / `migration_from` 被清空）后的身份延续。
-fn same_batch_item_identity(orig: &QueueItem, other: &QueueItem) -> bool {
-    let migration_same = (orig.kinds.migration == other.kinds.migration
-        && orig.migration_from == other.migration_from)
-        || (orig.kinds.migration
-            && orig.explicit_target().is_none()
-            && !other.kinds.migration
-            && other.migration_from.is_none());
+/// 不变工作字段精确一致（不含 kinds 收缩与执行期状态/retry_after_ms/展示标题）。
+fn same_batch_item_core_identity(orig: &QueueItem, other: &QueueItem) -> bool {
     orig.thread_id == other.thread_id
         && orig.target_provider == other.target_provider
         && orig.target_model == other.target_model
         && orig.target_cwd == other.target_cwd
         && orig.requires_validation == other.requires_validation
         && orig.automatic == other.automatic
-        && orig.kinds.model == other.kinds.model
-        && orig.kinds.cwd == other.kinds.cwd
-        && orig.kinds.roots == other.kinds.roots
-        && orig.kinds.lineage == other.kinds.lineage
-        && orig.kinds.images == other.kinds.images
-        && migration_same
+}
+
+fn migration_from_compatible(orig: &QueueItem, other: &QueueItem) -> bool {
+    orig.migration_from == other.migration_from || other.migration_from.is_none()
+}
+
+/// 先精确身份：不变字段 + `kinds` 完全相等。
+fn same_batch_item_exact(orig: &QueueItem, other: &QueueItem) -> bool {
+    same_batch_item_core_identity(orig, other)
+        && orig.kinds == other.kinds
+        && migration_from_compatible(orig, other)
+}
+
+/// 再剩余 kinds 子集身份：worker 剩余 `kinds` 为原 `kinds` 的收缩子集（含 migration 降级）。
+fn same_batch_item_subset(orig: &QueueItem, other: &QueueItem) -> bool {
+    same_batch_item_core_identity(orig, other)
+        && (!other.kinds.model || orig.kinds.model)
+        && (!other.kinds.migration || orig.kinds.migration)
+        && (!other.kinds.cwd || orig.kinds.cwd)
+        && (!other.kinds.roots || orig.kinds.roots)
+        && (!other.kinds.lineage || orig.kinds.lineage)
+        && (!other.kinds.images || orig.kinds.images)
+        && migration_from_compatible(orig, other)
+}
+
+/// 原批次槽位对应的 worker 剩余状态。
+#[derive(Clone, Copy)]
+enum BatchOrigRemainder {
+    /// 已结算/被 worker 移除，合并时从队列移除。
+    Settled,
+    /// 唯一配对到 worker 剩余 Pending 项（携带收缩后的 kinds 与 retry_after_ms）。
+    RemainingWorker(usize),
+    /// 子集匹配存在多候选/竞争歧义：保守保留当前队列原项，不覆盖不删选择。
+    KeepLive,
 }
 
 impl AutoRepairQueue {
@@ -1127,19 +1148,63 @@ impl AutoRepair {
             .filter(|w| w.status == QueueStatus::Pending)
             .collect();
         let mut worker_used = vec![false; worker_pending.len()];
-        let mut worker_rem_by_orig: Vec<Option<QueueItem>> =
-            Vec::with_capacity(original_items.len());
-        for orig in original_items {
-            let matched = worker_pending
+        let mut mapping: Vec<Option<BatchOrigRemainder>> =
+            (0..original_items.len()).map(|_| None).collect();
+
+        // 第一遍：精确身份（kinds 完全相等）一一消费匹配，优先保证未收缩项稳定配对。
+        for (oi, orig) in original_items.iter().enumerate() {
+            let candidates: Vec<usize> = worker_pending
                 .iter()
                 .enumerate()
-                .find(|(wi, w)| !worker_used[*wi] && same_batch_item_identity(orig, w));
-            match matched {
-                Some((wi, w)) => {
-                    worker_used[wi] = true;
-                    worker_rem_by_orig.push(Some((*w).clone()));
+                .filter(|(wi, w)| !worker_used[*wi] && same_batch_item_exact(orig, w))
+                .map(|(wi, _)| wi)
+                .collect();
+            if candidates.len() == 1 {
+                let wi = candidates[0];
+                worker_used[wi] = true;
+                mapping[oi] = Some(BatchOrigRemainder::RemainingWorker(wi));
+            }
+        }
+
+        // 第二遍：未精确匹配项按合法 kinds 子集匹配，仅接受互唯一 1:1 配对；无候选为已结算，歧义保守保留。
+        let mut unmatched = Vec::new();
+        let mut subset_cands: Vec<Vec<usize>> =
+            (0..original_items.len()).map(|_| Vec::new()).collect();
+        for (oi, orig) in original_items.iter().enumerate() {
+            if mapping[oi].is_some() {
+                continue;
+            }
+            unmatched.push(oi);
+            subset_cands[oi] = worker_pending
+                .iter()
+                .enumerate()
+                .filter(|(wi, w)| !worker_used[*wi] && same_batch_item_subset(orig, w))
+                .map(|(wi, _)| wi)
+                .collect();
+        }
+        for &oi in &unmatched {
+            let cands = &subset_cands[oi];
+            if cands.len() == 1 {
+                let wi = cands[0];
+                let mut takers = 0usize;
+                for &other_oi in &unmatched {
+                    if subset_cands[other_oi].contains(&wi) {
+                        takers += 1;
+                    }
                 }
-                None => worker_rem_by_orig.push(None),
+                if takers == 1 {
+                    worker_used[wi] = true;
+                    mapping[oi] = Some(BatchOrigRemainder::RemainingWorker(wi));
+                }
+            }
+        }
+        for &oi in &unmatched {
+            if mapping[oi].is_none() {
+                mapping[oi] = Some(if subset_cands[oi].is_empty() {
+                    BatchOrigRemainder::Settled
+                } else {
+                    BatchOrigRemainder::KeepLive
+                });
             }
         }
 
@@ -1152,8 +1217,12 @@ impl AutoRepair {
             match orig_idx {
                 Some(oi) => {
                     orig_used[oi] = true;
-                    if let Some(rem) = &worker_rem_by_orig[oi] {
-                        merged_items.push(rem.clone());
+                    match mapping[oi] {
+                        Some(BatchOrigRemainder::RemainingWorker(wi)) => {
+                            merged_items.push(worker_pending[wi].clone());
+                        }
+                        Some(BatchOrigRemainder::Settled) => {}
+                        Some(BatchOrigRemainder::KeepLive) | None => merged_items.push(cur.clone()),
                     }
                 }
                 None => merged_items.push(cur.clone()),

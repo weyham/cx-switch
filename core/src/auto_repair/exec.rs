@@ -714,7 +714,16 @@ impl AutoRepair {
                 return make_summary(&self.queue, counts, items, true);
             }
             let thread_id = self.queue.items[i].thread_id.clone();
-            let kinds = self.queue.items[i].kinds;
+            let requested_kinds = self.queue.items[i].kinds;
+            let kinds = requested_kinds;
+            let mut completed_kinds = RepairKinds {
+                model: false,
+                migration: false,
+                cwd: false,
+                roots: false,
+                lineage: false,
+                images: false,
+            };
             let pure_model_item = kinds.model
                 && !kinds.migration
                 && !kinds.cwd
@@ -827,6 +836,10 @@ impl AutoRepair {
                     }
                 }
             }
+            if kinds.migration && errors.is_empty() {
+                completed_kinds.migration = true;
+                self.queue.items[i].kinds.migration = false;
+            }
             let mut skipped = false;
             if kinds.cwd && errors.is_empty() {
                 let target = self.queue.items[i].target_cwd.clone().unwrap_or_default();
@@ -856,13 +869,18 @@ impl AutoRepair {
                     };
                     let step = runner.dispatch(&thread_id, &target_path, &fast_guard);
                     match step {
-                        ModelRepairStep::Done(msgs) => details.extend(msgs),
+                        ModelRepairStep::Done(msgs) => {
+                            completed_kinds.cwd = true;
+                            self.queue.items[i].kinds.cwd = false;
+                            details.extend(msgs);
+                        }
                         ModelRepairStep::Skipped(msg) => {
                             skipped = true;
                             details.push(msg);
                         }
                         ModelRepairStep::RetryLater => {
                             self.queue.items[i].retry_after_ms = now_ms() + 30_000;
+                            self.prune_and_save();
                             continue;
                         }
                         ModelRepairStep::Abort => {
@@ -892,6 +910,10 @@ impl AutoRepair {
                     )),
                     Err(e) => errors.push(format!("目录失效修复失败: {e}")),
                 }
+                if errors.is_empty() {
+                    completed_kinds.roots = true;
+                    self.queue.items[i].kinds.roots = false;
+                }
             }
             if kinds.images && !kinds.migration && errors.is_empty() {
                 run_image_slim_pipeline(
@@ -903,6 +925,16 @@ impl AutoRepair {
                     "",
                     self.queue.image_slim_selections.get(&thread_id),
                 );
+                if errors.is_empty() {
+                    // 图片瘦身（含联动血缘检查）成功：立即消费 selection 并清待执行位，暂停后绝不重跑。
+                    completed_kinds.images = true;
+                    self.queue.items[i].kinds.images = false;
+                    self.queue.image_slim_selections.remove(&thread_id);
+                    if kinds.lineage {
+                        completed_kinds.lineage = true;
+                        self.queue.items[i].kinds.lineage = false;
+                    }
+                }
             } else if kinds.lineage && errors.is_empty() {
                 let roots = crate::codex_paths::all_sessions_dirs(codex_home);
                 let (fixes, lineage_errors) =
@@ -927,6 +959,10 @@ impl AutoRepair {
                         &mut details,
                         &mut errors,
                     );
+                }
+                if errors.is_empty() {
+                    completed_kinds.lineage = true;
+                    self.queue.items[i].kinds.lineage = false;
                 }
             }
             if kinds.model && !kinds.migration && errors.is_empty() {
@@ -1126,6 +1162,8 @@ impl AutoRepair {
                         }
                         match step {
                             ModelRepairStep::Done(msgs) => {
+                                completed_kinds.model = true;
+                                self.queue.items[i].kinds.model = false;
                                 details.extend(msgs);
                             }
                             ModelRepairStep::Skipped(msg) => {
@@ -1134,6 +1172,7 @@ impl AutoRepair {
                             }
                             ModelRepairStep::RetryLater => {
                                 self.queue.items[i].retry_after_ms = now_ms() + 30_000;
+                                self.prune_and_save();
                                 continue;
                             }
                             ModelRepairStep::Abort => {
@@ -1175,6 +1214,12 @@ impl AutoRepair {
                     RepairOutcome::Done
                 }
             };
+            // 成功结算按实际完成 kinds 记录；失败/跳过保留本次请求 kinds 供诊断展示。
+            let record_kinds = if outcome == RepairOutcome::Done && !completed_kinds.is_empty() {
+                completed_kinds
+            } else {
+                requested_kinds
+            };
             let display_title = display
                 .titles
                 .get(&thread_id)
@@ -1197,7 +1242,7 @@ impl AutoRepair {
                 project: display_project.clone(),
                 project_source: display_project_source,
                 target_cwd: self.queue.items[i].target_cwd.clone(),
-                kinds: self.queue.items[i].kinds,
+                kinds: record_kinds,
                 outcome: outcome.record(&mut counts).into(),
                 details,
                 executed_at: jiff::Zoned::now().strftime("%Y-%m-%d %H:%M:%S").to_string(),
@@ -1207,7 +1252,7 @@ impl AutoRepair {
                 thread_id: thread_id.clone(),
                 title: display_title,
                 project: display_project,
-                kinds: self.queue.items[i].kinds,
+                kinds: record_kinds,
                 outcome,
                 details: batch_details,
             });

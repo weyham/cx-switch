@@ -3695,3 +3695,287 @@ fn p1c_scan_enqueue_execute_custom_relay_not_written_with_unattributed_gpt5() {
         ("relay".to_string(), "relay-next".to_string())
     );
 }
+fn p1i_merged_model_image_fixture() -> ModelProviderFixture {
+    use base64::Engine;
+    let f = setup_model_provider_fixture("openai", "gpt-5", &["gpt-5"], "openai", "gpt-old");
+    let img = image::RgbImage::from_pixel(8, 8, image::Rgb([12, 34, 56]));
+    let mut buf = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut buf, image::ImageFormat::Png)
+        .unwrap();
+    let url = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(buf.into_inner())
+    );
+    let mut body = std::fs::read_to_string(&f.shard).unwrap();
+    for (ordinal, ts) in [(3, "2026-01-01T00:00:03Z"), (4, "2026-01-01T00:00:04Z")] {
+        let line = serde_json::json!({
+            "timestamp": ts, "ordinal": ordinal, "type": "response_item",
+            "payload": {
+                "type": "function_call_output", "call_id": format!("c{ordinal}"),
+                "output": [{ "type": "input_image", "image_url": url }]
+            }
+        });
+        body.push_str(&format!("{}\n", line));
+    }
+    std::fs::write(&f.shard, body).unwrap();
+
+    let page = crate::image_slim::list_thread_images(&f.home, &f.tid, None, None).unwrap();
+    assert!(page.writable && page.items.len() == 2);
+    let overrides = vec![crate::image_slim::ImageSlimOverride {
+        image_id: page.items[0].image_id.clone(),
+        action: crate::image_slim::ImageSlimAction::Slim,
+    }];
+    let mut ar = AutoRepair::load(&f.data_dir);
+    ar.queue.target_provider = "openai".to_string();
+    ar.queue.target_model = "gpt-5".to_string();
+    queue_model_item(&mut ar, &f.tid, None);
+    let rep = ar
+        .enqueue_image_slim_selection(&f.home, &f.tid, &page.source_fingerprint, &overrides)
+        .unwrap();
+    assert_eq!(rep.enqueued, 1);
+    assert_eq!(ar.queue.items.len(), 1, "图片选择应合入已有模型项");
+    assert!(ar.queue.items[0].kinds.model && ar.queue.items[0].kinds.images);
+    assert!(ar.queue.image_slim_selections.contains_key(&f.tid));
+    ar.save();
+    f
+}
+
+#[test]
+fn p1i_partial_images_done_model_pause_leaves_model_only_and_resumes() {
+    let _serial = crate::MIGRATION_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let f = p1i_merged_model_image_fixture();
+    let initial_len = std::fs::metadata(&f.shard).unwrap().len();
+
+    let mut worker = AutoRepair::load(&f.data_dir);
+    let original_items = worker.queue.items.clone();
+    let mut live = worker.clone();
+    let shard_for_running = f.shard.clone();
+    // 确定性外部 Codex 守卫：图片瘦身改写落盘后（分片字节收缩）视为外部 Codex 启动，模型尚未执行即中止。
+    let running = move |_pids: &[u32]| {
+        std::fs::metadata(&shard_for_running)
+            .map(|m| m.len() < initial_len)
+            .unwrap_or(false)
+    };
+    let summary1 = {
+        let mut cb = |_: usize, _: usize, tid: &str, _: RepairOutcome, _: u64| {
+            live.remove_batch_item(&original_items, tid);
+        };
+        worker.execute_with_probe_summary(None, &f.work, &f.home, &mut cb, running)
+    };
+    assert!(summary1.paused, "图片后 Codex 启动应暂停: {summary1:?}");
+    assert!(
+        summary1.items.iter().all(|e| e.thread_id != f.tid),
+        "暂停项不得伪造 BatchRepairEntry: {summary1:?}"
+    );
+    assert!(
+        AutoRepair::load_history(&f.data_dir)
+            .iter()
+            .all(|r| r.thread_id != f.tid),
+        "暂停项不得伪造完成历史"
+    );
+
+    live.merge_batch_result(&original_items, &worker.queue);
+    live.save();
+    let mut reloaded = AutoRepair::load(&f.data_dir);
+    assert_eq!(reloaded.queue.items.len(), 1);
+    let rem = &reloaded.queue.items[0];
+    assert!(
+        rem.kinds.model && !rem.kinds.images,
+        "merge/save/reload 后应只剩 model 待执行，已完成的 images 位须清除: {rem:?}"
+    );
+    assert!(
+        !reloaded.queue.image_slim_selections.contains_key(&f.tid),
+        "已完成图片选择的旧指纹 selection 必须消费清理"
+    );
+
+    // 第二次（Codex 已退出）继续执行剩余 model，不再重跑 images，也不误报指纹变化。
+    let summary2 = reloaded.execute_with_probe_summary(
+        None,
+        &f.work,
+        &f.home,
+        &mut |_, _, _, _, _| {},
+        |_| false,
+    );
+    assert_eq!(
+        summary2.done, 1,
+        "剩余 model 第二次应正常完成: {summary2:?}"
+    );
+    assert_eq!(summary2.failed, 0, "不得再报旧指纹变化失败: {summary2:?}");
+    assert!(!summary2.paused && summary2.remaining == 0);
+    assert_eq!(summary2.items.len(), 1);
+    assert!(
+        summary2.items[0].kinds.model && !summary2.items[0].kinds.images,
+        "第二次真实结算事件 kinds 应只含 model: {:?}",
+        summary2.items[0].kinds
+    );
+    assert_eq!(
+        fixture_db_model(&f),
+        ("openai".to_string(), "gpt-5".to_string())
+    );
+    let recs: Vec<_> = AutoRepair::load_history(&f.data_dir)
+        .into_iter()
+        .filter(|r| r.thread_id == f.tid)
+        .collect();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].outcome, "done");
+    assert!(recs[0].kinds.model && !recs[0].kinds.images);
+}
+
+#[test]
+fn p1i_partial_images_done_model_retry_later_consumes_images_and_resumes() {
+    let _serial = crate::MIGRATION_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let f = p1i_merged_model_image_fixture();
+    let build_dir = f.home.join("mock-writer-busy");
+    std::fs::create_dir_all(&build_dir).unwrap();
+    let src = r#"
+use std::io::{self, BufRead, Write};
+fn num_field(line: &str, key: &str) -> Option<u64> {
+    let pat = format!("\"{key}\":");
+    let start = line.find(&pat)? + pat.len();
+    let digits: String = line[start..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+fn main() {
+    let stdin = io::stdin();
+    let mut out = io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() { continue; }
+        let id = num_field(&line, "id").unwrap_or(1);
+        if line.contains("\"initialize\"") {
+            let _ = writeln!(out, "{{\"id\":{id},\"result\":{{\"userAgent\":\"mock\"}}}}");
+        } else if line.contains("\"thread/resume\"") {
+            let _ = writeln!(out, "{{\"id\":{id},\"error\":{{\"code\":-32000,\"message\":\"thread already has an active writer\"}}}}");
+        } else if line.contains("\"id\"") {
+            let _ = writeln!(out, "{{\"id\":{id},\"result\":{{}}}}");
+        } else { continue; }
+        let _ = out.flush();
+    }
+}
+"#;
+    let src_path = build_dir.join("mock_busy.rs");
+    std::fs::write(&src_path, src).unwrap();
+    let exe_path = build_dir.join(format!("mock-busy{}", std::env::consts::EXE_SUFFIX));
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let out = std::process::Command::new(rustc)
+        .args(["--edition=2021"])
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&exe_path)
+        .output()
+        .expect("编译 active-writer mock 失败");
+    assert!(
+        out.status.success(),
+        "rustc failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut worker = AutoRepair::load(&f.data_dir);
+    let original_items = worker.queue.items.clone();
+    let mut live = worker.clone();
+    let summary1 = {
+        let mut cb = |_: usize, _: usize, tid: &str, _: RepairOutcome, _: u64| {
+            live.remove_batch_item(&original_items, tid);
+        };
+        worker.execute_with_probe_summary(Some(&exe_path), &f.work, &f.home, &mut cb, |_| false)
+    };
+    assert!(
+        summary1.paused,
+        "active writer RetryLater 后队列仍有 Pending 项: {summary1:?}"
+    );
+    assert!(
+        summary1.items.is_empty(),
+        "RetryLater 项不得写完成事件: {summary1:?}"
+    );
+
+    live.merge_batch_result(&original_items, &worker.queue);
+    live.save();
+    let mut reloaded = AutoRepair::load(&f.data_dir);
+    assert_eq!(reloaded.queue.items.len(), 1);
+    let rem = &reloaded.queue.items[0];
+    assert!(
+        rem.kinds.model && !rem.kinds.images,
+        "RetryLater 剩余项应只剩 model 位: {rem:?}"
+    );
+    assert!(rem.retry_after_ms > 0, "RetryLater 应保留重试时间");
+    assert!(
+        !reloaded.queue.image_slim_selections.contains_key(&f.tid),
+        "RetryLater 不得保留已消费图片选择"
+    );
+    assert!(AutoRepair::load_history(&f.data_dir).is_empty());
+
+    reloaded.queue.items[0].retry_after_ms = 0;
+    let summary2 = reloaded.execute_with_probe_summary(
+        None,
+        &f.work,
+        &f.home,
+        &mut |_, _, _, _, _| {},
+        |_| false,
+    );
+    assert_eq!(
+        summary2.done, 1,
+        "RetryLater 后剩余 model 可正常继续: {summary2:?}"
+    );
+    assert_eq!(summary2.failed, 0);
+    assert_eq!(summary2.items[0].kinds, RepairKinds::model_only());
+    assert_eq!(
+        fixture_db_model(&f),
+        ("openai".to_string(), "gpt-5".to_string())
+    );
+}
+
+#[test]
+fn p1i_subset_merge_ambiguity_conservatively_keeps_live_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let tid = uuid::Uuid::new_v4().to_string();
+    let mut o1 = merge_test_item(&tid, "m-a", false);
+    o1.target_provider = None;
+    o1.target_model = None;
+    o1.kinds.images = true;
+    let mut o2 = merge_test_item(&tid, "m-a", false);
+    o2.target_provider = None;
+    o2.target_model = None;
+    o2.kinds.roots = true;
+    let mut ar = AutoRepair::load(dir.path());
+    ar.queue.items = vec![o1.clone(), o2.clone()];
+    ar.queue.image_slim_selections.insert(
+        tid.clone(),
+        crate::image_slim::ImageSlimSelection {
+            source_fingerprint: "fp-keep".to_string(),
+            slim_image_ids: vec!["img-keep".to_string()],
+        },
+    );
+    let original_items = ar.queue.items.clone();
+
+    // 两个原项都收缩为相同的 {model}，子集匹配无法唯一一一对应：保守保留当前项与选择。
+    let w1 = {
+        let mut w = o1.clone();
+        w.kinds.images = false;
+        w.kinds.roots = false;
+        w
+    };
+    let w2 = w1.clone();
+    let wq = AutoRepairQueue {
+        items: vec![w1, w2],
+        image_slim_selections: ar.queue.image_slim_selections.clone(),
+        ..Default::default()
+    };
+    ar.merge_batch_result(&original_items, &wq);
+    assert_eq!(
+        ar.queue.items,
+        vec![o1, o2],
+        "子集匹配多候选歧义时必须保守保留当前队列项，不覆盖不丢失"
+    );
+    assert_eq!(
+        ar.queue
+            .image_slim_selections
+            .get(&tid)
+            .map(|s| s.slim_image_ids.as_slice()),
+        Some(["img-keep".to_string()].as_slice())
+    );
+}
