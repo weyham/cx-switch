@@ -391,12 +391,29 @@ pub(crate) fn read_models_cache_candidates(
     out
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_LIST_REGISTERED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_test_list_registered_calls() {
+    TEST_LIST_REGISTERED_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn test_list_registered_calls() -> usize {
+    TEST_LIST_REGISTERED_CALLS.with(std::cell::Cell::get)
+}
+
 /// 只读读取 Codex `config.toml` 中已登记的全部提供商：
 /// 内置 `openai` + `[model_providers.*]` 下全部 table（标出当前活跃提供商）。
 /// 返回 `(default_provider, default_model, providers)`。
 pub fn list_registered_providers(
     codex_home: &Path,
 ) -> (String, Option<String>, Vec<RegisteredProvider>) {
+    #[cfg(test)]
+    TEST_LIST_REGISTERED_CALLS.with(|c| c.set(c.get() + 1));
     let (default_provider, default_model) = read_codex_target_config(codex_home);
     let mut map: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     map.insert("openai".to_string(), "OpenAI".to_string());

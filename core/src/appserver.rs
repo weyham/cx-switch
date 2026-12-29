@@ -108,6 +108,8 @@ impl AppServerClient {
         envs: &[(String, String)],
         provider: &str,
     ) -> Result<Self, String> {
+        #[cfg(test)]
+        TEST_SPAWN_PROVIDER_ARGS.with(|v| v.borrow_mut().push(provider.trim().to_string()));
         let provider = provider.trim();
         if provider.is_empty()
             || !provider
@@ -519,6 +521,21 @@ impl Drop for AppServerClient {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SPAWN_PROVIDER_ARGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_test_spawn_for_provider() {
+    TEST_SPAWN_PROVIDER_ARGS.with(|v| v.borrow_mut().clear());
+}
+
+#[cfg(test)]
+pub(crate) fn test_spawn_for_provider_args() -> Vec<String> {
+    TEST_SPAWN_PROVIDER_ARGS.with(|v| v.borrow().clone())
 }
 
 /// 供测试使用的 JSON-RPC id 匹配逻辑（与传输解耦）。

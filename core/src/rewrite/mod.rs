@@ -115,10 +115,11 @@ impl ModelSettings {
 struct CachedModelInfo {
     settings: ModelSettings,
     catalog_stamp: Option<(std::time::SystemTime, u64)>,
+    config_stamp: Option<(std::time::SystemTime, u64)>,
     info: ModelInfo,
 }
 
-/// 每次检查当前配置，只在模型相关字段或引用的目录文件发生变化时重读模型目录。
+/// 缓存 `ModelInfo`：`config.toml` 与目录文件 stamp 未变化时直接返回缓存，不重读文件或解析 TOML/JSON。
 #[derive(Debug)]
 pub struct ModelInfoCache {
     codex_home: std::path::PathBuf,
@@ -134,25 +135,57 @@ impl ModelInfoCache {
     }
 
     pub fn get(&self) -> Option<ModelInfo> {
-        let settings = ModelSettings::load(&self.codex_home)?;
-        let catalog_stamp = settings.model_catalog_json.as_ref().and_then(|path| {
-            let meta = std::fs::metadata(self.codex_home.join(path)).ok()?;
-            Some((meta.modified().ok()?, meta.len()))
-        });
-        let mut guard = self.inner.lock().unwrap();
-        if let Some(cache) = guard.as_ref() {
-            if cache.settings == settings && cache.catalog_stamp == catalog_stamp {
-                return Some(cache.info.clone());
+        let stamp_of = |p: std::path::PathBuf| {
+            std::fs::metadata(p)
+                .ok()
+                .and_then(|m| Some((m.modified().ok()?, m.len())))
+        };
+        let cfg_path = self.codex_home.join("config.toml");
+        let cfg_stamp = stamp_of(cfg_path);
+        {
+            let guard = self.inner.lock().unwrap();
+            if let Some(cache) = guard.as_ref() {
+                if cache.config_stamp == cfg_stamp {
+                    let cat_stamp = cache
+                        .settings
+                        .model_catalog_json
+                        .as_ref()
+                        .and_then(|rel| stamp_of(self.codex_home.join(rel)));
+                    if cache.catalog_stamp == cat_stamp {
+                        return Some(cache.info.clone());
+                    }
+                }
             }
         }
+        let settings = ModelSettings::load(&self.codex_home)?;
+        let catalog_stamp = settings
+            .model_catalog_json
+            .as_ref()
+            .and_then(|path| stamp_of(self.codex_home.join(path)));
         let info = ModelInfo::from_settings(&self.codex_home, &settings)?;
-        *guard = Some(CachedModelInfo {
+        *self.inner.lock().unwrap() = Some(CachedModelInfo {
             settings,
             catalog_stamp,
+            config_stamp: cfg_stamp,
             info: info.clone(),
         });
         Some(info)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MODEL_INFO_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_test_model_info_builds() {
+    TEST_MODEL_INFO_BUILDS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn test_model_info_builds() -> usize {
+    TEST_MODEL_INFO_BUILDS.with(std::cell::Cell::get)
 }
 
 impl ModelInfo {
@@ -189,6 +222,8 @@ impl ModelInfo {
     }
 
     fn from_settings(codex_home: &std::path::Path, settings: &ModelSettings) -> Option<Self> {
+        #[cfg(test)]
+        TEST_MODEL_INFO_BUILDS.with(|c| c.set(c.get() + 1));
         let default_model = settings.model.as_deref()?.trim().to_string();
         let default_provider = settings
             .model_provider

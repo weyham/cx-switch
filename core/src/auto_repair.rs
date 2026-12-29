@@ -543,6 +543,11 @@ fn resolve_effective_model_target(
     }
 }
 
+fn config_file_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
 struct CwdRepairRunner<'a> {
     codex_home: &'a Path,
     codex_exe: Option<&'a Path>,
@@ -1773,12 +1778,17 @@ impl AutoRepair {
         let mut batch_snapshot: Option<crate::migration::BatchSnapshot> = None;
         let mut snapshot_attempted = false;
         self.queue.items.sort_by_key(|i| !i.kinds.migration);
-        let model_registry_info = ModelInfo::load(codex_home);
+        let model_info_cache = crate::rewrite::ModelInfoCache::new(codex_home.to_path_buf());
+        let model_registry_info = model_info_cache.get();
         let model_registry = crate::model_repair::load_provider_registry_status(
             codex_home,
             model_registry_info.as_ref(),
             self.halcyon_models.as_ref(),
         );
+        // 同 provider 模型修复复用 app-server：仅 provider 变化或进入非纯模型分支时释放重建。
+        let mut model_client: Option<AppServerClient> = None;
+        let mut model_client_tag: Option<String> = None;
+        let mut model_spawn_error: Option<String> = None;
         for i in 0..self.queue.items.len() {
             if self.queue.items[i].status != QueueStatus::Pending
                 || self.queue.items[i].retry_after_ms > batch_time
@@ -1798,6 +1808,20 @@ impl AutoRepair {
             }
             let thread_id = self.queue.items[i].thread_id.clone();
             let kinds = self.queue.items[i].kinds;
+            let pure_model_item = kinds.model
+                && !kinds.migration
+                && !kinds.cwd
+                && !kinds.roots
+                && !kinds.lineage
+                && !kinds.images;
+            if !pure_model_item {
+                if model_client.is_some() {
+                    model_client = None;
+                    active_child_pid.store(0, std::sync::atomic::Ordering::Release);
+                }
+                model_client_tag = None;
+                model_spawn_error = None;
+            }
             let mut errors: Vec<String> = Vec::new();
             let mut details: Vec<String> = Vec::new();
 
@@ -1822,15 +1846,19 @@ impl AutoRepair {
                         default_model: tm.clone(),
                         available_models: [tm.clone()].into_iter().collect(),
                     };
+                    // 进入事务前一次性确认目标已登记并记录 config.toml stamp；guard 内只做轻量 stamp
+                    // 校验（配置变更即 fail-closed 中止），避免每次 guard 重读解析 TOML。
+                    let (_, _, reg_list) = crate::migration::list_registered_providers(codex_home);
+                    let explicit_registered = reg_list.iter().any(|p| p.id == tp);
+                    let cfg_path = codex_home.join("config.toml");
+                    let cfg_stamp = config_file_stamp(&cfg_path);
                     let guard = || {
                         if is_external_codex_running(&active_child_pid, &running)
                             || !crate::config::is_provider_model_compatible(&tp, &tm)
                         {
                             return false;
                         }
-                        let (_, _, registered) =
-                            crate::migration::list_registered_providers(codex_home);
-                        registered.iter().any(|p| p.id == tp)
+                        explicit_registered && config_file_stamp(&cfg_path) == cfg_stamp
                     };
                     match crate::migration::migrate_with_snapshot(
                         codex_home,
@@ -1852,7 +1880,7 @@ impl AutoRepair {
                 } else {
                     let guard = || {
                         !is_external_codex_running(&active_child_pid, &running)
-                            && ModelInfo::load(codex_home).is_some_and(|info| {
+                            && model_info_cache.get().is_some_and(|info| {
                                 self.queue.matches_target(&info)
                                     && crate::config::is_provider_model_compatible(
                                         &info.default_provider,
@@ -1860,7 +1888,7 @@ impl AutoRepair {
                                     )
                             })
                     };
-                    match (source, ModelInfo::load(codex_home)) {
+                    match (source, model_info_cache.get()) {
                         (Some(source), Some(info))
                             if self.queue.matches_target(&info)
                                 && crate::config::is_provider_model_compatible(
@@ -2074,26 +2102,31 @@ impl AutoRepair {
                                     &model_registry,
                                 ))
                     };
-                    // 每项使用按任务 provider 配置的独立 app-server，项结束即释放；先关闭 cwd 遗留 client，
-                    // 保证同一时刻最多只有一个代理拉起的 app-server 子进程供 active_child_pid 排除。
+                    // 连续同 provider 模型项复用 model_client；先关闭 cwd 遗留 client，保证同一时刻最多一个代理子进程。
                     client = None;
-                    let mut model_client = None;
-                    let mut model_spawn_error = None;
-                    match codex_exe
-                        .ok_or_else(|| "找不到 Codex app-server".to_owned())
-                        .and_then(|exe| {
-                            AppServerClient::spawn_for_provider(
-                                exe,
-                                work_cwd,
-                                &[("CODEX_HOME".to_string(), clean_path_string(codex_home))],
-                                &task_provider,
-                            )
-                        }) {
-                        Ok(c) => {
-                            active_child_pid.store(c.pid(), std::sync::atomic::Ordering::Release);
-                            model_client = Some(c);
+                    if model_client_tag.as_deref() != Some(task_provider.as_str()) {
+                        model_client = None;
+                        model_spawn_error = None;
+                        model_client_tag = Some(task_provider.clone());
+                    }
+                    if model_client.is_none() && model_spawn_error.is_none() {
+                        match codex_exe
+                            .ok_or_else(|| "找不到 Codex app-server".to_owned())
+                            .and_then(|exe| {
+                                AppServerClient::spawn_for_provider(
+                                    exe,
+                                    work_cwd,
+                                    &[("CODEX_HOME".to_string(), clean_path_string(codex_home))],
+                                    &task_provider,
+                                )
+                            }) {
+                            Ok(c) => {
+                                active_child_pid
+                                    .store(c.pid(), std::sync::atomic::Ordering::Release);
+                                model_client = Some(c);
+                            }
+                            Err(e) => model_spawn_error = Some(e),
                         }
-                        Err(e) => model_spawn_error = Some(e),
                     }
                     if is_external_codex_running(&active_child_pid, &running) {
                         self.prune_and_save();
@@ -3974,6 +4007,7 @@ mod tests {
             Some(("halcyon", "hcy-kimi/k3.2-flash")),
         );
         queue_model_item(&mut ar, &nonexplicit_tid, None);
+        crate::appserver::reset_test_spawn_for_provider();
         let summary = ar.execute_with_probe_summary(
             Some(&codex_exe),
             &work,
@@ -3992,6 +4026,11 @@ mod tests {
         assert_eq!(summary.failed, 0);
         assert_eq!(summary.skipped, 0);
         assert_eq!(summary.items.len(), 2);
+        assert_eq!(
+            crate::appserver::test_spawn_for_provider_args(),
+            vec!["halcyon".to_string()],
+            "连续两个 halcyon 模型修复项必须复用同一 app-server 进程而非每项重启"
+        );
         for entry in &summary.items {
             assert!(
                 entry.details.iter().any(|d| d.contains("路径：app-server")),
@@ -4733,6 +4772,194 @@ mod tests {
         assert_eq!(
             fixture_db_model(&f),
             ("halcyon".to_string(), "hcy-kimi/fresh-only".to_string())
+        );
+    }
+
+    #[test]
+    fn s5_explicit_migration_guard_uses_cached_registration_check() {
+        let _serial = crate::MIGRATION_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let f = setup_model_provider_fixture(
+            "openai",
+            "gpt-5",
+            &["hcy-kimi/k3.2-flash", "gpt-5"],
+            "halcyon",
+            "hcy-kimi2/k3.2-flash",
+        );
+        let mut ar = AutoRepair::load(&f.data_dir);
+        ar.queue.items.push(QueueItem {
+            thread_id: f.tid.clone(),
+            title: None,
+            project: None,
+            status: QueueStatus::Pending,
+            migration_from: Some("halcyon".to_string()),
+            target_provider: Some("openai".to_string()),
+            target_model: Some("gpt-5".to_string()),
+            target_cwd: None,
+            requires_validation: false,
+            automatic: false,
+            retry_after_ms: 0,
+            kinds: RepairKinds {
+                model: false,
+                migration: true,
+                cwd: false,
+                roots: false,
+                lineage: false,
+                images: false,
+            },
+        });
+        crate::migration::reset_test_list_registered_calls();
+        let summary =
+            ar.execute_with_probe_summary(None, &f.work, &f.home, &mut |_, _, _, _, _| {}, |_| {
+                false
+            });
+        assert_eq!(summary.done, 1, "显式跨 provider 迁移必须成功: {summary:?}");
+        let calls = crate::migration::test_list_registered_calls();
+        assert!(
+            calls <= 3,
+            "显式迁移 guard 不得每次重读解析 config.toml（实测 list_registered_providers 调用 {calls} 次）"
+        );
+    }
+
+    #[test]
+    fn s5_non_explicit_migration_guard_reuses_model_info_cache() {
+        let _serial = crate::MIGRATION_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let f = setup_model_provider_fixture(
+            "openai",
+            "gpt-5",
+            &["hcy-kimi/k3.2-flash", "gpt-5"],
+            "halcyon",
+            "hcy-kimi2/k3.2-flash",
+        );
+        let mut ar = AutoRepair::load(&f.data_dir);
+        ar.queue.target_provider = "openai".to_string();
+        ar.queue.target_model = "gpt-5".to_string();
+        ar.queue.items.push(QueueItem {
+            thread_id: f.tid.clone(),
+            title: None,
+            project: None,
+            status: QueueStatus::Pending,
+            migration_from: Some("halcyon".to_string()),
+            target_provider: None,
+            target_model: None,
+            target_cwd: None,
+            requires_validation: false,
+            automatic: false,
+            retry_after_ms: 0,
+            kinds: RepairKinds {
+                model: false,
+                migration: true,
+                cwd: false,
+                roots: false,
+                lineage: false,
+                images: false,
+            },
+        });
+        crate::rewrite::reset_test_model_info_builds();
+        let summary =
+            ar.execute_with_probe_summary(None, &f.work, &f.home, &mut |_, _, _, _, _| {}, |_| {
+                false
+            });
+        assert_eq!(summary.done, 1, "非显式迁移必须成功: {summary:?}");
+        let builds = crate::rewrite::test_model_info_builds();
+        assert!(
+            builds <= 4,
+            "非显式迁移 guard 应命中 ModelInfoCache 而非每次重建（实测 from_settings 调用 {builds} 次）"
+        );
+    }
+
+    fn add_s5_model_task(home: &Path, work: &Path, provider: &str, model: &str) -> String {
+        let tid = uuid::Uuid::new_v4().to_string();
+        let shard = home
+            .join("sessions")
+            .join(format!("rollout-2026-01-01T00-00-00-{tid}.jsonl"));
+        let settings = serde_json::json!({
+            "model": model, "model_provider_id": provider, "cwd": work,
+            "reasoning_effort": "low",
+            "approval_policy": "never", "approvals_reviewer": "user",
+            "permission_profile": {"type": "disabled"},
+            "collaboration_mode": {"mode": "default", "settings": {"model": model, "reasoning_effort": "low"}}
+        });
+        let lines = [
+            serde_json::json!({
+                "timestamp": "2026-01-01T00:00:00Z", "ordinal": 1, "type": "session_meta",
+                "payload": {"id": tid, "session_id": tid, "model_provider": provider, "cwd": work, "timestamp": "2026-01-01T00:00:00Z", "source": "vscode", "thread_source": "user"}
+            }),
+            serde_json::json!({
+                "timestamp": "2026-01-01T00:00:02Z", "ordinal": 2, "type": "event_msg",
+                "payload": {"type": "thread_settings_applied", "thread_id": tid, "thread_settings": settings}
+            }),
+        ];
+        let body: String = lines
+            .iter()
+            .map(|l| format!("{}\n", serde_json::to_string(l).unwrap()))
+            .collect();
+        std::fs::write(&shard, body).unwrap();
+        let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+        db.execute(
+            "INSERT INTO threads (id, title, cwd, model_provider, model, reasoning_effort, thread_source, archived, created_at, updated_at, rollout_path, source) VALUES (?1, 't', ?2, ?3, ?4, 'low', 'user', 0, 1, 2, ?5, 'vscode')",
+            rusqlite::params![
+                tid,
+                work.to_string_lossy(),
+                provider,
+                model,
+                shard.to_string_lossy()
+            ],
+        )
+        .unwrap();
+        drop(db);
+        tid
+    }
+
+    #[test]
+    fn s5_model_repair_app_server_reuses_consecutive_provider_only() {
+        let _serial = crate::MIGRATION_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let f = setup_model_provider_fixture(
+            "openai",
+            "gpt-5",
+            &["hcy-kimi/k3.2-flash", "gpt-5"],
+            "halcyon",
+            "hcy-kimi2/k3.2-flash",
+        );
+        let t2 = add_s5_model_task(&f.home, &f.work, "halcyon", "hcy-kimi2/k3.2-flash");
+        let t3 = add_s5_model_task(&f.home, &f.work, "openai", "gpt-5-old");
+        let t4 = add_s5_model_task(&f.home, &f.work, "halcyon", "hcy-kimi2/k3.2-flash");
+        let mut ar = AutoRepair::load(&f.data_dir);
+        queue_model_item(&mut ar, &f.tid, Some(("halcyon", "hcy-kimi/k3.2-flash")));
+        queue_model_item(&mut ar, &t2, Some(("halcyon", "hcy-kimi/k3.2-flash")));
+        queue_model_item(&mut ar, &t3, Some(("openai", "gpt-5")));
+        queue_model_item(&mut ar, &t4, Some(("halcyon", "hcy-kimi/k3.2-flash")));
+
+        let missing_exe = f.home.join("no-such-codex-exe-9f3a.exe");
+        crate::appserver::reset_test_spawn_for_provider();
+        let summary = ar.execute_with_probe_summary(
+            Some(&missing_exe),
+            &f.work,
+            &f.home,
+            &mut |_, _, _, _, _| {},
+            |_| false,
+        );
+        assert_eq!(
+            summary.done, 4,
+            "app-server 不可用时应全部走快路径完成: {summary:?}"
+        );
+        assert!(
+            !summary.paused,
+            "不得因子进程状态误判外部 Codex 而中止: {summary:?}"
+        );
+        assert_eq!(
+            crate::appserver::test_spawn_for_provider_args(),
+            vec![
+                "halcyon".to_string(),
+                "openai".to_string(),
+                "halcyon".to_string()
+            ],
+            "连续同 provider 项只发起一次 spawn；provider 变化再切回时各重启一次"
         );
     }
 }
