@@ -115,9 +115,18 @@ pub(crate) fn poll_route_snapshot(
     let query = balance::resolve_query(route);
     let provider = balance::route_provider(route);
     let keys_meta = halcyon_core::key_pool::effective_keys_for_route(route);
-    let mut per_key: Vec<(halcyon_core::config::EntryKeyMeta, RouteBalance)> = Vec::new();
+    struct KeyPollItem {
+        km: halcyon_core::config::EntryKeyMeta,
+        gen_at_start: u64,
+        write_to_pool: bool,
+        query_tag: Option<String>,
+        res: RouteBalance,
+    }
+    // 网络与解析全部在 key_pool 锁外完成：按入口收集本轮全部启用 Key 结果后，再在同一锁内一次性发布，
+    // 避免首轮 Key1 先成功而 Key2 在途时半轮证据提前暴露给路由并转正临时映射。
+    let mut fetched: Vec<KeyPollItem> = Vec::new();
     for km in keys_meta.iter().filter(|km| km.enabled) {
-        // 发起轮询前捕获该槽位凭据代次：在途期间换 Key 后写回将被代次校验拒绝。
+        // 逐槽发起前捕获凭据代次：在途期间某槽换 Key 只拒绝该槽过期写回，不影响其他健康槽位发布。
         let gen_at_start = key_pool.lock().unwrap().key_generation(&route.name, &km.id);
         let secret = secrets
             .lock()
@@ -126,61 +135,75 @@ pub(crate) fn poll_route_snapshot(
             .ok()
             .flatten();
         let secret_configured = secret.as_deref().is_some_and(|s| !s.trim().is_empty());
-        // 未配置 API Key 或关闭用量查询：不发请求，也不写失败快照/覆盖已有快照状态。
-        if query.is_none() || !secret_configured {
-            let res = query_one_key_with_fetch(query.as_ref(), secret, fetch);
-            per_key.push((km.clone(), res));
-            continue;
-        }
+        let write_to_pool = query.is_some() && secret_configured;
         let query_tag = query
             .as_ref()
             .map(|q| halcyon_core::key_pool::query_descriptor_tag(q, provider));
         let res = query_one_key_with_fetch(query.as_ref(), secret, fetch);
-        let observed = res.fetched_at_ms.unwrap_or_else(now_ms);
-        let wrote = key_pool.lock().unwrap().put_snapshot_if_generation(
-            &route.name,
-            &km.id,
+        fetched.push(KeyPollItem {
+            km: km.clone(),
             gen_at_start,
-            res.rows.clone(),
-            res.status.clone(),
-            res.fetched_at_ms,
-            provider,
-            observed,
-            query_tag.as_deref(),
-        );
-        if !wrote {
-            // 在途期间凭据已变更：过期轮询结果不得写入池快照或旧 balance_rows。
-            per_key.push((
-                km.clone(),
-                RouteBalance {
-                    rows: Vec::new(),
-                    status: "凭据已更新，等待重新查询".to_string(),
-                    raw: None,
-                    fetched_at_ms: None,
-                },
-            ));
-            continue;
-        }
-        let entry = if res.fetched_at_ms.is_none() {
-            // 同一凭据同一查询失败时沿用上次成功缓存的额度数据（若有），但保留失败 status 供 UI 区分。
-            let last = key_pool
-                .lock()
-                .unwrap()
-                .snapshot(&route.name, &km.id)
-                .map(|s| (s.rows.clone(), s.fetched_at_ms));
-            match last {
-                Some((last_rows, last_ts)) if !last_rows.is_empty() => RouteBalance {
-                    rows: last_rows,
-                    status: res.status.clone(),
-                    raw: res.raw.clone(),
-                    fetched_at_ms: last_ts,
-                },
-                _ => res,
+            write_to_pool,
+            query_tag,
+            res,
+        });
+    }
+
+    let mut per_key: Vec<(halcyon_core::config::EntryKeyMeta, RouteBalance)> = Vec::new();
+    {
+        let mut pool = key_pool.lock().unwrap();
+        for item in fetched {
+            let km = item.km;
+            let res = item.res;
+            if !item.write_to_pool {
+                // 未配置 API Key 或关闭用量查询：不写失败快照/覆盖已有快照状态。
+                per_key.push((km, res));
+                continue;
             }
-        } else {
-            res
-        };
-        per_key.push((km.clone(), entry));
+            let observed = res.fetched_at_ms.unwrap_or_else(now_ms);
+            let wrote = pool.put_snapshot_if_generation(
+                &route.name,
+                &km.id,
+                item.gen_at_start,
+                res.rows.clone(),
+                res.status.clone(),
+                res.fetched_at_ms,
+                provider,
+                observed,
+                item.query_tag.as_deref(),
+            );
+            if !wrote {
+                // 在途期间该槽位凭据已变更：仅丢弃该槽过期结果，不影响其他槽位本轮发布。
+                per_key.push((
+                    km,
+                    RouteBalance {
+                        rows: Vec::new(),
+                        status: "凭据已更新，等待重新查询".to_string(),
+                        raw: None,
+                        fetched_at_ms: None,
+                    },
+                ));
+                continue;
+            }
+            let entry = if res.fetched_at_ms.is_none() {
+                // 同一凭据同一查询失败时沿用上次成功缓存的额度数据（若有），但保留失败 status 供 UI 区分。
+                let last = pool
+                    .snapshot(&route.name, &km.id)
+                    .map(|s| (s.rows.clone(), s.fetched_at_ms));
+                match last {
+                    Some((last_rows, last_ts)) if !last_rows.is_empty() => RouteBalance {
+                        rows: last_rows,
+                        status: res.status.clone(),
+                        raw: res.raw.clone(),
+                        fetched_at_ms: last_ts,
+                    },
+                    _ => res,
+                }
+            } else {
+                res
+            };
+            per_key.push((km, entry));
+        }
     }
 
     if route.keys.is_empty() {
@@ -359,6 +382,7 @@ mod tests {
                 configured_key_ids: &configured,
                 body: &serde_json::json!({}),
                 now_ms: now_ms(),
+                quota_expected: true,
             });
         assert_eq!(
             chosen.as_deref(),
@@ -613,6 +637,470 @@ mod tests {
                 s.windows.iter().all(|w| !w.exhausted),
                 "不同查询目标的失败结果不得沿用旧查询的耗尽窗口: {:?}",
                 s.windows
+            );
+        }
+    }
+    fn http_post_local(addr: std::net::SocketAddr, body: &serde_json::Value) -> (u16, String) {
+        use std::io::{Read, Write};
+        let raw_body = serde_json::to_string(body).unwrap();
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let head = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+            raw_body.len()
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(raw_body.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let sep = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let code = String::from_utf8_lossy(&raw[..sep])
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        (code, String::from_utf8_lossy(&raw[sep + 4..]).to_string())
+    }
+
+    struct LoopbackUpstream {
+        addr: std::net::SocketAddr,
+        auths: Arc<Mutex<Vec<String>>>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for LoopbackUpstream {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+        }
+    }
+
+    fn start_loopback_upstream() -> LoopbackUpstream {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let auths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let auths_bg = auths.clone();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let join = std::thread::spawn(move || {
+            while !stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let auths_c = auths_bg.clone();
+                        std::thread::spawn(move || {
+                            // Windows 非阻塞 listener accept 出的 socket 可能继承非阻塞模式，必须切回阻塞。
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let Ok(cloned) = stream.try_clone() else {
+                                return;
+                            };
+                            let mut reader = BufReader::new(cloned);
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let mut content_len = 0usize;
+                            loop {
+                                line.clear();
+                                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                                    break;
+                                }
+                                if let Some((k, v)) = line.split_once(':') {
+                                    let lk = k.trim().to_ascii_lowercase();
+                                    if lk == "content-length" {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    } else if lk == "authorization" {
+                                        auths_c.lock().unwrap().push(v.trim().to_string());
+                                    }
+                                }
+                            }
+                            let mut body = vec![0u8; content_len];
+                            if reader.read_exact(&mut body).is_err() {
+                                return;
+                            }
+                            let reply_body = br#"{"ok":true}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                                reply_body.len()
+                            );
+                            if stream.write_all(resp.as_bytes()).is_err()
+                                || stream.write_all(reply_body).is_err()
+                                || stream.flush().is_err()
+                            {
+                                return;
+                            }
+                            let _ = stream.shutdown(std::net::Shutdown::Write);
+                            let mut sink = Vec::new();
+                            let _ = reader.read_to_end(&mut sink);
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }
+        });
+        LoopbackUpstream {
+            addr,
+            auths,
+            stop,
+            join: Some(join),
+        }
+    }
+
+    fn glm_month_body(pct: i64, reset_ms: i64) -> serde_json::Value {
+        serde_json::json!({
+            "data": { "limits": [
+                { "type": "TIME_LIMIT", "unit": 5, "percentage": pct, "nextResetTime": reset_ms },
+                { "unit": 3, "percentage": 10, "nextResetTime": reset_ms }
+            ] }
+        })
+    }
+
+    #[test]
+    fn p1pr_barrier_first_round_no_half_publish_both_sessions_correct_after_release() {
+        use halcyon_core::config::{Config, EntryModel, Preset, ResolvedConfig, UpstreamEntry};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let upstream = start_loopback_upstream();
+        let keys = vec![
+            EntryKeyMeta {
+                id: "default".to_string(),
+                label: "KeyA备注".to_string(),
+                enabled: true,
+                priority: 0,
+            },
+            EntryKeyMeta {
+                id: "k2".to_string(),
+                label: "KeyB备注".to_string(),
+                enabled: true,
+                priority: 1,
+            },
+        ];
+        let mut entries = std::collections::BTreeMap::new();
+        entries.insert(
+            "pool".to_string(),
+            UpstreamEntry {
+                display_name: "Pool".to_string(),
+                enabled: true,
+                preset: Some(Preset::Glm),
+                upstream: format!("http://{}/v1", upstream.addr),
+                models: vec![EntryModel {
+                    id: "glm-x".to_string(),
+                    ..Default::default()
+                }],
+                keys: Some(keys),
+                balance: Some(BalanceCfg {
+                    url: Some("http://127.0.0.1:1/mock-quota".to_string()),
+                    template: Some("glm".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let resolved = ResolvedConfig::try_from(Config {
+            listen: "127.0.0.1:0".to_string(),
+            entries,
+            ..Default::default()
+        })
+        .unwrap();
+        let route = resolved.routes[0].clone();
+        assert!(balance::resolve_query(&route).is_some());
+
+        const KA: &str = "sk-barrier-key-a-11111111";
+        const KB: &str = "sk-barrier-key-b-22222222";
+        let tmp = TmpDir::new();
+        let mut store = halcyon_core::secrets::SecretsStore::empty(tmp.0.join("secrets.json"));
+        store.set_for_key("pool", "default", KA).unwrap();
+        store.set_for_key("pool", "k2", KB).unwrap();
+        let secrets = Arc::new(Mutex::new(store));
+
+        let pool = halcyon_core::key_pool::KeyPoolState::shared();
+        let mut initial = std::collections::HashMap::new();
+        initial.insert("pool".to_string(), KA.to_string());
+        let handle = halcyon_core::server::start_with_secrets(resolved, None, initial).unwrap();
+        let mut ps = std::collections::HashMap::new();
+        ps.insert(("pool".to_string(), "default".to_string()), KA.to_string());
+        ps.insert(("pool".to_string(), "k2".to_string()), KB.to_string());
+        handle.configure_pool(pool.clone(), ps);
+
+        let label_store =
+            Arc::new(halcyon_core::recent_key_usage::RecentKeyUsageStore::for_data_dir(&tmp.0));
+        handle.configure_recent_key_usage(label_store.clone());
+
+        let t_old = uuid::Uuid::new_v4().to_string();
+        let t_new = uuid::Uuid::new_v4().to_string();
+        assert_ne!(t_old, t_new);
+        let body_old =
+            serde_json::json!({"model":"hcy-pool/glm-x","prompt_cache_key":t_old,"input":"ping"});
+        let body_new =
+            serde_json::json!({"model":"hcy-pool/glm-x","prompt_cache_key":t_new,"input":"ping"});
+
+        let s0 = http_post_local(handle.addr(), &body_old);
+        assert_eq!(s0.0, 200, "{:?}", s0.1);
+        assert_eq!(
+            upstream.auths.lock().unwrap().last().cloned(),
+            Some(format!("Bearer {KA}"))
+        );
+        assert!(pool
+            .lock()
+            .unwrap()
+            .mapping_is_provisional("pool", &body_old, "glm-x"));
+
+        let k1_fetched = Arc::new(AtomicBool::new(false));
+        let k2_started = Arc::new(AtomicBool::new(false));
+        let release_k2 = Arc::new(AtomicBool::new(false));
+        let now = now_ms();
+        let fetch_state = (
+            k1_fetched.clone(),
+            k2_started.clone(),
+            release_k2.clone(),
+            now,
+        );
+        let fetch = move |_url: &str, auth: &str| -> Result<serde_json::Value, String> {
+            let (k1f, k2s, rel, now) = &fetch_state;
+            if auth == format!("Bearer {KA}") {
+                k1f.store(true, Ordering::SeqCst);
+                Ok(glm_month_body(30, now + 900_000))
+            } else if auth == format!("Bearer {KB}") {
+                k2s.store(true, Ordering::SeqCst);
+                let t0 = std::time::Instant::now();
+                while !rel.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(10) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(glm_month_body(30, now + 300_000))
+            } else {
+                Err("unexpected auth".to_string())
+            }
+        };
+
+        let route_c = route.clone();
+        let secrets_c = secrets.clone();
+        let pool_c = pool.clone();
+        let poll_join = std::thread::spawn(move || {
+            poll_route_snapshot(&route_c, &secrets_c, &pool_c, &fetch);
+        });
+
+        let t0 = std::time::Instant::now();
+        while !(k1_fetched.load(Ordering::SeqCst) && k2_started.load(Ordering::SeqCst))
+            && t0.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(k1_fetched.load(Ordering::SeqCst) && k2_started.load(Ordering::SeqCst));
+
+        assert!(
+            pool.lock().unwrap().snapshot("pool", "default").is_none(),
+            "首轮 Key1 成功而 Key2 在途时不得把半轮结果提前写进共享快照池"
+        );
+        let r_old = http_post_local(handle.addr(), &body_old);
+        assert_eq!(r_old.0, 200, "{:?}", r_old.1);
+        assert_eq!(
+            upstream.auths.lock().unwrap().last().cloned(),
+            Some(format!("Bearer {KA}"))
+        );
+        assert!(pool
+            .lock()
+            .unwrap()
+            .mapping_is_provisional("pool", &body_old, "glm-x"));
+        assert_eq!(
+            label_store.label_for(&t_old, "pool").as_deref(),
+            Some("KeyA备注")
+        );
+
+        let r_new = http_post_local(handle.addr(), &body_new);
+        assert_eq!(r_new.0, 200, "{:?}", r_new.1);
+        assert_eq!(
+            upstream.auths.lock().unwrap().last().cloned(),
+            Some(format!("Bearer {KA}"))
+        );
+        assert!(pool
+            .lock()
+            .unwrap()
+            .mapping_is_provisional("pool", &body_new, "glm-x"));
+        assert_eq!(
+            label_store.label_for(&t_new, "pool").as_deref(),
+            Some("KeyA备注")
+        );
+
+        release_k2.store(true, Ordering::SeqCst);
+        poll_join.join().unwrap();
+
+        for body in [&body_old, &body_new] {
+            for expect_step in [1, 2] {
+                let r_b = http_post_local(handle.addr(), body);
+                assert_eq!(
+                    r_b.0,
+                    200,
+                    "body={:?} auths={:?}",
+                    r_b.1,
+                    upstream.auths.lock().unwrap()
+                );
+                assert_eq!(
+                    upstream.auths.lock().unwrap().last().cloned(),
+                    Some(format!("Bearer {KB}")),
+                    "放行后第 {expect_step} 次应走 Key2"
+                );
+                assert!(!pool
+                    .lock()
+                    .unwrap()
+                    .mapping_is_provisional("pool", body, "glm-x"));
+            }
+        }
+        assert_eq!(
+            label_store.label_for(&t_old, "pool").as_deref(),
+            Some("KeyB备注")
+        );
+        assert_eq!(
+            label_store.label_for(&t_new, "pool").as_deref(),
+            Some("KeyB备注")
+        );
+
+        assert_eq!(
+            upstream.auths.lock().unwrap().as_slice(),
+            [
+                format!("Bearer {KA}"),
+                format!("Bearer {KA}"),
+                format!("Bearer {KA}"),
+                format!("Bearer {KB}"),
+                format!("Bearer {KB}"),
+                format!("Bearer {KB}"),
+                format!("Bearer {KB}"),
+            ]
+        );
+
+        handle.shutdown();
+        drop(label_store);
+    }
+
+    #[test]
+    fn p1pr_poll_round_partial_failure_and_total_failure_provisional_semantics() {
+        let tmp = TmpDir::new();
+        let mut store = halcyon_core::secrets::SecretsStore::empty(tmp.0.join("secrets.json"));
+        store.set_for_key("k1", "default", "sk-p-a-111111").unwrap();
+        store.set_for_key("k1", "k2", "sk-p-b-222222").unwrap();
+        let secrets = Mutex::new(store);
+        let keys = vec![
+            EntryKeyMeta {
+                id: "default".to_string(),
+                label: "A".to_string(),
+                enabled: true,
+                priority: 0,
+            },
+            EntryKeyMeta {
+                id: "k2".to_string(),
+                label: "B".to_string(),
+                enabled: true,
+                priority: 1,
+            },
+        ];
+        let route = make_route(keys);
+        let pool = halcyon_core::key_pool::KeyPoolState::shared();
+        let cfg_all: std::collections::HashSet<String> = ["default".to_string(), "k2".to_string()]
+            .into_iter()
+            .collect();
+
+        let body_partial = serde_json::json!({"prompt_cache_key": "p1pr-partial"});
+        let body_allfail = serde_json::json!({"prompt_cache_key": "p1pr-allfail"});
+        {
+            let chosen = pool
+                .lock()
+                .unwrap()
+                .select_key(&halcyon_core::key_pool::SelectParams {
+                    entry_key: "k1",
+                    real_model: "glm-x",
+                    provider: halcyon_core::balance::Provider::Glm,
+                    keys_meta: &route.keys,
+                    configured_key_ids: &cfg_all,
+                    body: &body_partial,
+                    now_ms: now_ms(),
+                    quota_expected: true,
+                });
+            assert_eq!(chosen.as_deref(), Some("default"));
+        }
+        let fetch_partial = |_: &str, auth: &str| -> Result<serde_json::Value, String> {
+            if auth.contains("sk-p-a-") {
+                Err("simulated timeout".to_string())
+            } else {
+                Ok(glm_month_body(20, now_ms() + 300_000))
+            }
+        };
+        poll_route_snapshot(&route, &secrets, &pool, &fetch_partial);
+        {
+            let mut p = pool.lock().unwrap();
+            assert!(
+                p.snapshot("k1", "k2").is_some(),
+                "k2 健康快照必须写入，不被 default 失败阻断"
+            );
+            assert_eq!(
+                p.select_key(&halcyon_core::key_pool::SelectParams {
+                    entry_key: "k1",
+                    real_model: "glm-x",
+                    provider: halcyon_core::balance::Provider::Glm,
+                    keys_meta: &route.keys,
+                    configured_key_ids: &cfg_all,
+                    body: &body_partial,
+                    now_ms: now_ms(),
+                    quota_expected: true,
+                })
+                .as_deref(),
+                Some("k2")
+            );
+            assert!(!p.mapping_is_provisional("k1", &body_partial, "glm-x"));
+        }
+
+        let pool_allfail = halcyon_core::key_pool::KeyPoolState::shared();
+        {
+            let chosen =
+                pool_allfail
+                    .lock()
+                    .unwrap()
+                    .select_key(&halcyon_core::key_pool::SelectParams {
+                        entry_key: "k1",
+                        real_model: "glm-x",
+                        provider: halcyon_core::balance::Provider::Glm,
+                        keys_meta: &route.keys,
+                        configured_key_ids: &cfg_all,
+                        body: &body_allfail,
+                        now_ms: now_ms(),
+                        quota_expected: true,
+                    });
+            assert_eq!(chosen.as_deref(), Some("default"));
+        }
+        let fetch_allfail = |_: &str, _: &str| -> Result<serde_json::Value, String> {
+            Err("network down".to_string())
+        };
+        poll_route_snapshot(&route, &secrets, &pool_allfail, &fetch_allfail);
+        {
+            let mut p = pool_allfail.lock().unwrap();
+            assert_eq!(
+                p.select_key(&halcyon_core::key_pool::SelectParams {
+                    entry_key: "k1",
+                    real_model: "glm-x",
+                    provider: halcyon_core::balance::Provider::Glm,
+                    keys_meta: &route.keys,
+                    configured_key_ids: &cfg_all,
+                    body: &body_allfail,
+                    now_ms: now_ms(),
+                    quota_expected: true,
+                })
+                .as_deref(),
+                Some("default")
+            );
+            assert!(
+                p.mapping_is_provisional("k1", &body_allfail, "glm-x"),
+                "整轮失败须保持 provisional"
             );
         }
     }

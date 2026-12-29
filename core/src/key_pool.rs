@@ -66,6 +66,7 @@ struct WindowCooldown {
 struct StickyMapping {
     key_id: String,
     last_used_at: i64,
+    provisional: bool,
 }
 
 /// 运行时共享 Key 池状态（Tauri 轮询写快照、IPC 读快照、代理路由读快照与写冷却/粘性映射）。
@@ -425,6 +426,8 @@ pub struct SelectParams<'a> {
     pub configured_key_ids: &'a HashSet<String>,
     pub body: &'a Value,
     pub now_ms: i64,
+    /// 入口是否配置了用量查询（`balance::resolve_query(route).is_some()`）。
+    pub quota_expected: bool,
 }
 
 /// 只从真实稳定字段提取 stableId，绝不读取 previous_response_id 或哈希正文。
@@ -571,19 +574,40 @@ impl KeyPoolState {
         cands.into_iter().map(|c| c.meta.id).collect()
     }
 
-    /// 仅在新会话、空闲超时重选或显式重选时计算；活跃映射不受后台快照变化影响。
+    /// 仅在新会话、空闲超时重选、临时映射首次有效额度确认或显式重选时计算；其余活跃映射不受后台快照变化影响。
     pub fn select_key(&mut self, params: &SelectParams) -> Option<String> {
         let scope = scope_key_for(params.body, params.real_model);
         let map_key = format!("{}\u{1f}{}", params.entry_key, scope);
+        let has_week = params.provider != Provider::Kimi;
+        // 有效证据沿用 CandEval 有效窗口（pct 已知且 reset 未到），不看 seq/fetched_at_ms；
+        // cands 已排除停用/未配置/冷却中/明确耗尽窗口的 Key。
+        let cands = self.eval_candidates(params, &HashSet::new());
+        let any_valid_evidence = cands
+            .iter()
+            .any(|c| c.month.known || c.five_h.known || (has_week && c.week.known));
+
         if let Some(existing) = self.mappings.get(&map_key).cloned() {
             let idle = params.now_ms.saturating_sub(existing.last_used_at) >= IDLE_RESELECT_MS;
-            let mapped_usable = params
-                .keys_meta
-                .iter()
-                .any(|km| km.id == existing.key_id && km.enabled)
-                && params.configured_key_ids.contains(&existing.key_id)
-                && !self.key_has_active_cooldown(params.entry_key, &existing.key_id, params.now_ms);
-            if !idle && mapped_usable {
+            let mapped_usable = if existing.provisional {
+                // 临时映射若已冷却或已知耗尽即失效（cands 已排除），绝不回退不可用 Key。
+                cands.iter().any(|c| c.meta.id == existing.key_id)
+            } else {
+                params
+                    .keys_meta
+                    .iter()
+                    .any(|km| km.id == existing.key_id && km.enabled)
+                    && params.configured_key_ids.contains(&existing.key_id)
+                    && !self.key_has_active_cooldown(
+                        params.entry_key,
+                        &existing.key_id,
+                        params.now_ms,
+                    )
+            };
+            // 仅 provisional 映射在入口有查询预期且已有候选出现有效额度证据时重选一次并转正常；
+            // 未返回/失败/空结果/pct 未知/已过期窗口均无有效证据，保持 provisional 与原选择。
+            let provisional_reselect =
+                existing.provisional && params.quota_expected && any_valid_evidence;
+            if !idle && mapped_usable && !provisional_reselect {
                 if let Some(m) = self.mappings.get_mut(&map_key) {
                     m.last_used_at = params.now_ms;
                 }
@@ -594,11 +618,14 @@ impl KeyPoolState {
             .ranked_ids(params, &HashSet::new())
             .into_iter()
             .next()?;
+        // 仅当入口确实配置用量查询且当前所有候选均缺乏有效额度证据时标为 provisional。
+        let provisional = params.quota_expected && !any_valid_evidence;
         self.mappings.insert(
             map_key,
             StickyMapping {
                 key_id: best.clone(),
                 last_used_at: params.now_ms,
+                provisional,
             },
         );
         self.prune_mappings();
@@ -630,6 +657,7 @@ impl KeyPoolState {
             StickyMapping {
                 key_id: key_id.to_string(),
                 last_used_at: now_ms,
+                provisional: false,
             },
         );
         self.prune_mappings();
@@ -644,6 +672,12 @@ impl KeyPoolState {
     ) -> Option<String> {
         let map_key = format!("{entry_key}\u{1f}{}", scope_key_for(body, real_model));
         self.mappings.get(&map_key).map(|m| m.key_id.clone())
+    }
+
+    /// 诊断/测试只读接口：该作用域当前粘性映射是否仍为待首轮有效额度确认的临时映射。
+    pub fn mapping_is_provisional(&self, entry_key: &str, body: &Value, real_model: &str) -> bool {
+        let map_key = format!("{entry_key}\u{1f}{}", scope_key_for(body, real_model));
+        self.mappings.get(&map_key).is_some_and(|m| m.provisional)
     }
 
     pub fn mapping_count(&self) -> usize {
@@ -843,6 +877,7 @@ mod tests {
             configured_key_ids: configured,
             body,
             now_ms: now,
+            quota_expected: false,
         }
     }
 
@@ -1545,5 +1580,324 @@ mod tests {
         let rc = r.route_by_name("cleared").unwrap();
         assert!(!rl.keys_explicit && effective_keys_for_route(rl).len() == 1);
         assert!(rc.keys_explicit && effective_keys_for_route(rc).is_empty());
+    }
+    fn spq<'a>(
+        provider: Provider,
+        keys: &'a [EntryKeyMeta],
+        configured: &'a HashSet<String>,
+        body: &'a Value,
+        now: i64,
+        quota_expected: bool,
+    ) -> SelectParams<'a> {
+        SelectParams {
+            quota_expected,
+            ..sp(provider, keys, configured, body, now)
+        }
+    }
+
+    #[test]
+    fn p1pr_unit_provisional_first_snapshot_reselects_then_stays_and_known_sticky() {
+        let keys = [km("k1", 0, true), km("k2", 1, true)];
+        let cfg = cfg_all(&["k1", "k2"]);
+        let body = json!({"prompt_cache_key": "p1pr-sess-1"});
+
+        let mut p = KeyPoolState::new();
+        assert_eq!(
+            p.select_key(&spq(Provider::Kimi, &keys, &cfg, &body, T0, true))
+                .as_deref(),
+            Some("k1")
+        );
+        assert!(
+            p.mapping_is_provisional("e", &body, "m"),
+            "无证据时映射必须为 provisional"
+        );
+        assert_eq!(
+            p.select_key(&spq(Provider::Kimi, &keys, &cfg, &body, T0 + 10_000, true))
+                .as_deref(),
+            Some("k1")
+        );
+        assert!(p.mapping_is_provisional("e", &body, "m"));
+
+        put(
+            &mut p,
+            "k1",
+            vec![m_code(Some(30), Some(T0 + 900_000))],
+            Provider::Kimi,
+            T0 + 10_500,
+        );
+        put(
+            &mut p,
+            "k2",
+            vec![m_code(Some(30), Some(T0 + 300_000))],
+            Provider::Kimi,
+            T0 + 10_600,
+        );
+        assert_eq!(
+            p.select_key(&spq(Provider::Kimi, &keys, &cfg, &body, T0 + 11_000, true))
+                .as_deref(),
+            Some("k2"),
+            "有效快照到达后 provisional 应按策略改选 Key2"
+        );
+        assert!(
+            !p.mapping_is_provisional("e", &body, "m"),
+            "重选后须转正常映射"
+        );
+        assert_eq!(
+            p.select_key(&spq(Provider::Kimi, &keys, &cfg, &body, T0 + 12_000, true))
+                .as_deref(),
+            Some("k2"),
+            "转正常后第三次仍须保持 k2"
+        );
+
+        let mut kp = KeyPoolState::new();
+        put(
+            &mut kp,
+            "k1",
+            vec![m_code(Some(20), Some(T0 + 5_000_000))],
+            Provider::Kimi,
+            T0,
+        );
+        put(
+            &mut kp,
+            "k2",
+            vec![m_code(Some(20), Some(T0 + 6_000_000))],
+            Provider::Kimi,
+            T0,
+        );
+        assert_eq!(
+            kp.select_key(&spq(Provider::Kimi, &keys, &cfg, &body, T0, true))
+                .as_deref(),
+            Some("k1")
+        );
+        assert!(
+            !kp.mapping_is_provisional("e", &body, "m"),
+            "有有效证据建立的映射一开始就不是 provisional"
+        );
+        put(
+            &mut kp,
+            "k2",
+            vec![m_code(Some(5), Some(T0 + 2_000_000))],
+            Provider::Kimi,
+            T0 + 5_000,
+        );
+        assert_eq!(
+            kp.select_key(&spq(Provider::Kimi, &keys, &cfg, &body, T0 + 10_000, true))
+                .as_deref(),
+            Some("k1"),
+            "已有有效证据的活跃粘性不得因其他 Key 更优而切换"
+        );
+        assert_eq!(
+            kp.select_key(&spq(
+                Provider::Kimi,
+                &keys,
+                &cfg,
+                &body,
+                T0 + 10_000 + IDLE_RESELECT_MS,
+                true
+            ))
+            .as_deref(),
+            Some("k2"),
+            "自最后活跃满 30 分钟空闲后重选语义不变"
+        );
+    }
+
+    #[test]
+    fn p1pr_unit_no_query_entry_not_provisional_and_never_reselects() {
+        let keys = [km("k1", 0, true), km("k2", 1, true)];
+        let cfg = cfg_all(&["k1", "k2"]);
+        let body = json!({"prompt_cache_key": "p1pr-no-query"});
+        let mut p = KeyPoolState::new();
+        assert_eq!(
+            p.select_key(&spq(Provider::Kimi, &keys, &cfg, &body, T0, false))
+                .as_deref(),
+            Some("k1")
+        );
+        assert!(
+            !p.mapping_is_provisional("e", &body, "m"),
+            "quota_expected=false 不得标 provisional"
+        );
+        put(
+            &mut p,
+            "k1",
+            vec![m_code(Some(30), Some(T0 + 900_000))],
+            Provider::Kimi,
+            T0 + 1_000,
+        );
+        put(
+            &mut p,
+            "k2",
+            vec![m_code(Some(30), Some(T0 + 200_000))],
+            Provider::Kimi,
+            T0 + 1_000,
+        );
+        assert_eq!(
+            p.select_key(&spq(Provider::Kimi, &keys, &cfg, &body, T0 + 2_000, false))
+                .as_deref(),
+            Some("k1"),
+            "无用量查询入口映射保持原有粘性"
+        );
+    }
+
+    #[test]
+    fn p1pr_unit_failed_empty_unknown_pct_expired_keep_provisional_partial_success_lifts() {
+        let keys = [km("k1", 0, true), km("k2", 1, true)];
+        let cfg = cfg_all(&["k1", "k2"]);
+        let body = json!({"prompt_cache_key": "p1pr-evidence-gates"});
+        let mut p = KeyPoolState::new();
+        assert_eq!(
+            p.select_key(&spq(Provider::Kimi, &keys, &cfg, &body, T0, true))
+                .as_deref(),
+            Some("k1")
+        );
+
+        p.put_snapshot(
+            "e",
+            "k2",
+            Vec::new(),
+            "查询失败: timeout".to_string(),
+            None,
+            Provider::Kimi,
+            T0 + 100,
+        );
+        assert_eq!(
+            p.select_key(&spq(Provider::Kimi, &keys, &cfg, &body, T0 + 200, true))
+                .as_deref(),
+            Some("k1")
+        );
+        assert!(
+            p.mapping_is_provisional("e", &body, "m"),
+            "失败查询后须保持 provisional"
+        );
+
+        put(&mut p, "k2", Vec::new(), Provider::Kimi, T0 + 300);
+        assert_eq!(
+            p.select_key(&spq(Provider::Kimi, &keys, &cfg, &body, T0 + 400, true))
+                .as_deref(),
+            Some("k1")
+        );
+        assert!(
+            p.mapping_is_provisional("e", &body, "m"),
+            "成功空结果不得解除 provisional"
+        );
+
+        put(
+            &mut p,
+            "k2",
+            vec![m_code(None, Some(T0 + 300_000))],
+            Provider::Kimi,
+            T0 + 500,
+        );
+        assert_eq!(
+            p.select_key(&spq(Provider::Kimi, &keys, &cfg, &body, T0 + 600, true))
+                .as_deref(),
+            Some("k1")
+        );
+        assert!(
+            p.mapping_is_provisional("e", &body, "m"),
+            "pct 未知不得解除 provisional"
+        );
+
+        put(
+            &mut p,
+            "k2",
+            vec![m_code(Some(20), Some(T0 - 5_000))],
+            Provider::Kimi,
+            T0 + 700,
+        );
+        assert_eq!(
+            p.select_key(&spq(Provider::Kimi, &keys, &cfg, &body, T0 + 800, true))
+                .as_deref(),
+            Some("k1")
+        );
+        assert!(
+            p.mapping_is_provisional("e", &body, "m"),
+            "已过期窗口不得解除 provisional"
+        );
+
+        p.put_snapshot(
+            "e",
+            "k1",
+            Vec::new(),
+            "查询失败: 401".to_string(),
+            None,
+            Provider::Kimi,
+            T0 + 900,
+        );
+        put(
+            &mut p,
+            "k2",
+            vec![m_code(Some(20), Some(T0 + 300_000))],
+            Provider::Kimi,
+            T0 + 900,
+        );
+        assert_eq!(
+            p.select_key(&spq(Provider::Kimi, &keys, &cfg, &body, T0 + 1_000, true))
+                .as_deref(),
+            Some("k2"),
+            "存在健康有效窗口后 provisional 应按策略重选到健康 Key"
+        );
+        assert!(!p.mapping_is_provisional("e", &body, "m"));
+        assert_eq!(
+            p.select_key(&spq(Provider::Kimi, &keys, &cfg, &body, T0 + 2_000, true))
+                .as_deref(),
+            Some("k2")
+        );
+    }
+
+    #[test]
+    fn p1pr_unit_provisional_exhausted_or_cooldown_invalidated_never_falls_back_unusable() {
+        let keys = [km("k1", 0, true), km("k2", 1, true)];
+        let cfg = cfg_all(&["k1", "k2"]);
+        let body = json!({"prompt_cache_key": "p1pr-exhaust"});
+
+        let mut p = KeyPoolState::new();
+        assert_eq!(
+            p.select_key(&spq(Provider::Kimi, &keys, &cfg, &body, T0, true))
+                .as_deref(),
+            Some("k1")
+        );
+        put(
+            &mut p,
+            "k1",
+            vec![m_code(Some(100), Some(T0 + 500_000))],
+            Provider::Kimi,
+            T0 + 1_000,
+        );
+        put(
+            &mut p,
+            "k2",
+            vec![m_code(Some(100), Some(T0 + 500_000))],
+            Provider::Kimi,
+            T0 + 1_000,
+        );
+        assert!(
+            p.select_key(&spq(Provider::Kimi, &keys, &cfg, &body, T0 + 2_000, true))
+                .is_none(),
+            "全部耗尽时不得回退临时映射的不可用 Key"
+        );
+
+        let mut p2 = KeyPoolState::new();
+        assert_eq!(
+            p2.select_key(&spq(Provider::Kimi, &keys, &cfg, &body, T0, true))
+                .as_deref(),
+            Some("k1")
+        );
+        put(
+            &mut p2,
+            "k2",
+            vec![m_code(Some(30), Some(T0 + 300_000))],
+            Provider::Kimi,
+            T0 + 500,
+        );
+        p2.record_quota_cooldown("e", "k1", WindowKind::MonthCode, T0 + 600);
+        assert_eq!(
+            p2.select_key(&spq(Provider::Kimi, &keys, &cfg, &body, T0 + 700, true))
+                .as_deref(),
+            Some("k2")
+        );
+        p2.record_quota_cooldown("e", "k2", WindowKind::MonthCode, T0 + 800);
+        assert!(p2
+            .select_key(&spq(Provider::Kimi, &keys, &cfg, &body, T0 + 900, true))
+            .is_none());
     }
 }

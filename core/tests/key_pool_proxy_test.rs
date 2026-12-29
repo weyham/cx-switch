@@ -1113,3 +1113,201 @@ fn p1k_configure_pool_first_bind_restart_and_same_handle_reconfigure() {
     }
     h2.shutdown();
 }
+fn p1pr_month_row(pct: i64, reset_offset_ms: i64, now: i64) -> halcyon_core::balance::QuotaRow {
+    halcyon_core::balance::QuotaRow {
+        label: "月总额度".to_string(),
+        pct: Some(pct),
+        reset: None,
+        reset_at_ms: Some(now + reset_offset_ms),
+        window_secs: Some(2_592_000),
+        detail: None,
+    }
+}
+
+#[test]
+fn p1pr_tcp_proxy_first_k1_second_k2_third_k2_no_auth_mix_recent_label_match() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mock = start_mock(|req| match req.authorization.as_deref() {
+        Some(a) if a == format!("Bearer {KEY_A}").as_str() => {
+            MockReply::json(200, r#"{"servedBy":"A"}"#)
+        }
+        Some(a) if a == format!("Bearer {KEY_B}").as_str() => {
+            MockReply::json(200, r#"{"servedBy":"B"}"#)
+        }
+        _ => MockReply::json(401, r#"{"error":"unexpected key"}"#),
+    });
+    let keys = vec![
+        EntryKeyMeta {
+            id: "default".to_string(),
+            label: "主力 Key".to_string(),
+            enabled: true,
+            priority: 0,
+        },
+        EntryKeyMeta {
+            id: "k2".to_string(),
+            label: "月近 Key".to_string(),
+            enabled: true,
+            priority: 1,
+        },
+    ];
+    let cfg = build_cfg(mock.addr, keys, Preset::Glm);
+    assert!(halcyon_core::balance::resolve_query(&cfg.routes[0]).is_some());
+    let mut initial = HashMap::new();
+    initial.insert("pool".to_string(), KEY_A.to_string());
+    let handle = server::start_with_secrets(cfg, None, initial).unwrap();
+    let pool = KeyPoolState::shared();
+    let mut ps = HashMap::new();
+    ps.insert(
+        ("pool".to_string(), "default".to_string()),
+        KEY_A.to_string(),
+    );
+    ps.insert(("pool".to_string(), "k2".to_string()), KEY_B.to_string());
+    handle.configure_pool(pool.clone(), ps);
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(
+        halcyon_core::recent_key_usage::RecentKeyUsageStore::for_data_dir(dir.path()),
+    );
+    handle.configure_recent_key_usage(store.clone());
+
+    let tid = uuid::Uuid::new_v4().to_string();
+    assert_ne!(tid, "00000000-0000-0000-0000-000000000000");
+    let body = serde_json::json!({"model":"hcy-pool/m","prompt_cache_key":tid,"input":"ping"});
+
+    let (s1, _, b1) = http_post_proxy(handle.addr(), &body, &[]);
+    assert_eq!(s1, 200, "body={}", String::from_utf8_lossy(&b1));
+    assert_eq!(
+        mock.responses()
+            .last()
+            .and_then(|r| r.authorization.as_deref()),
+        Some(format!("Bearer {KEY_A}").as_str())
+    );
+    assert_eq!(store.label_for(&tid, "pool").as_deref(), Some("主力 Key"));
+    assert!(
+        pool.lock()
+            .unwrap()
+            .mapping_is_provisional("pool", &body, "m"),
+        "无快照有查询入口首次选择须标 provisional"
+    );
+
+    let now = now_ms();
+    {
+        let mut p = pool.lock().unwrap();
+        p.put_snapshot(
+            "pool",
+            "default",
+            vec![p1pr_month_row(30, 900_000, now)],
+            "ok".to_string(),
+            Some(now),
+            halcyon_core::balance::Provider::Glm,
+            now,
+        );
+        p.put_snapshot(
+            "pool",
+            "k2",
+            vec![p1pr_month_row(30, 300_000, now)],
+            "ok".to_string(),
+            Some(now),
+            halcyon_core::balance::Provider::Glm,
+            now,
+        );
+    }
+
+    let (s2, _, b2) = http_post_proxy(handle.addr(), &body, &[]);
+    assert_eq!(s2, 200, "body={}", String::from_utf8_lossy(&b2));
+    assert!(String::from_utf8_lossy(&b2).contains("\"servedBy\":\"B\""));
+    assert_eq!(
+        mock.responses()
+            .last()
+            .and_then(|r| r.authorization.as_deref()),
+        Some(format!("Bearer {KEY_B}").as_str()),
+        "第二次请求须改用 Key2 的 Authorization"
+    );
+    assert_eq!(store.label_for(&tid, "pool").as_deref(), Some("月近 Key"));
+    assert!(!pool
+        .lock()
+        .unwrap()
+        .mapping_is_provisional("pool", &body, "m"));
+
+    let (s3, _, _) = http_post_proxy(handle.addr(), &body, &[]);
+    assert_eq!(s3, 200);
+    assert_eq!(
+        mock.responses()
+            .last()
+            .and_then(|r| r.authorization.as_deref()),
+        Some(format!("Bearer {KEY_B}").as_str())
+    );
+    assert_eq!(store.label_for(&tid, "pool").as_deref(), Some("月近 Key"));
+
+    let auths: Vec<String> = mock
+        .responses()
+        .iter()
+        .filter_map(|r| r.authorization.clone())
+        .collect();
+    assert_eq!(
+        auths,
+        vec![
+            format!("Bearer {KEY_A}"),
+            format!("Bearer {KEY_B}"),
+            format!("Bearer {KEY_B}")
+        ],
+        "三次上游 Authorization 顺序应为 A→B→B，绝不串号"
+    );
+    handle.shutdown();
+    drop(store);
+}
+
+#[test]
+fn p1pr_tcp_proxy_explicit_none_and_auto_unknown_not_provisional() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mock = start_mock(|_req| MockReply::json(200, r#"{"servedBy":"ok"}"#));
+
+    let mut cfg_none = build_cfg(
+        mock.addr,
+        vec![kmeta("default", 0), kmeta("k2", 1)],
+        Preset::Glm,
+    );
+    cfg_none.routes[0].balance.as_mut().unwrap().template = Some("none".to_string());
+    assert!(halcyon_core::balance::resolve_query(&cfg_none.routes[0]).is_none());
+    let h_none = server::start(cfg_none).unwrap();
+    let p_none = KeyPoolState::shared();
+    let mut ps = HashMap::new();
+    ps.insert(
+        ("pool".to_string(), "default".to_string()),
+        KEY_A.to_string(),
+    );
+    ps.insert(("pool".to_string(), "k2".to_string()), KEY_B.to_string());
+    h_none.configure_pool(p_none.clone(), ps);
+    let b1 = serde_json::json!({"model":"hcy-pool/m","prompt_cache_key":"explicit-none-sess","input":"ping"});
+    let (s1, _, _) = http_post_proxy(h_none.addr(), &b1, &[]);
+    assert_eq!(s1, 200);
+    assert!(!p_none
+        .lock()
+        .unwrap()
+        .mapping_is_provisional("pool", &b1, "m"));
+    h_none.shutdown();
+
+    let cfg_auto = build_cfg(
+        mock.addr,
+        vec![kmeta("default", 0), kmeta("k2", 1)],
+        Preset::Generic,
+    );
+    assert!(halcyon_core::balance::resolve_query(&cfg_auto.routes[0]).is_none());
+    let h_auto = server::start(cfg_auto).unwrap();
+    let p_auto = KeyPoolState::shared();
+    let mut ps2 = HashMap::new();
+    ps2.insert(
+        ("pool".to_string(), "default".to_string()),
+        KEY_A.to_string(),
+    );
+    ps2.insert(("pool".to_string(), "k2".to_string()), KEY_B.to_string());
+    h_auto.configure_pool(p_auto.clone(), ps2);
+    let b2 = serde_json::json!({"model":"hcy-pool/m","prompt_cache_key":"auto-unknown-sess","input":"ping"});
+    let (s2, _, _) = http_post_proxy(h_auto.addr(), &b2, &[]);
+    assert_eq!(s2, 200);
+    assert!(!p_auto
+        .lock()
+        .unwrap()
+        .mapping_is_provisional("pool", &b2, "m"));
+    h_auto.shutdown();
+}

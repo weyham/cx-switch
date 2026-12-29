@@ -808,6 +808,14 @@ apply 三个入口都是 async，不阻塞 UI 线程。
   同一凭据重复设置不失效。新 handle 首次 `configure_pool` 绑定已有共享池（含重启原样配置）不清空代次/快照/冷却，同 handle 二次重配置只失效实际变化槽位。
   其它 Key 的快照/冷却、粘性映射与历史 Key 备注不受影响；轮询发起前捕获代次并在写回时条件校验，在途旧轮询结果在代次不符时丢弃；
   每次上游尝试（含备用）亦先捕获代次，配额错误写冷却与切换备用前、备用成功提交粘性映射前均在同一池锁内校验代次未变，在途旧凭据结果可回传客户端但不写旧冷却/粘性状态。暂时失败仅在同一凭据同一查询上下文下保留已知窗口/rows/seq。
+- **启动额度临时（provisional）映射与整轮原子发布**：`balance_poll` 按入口先在 `key_pool` 锁外完成本轮所有启用 Key 的查询与解析，
+  再在同一次池锁内一次性写入各槽位快照（逐槽仍按发起时捕获的凭据代次条件写回，单槽换 Key/失败只影响本槽，不阻断其它健康槽位），
+  避免首轮先成功的 Key 单独暴露半轮证据。仅当入口 `balance::resolve_query(route).is_some()` 且当前所有候选均缺乏有效额度窗口证据
+  （沿用 `CandEval`：`month`/`week`/`five_h` 已知 `remainingRatio` 即有效；失败快照、成功空结果、`pct` 未知、已过 reset 窗口都不算）时，
+  新建粘性映射标为 `provisional`（`quota_expected=false` 或已有有效证据建映射不标）。`provisional` 映射在尚无有效证据时保持原选择与临时状态；
+  一旦任一候选出现有效额度证据，下一次 `select_key` 仅对该 `provisional` 映射按既有月/周/5h 策略重选一次并转为正常粘性（已有正常证据粘性不因后续快照更优而切换）。
+  临时映射若已冷却或已知耗尽则失效并另选健康候选，全部不可用返回 `None`（代理按现有 429 `entry_keys_unavailable`），绝不回退不可用 Key；
+  备用 429 成功后 `commit_mapping` 仍提交正常固定映射。月/周/5h 排序与 30 分钟空闲重选规则不变。
 - **结构化窗口状态**：只从结构化 `QuotaRow` 的 `pct`（已用百分比）、`window_secs` / 标签映射与 `reset_at_ms` 生成
   `{ kind:"5h"|"week"|"month"|"month-code", remainingRatio, resetAtMs, exhausted, fetchedAtMs }`，绝不反推格式化 `reset` 文本。
   `remainingRatio` 为 `(100 - pct)/100`（未知 `pct` 为 null，不当 0）；`pct >= 100` 或剩余比例为 0 记 `exhausted=true`。

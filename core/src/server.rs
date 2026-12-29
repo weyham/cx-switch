@@ -881,6 +881,7 @@ fn forward_pool_request(
     let keys_meta = crate::key_pool::effective_keys_for_route(route);
     let provider = crate::balance::route_provider(route);
 
+    let quota_expected = crate::balance::resolve_query(route).is_some();
     let mut chosen_id = shared_pool.lock().unwrap().select_key(&SelectParams {
         entry_key: &route.name,
         real_model,
@@ -889,6 +890,7 @@ fn forward_pool_request(
         configured_key_ids: &configured_key_ids,
         body: parsed_body,
         now_ms: now_epoch_ms(),
+        quota_expected,
     });
     let Some(mut chosen) = chosen_id.take() else {
         return reject_aggregated(
@@ -969,6 +971,7 @@ fn forward_pool_request(
                                 configured_key_ids: &configured_key_ids,
                                 body: parsed_body,
                                 now_ms,
+                                quota_expected,
                             },
                             &exclude,
                         );
