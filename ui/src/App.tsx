@@ -1,13 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import UsageDialog from "./UsageDialog";
 import RepairResultModal from "./components/RepairResultModal";
-import SettingsModal from "./components/SettingsModal";
+import SettingsPanel from "./components/SettingsPanel";
 import UsagePage from "./pages/UsagePage";
 import RepairLogPage from "./pages/RepairLogPage";
 import RepairPage from "./pages/RepairPage";
 import {
+  SETTINGS_NAV,
   emptyConfig,
   selectableTaskIds,
   toConfig,
@@ -60,6 +61,8 @@ function readViewportWidth(): number {
     ? window.innerWidth
     : 1200;
 }
+
+const CHILD_DIALOG_SELECTOR = 'dialog[open], [role="dialog"], .modal-overlay';
 import "./App.css";
 
 interface UpdateBadge {
@@ -124,6 +127,93 @@ export default function App() {
       }
     }
   };
+
+  const settingsOpenRef = useRef(false);
+  const returnPageRef = useRef<Page>(page);
+  const pageRef = useRef<Page>(page);
+  const returnFocusRef = useRef<{ focus?: () => void } | null>(null);
+  const backBtnRef = useRef<HTMLButtonElement>(null);
+  const prevSettingsOpenRef = useRef(false);
+  const [lastSettingsTab, setLastSettingsTab] = useState<SettingsTab>("general");
+  const [settingsEverOpened, setSettingsEverOpened] = useState(false);
+
+  useEffect(() => {
+    pageRef.current = page;
+  }, [page]);
+
+  const openSettings = useCallback((tab: SettingsTab) => {
+    if (!settingsOpenRef.current) {
+      settingsOpenRef.current = true;
+      returnPageRef.current = pageRef.current;
+      if (typeof document !== "undefined") {
+        returnFocusRef.current = document.activeElement as { focus?: () => void } | null;
+      }
+      setSettingsEverOpened(true);
+    }
+    setLastSettingsTab(tab);
+    setSettingsTab(tab);
+  }, []);
+
+  const closeSettings = useCallback(() => {
+    if (!settingsOpenRef.current) return;
+    settingsOpenRef.current = false;
+    setPage(returnPageRef.current);
+    setSettingsTab(null);
+  }, []);
+
+  useEffect(() => {
+    const isOpen = settingsTab !== null;
+    if (!prevSettingsOpenRef.current && isOpen) {
+      backBtnRef.current?.focus?.();
+    } else if (prevSettingsOpenRef.current && !isOpen) {
+      const target = returnFocusRef.current;
+      if (target && typeof target.focus === "function") {
+        try {
+          target.focus();
+        } catch {
+          /* 忽略焦点恢复失败 */
+        }
+      }
+    }
+    prevSettingsOpenRef.current = isOpen;
+  }, [settingsTab]);
+
+  const handleLayoutKeyDown = useCallback((e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== "Escape" || !settingsOpenRef.current || e.defaultPrevented) return;
+    const target = e.target as HTMLElement | null;
+    const inChildDialog = Boolean(
+      target && typeof target.closest === "function" && target.closest(CHILD_DIALOG_SELECTOR),
+    );
+    const hasChildDialog =
+      typeof document !== "undefined" && typeof document.querySelector === "function"
+        ? Boolean(document.querySelector(CHILD_DIALOG_SELECTOR))
+        : false;
+    if (inChildDialog || hasChildDialog) return;
+    e.preventDefault();
+    e.stopPropagation();
+    closeSettings();
+  }, [closeSettings]);
+
+  const handleSettingsNavKeyDown = useCallback((e: ReactKeyboardEvent<HTMLElement>) => {
+    const key = e.key;
+    if (key !== "ArrowDown" && key !== "ArrowUp" && key !== "Home" && key !== "End") return;
+    const buttons = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>(".settings-nav-item"));
+    if (buttons.length === 0) return;
+    const currentIdx = buttons.indexOf(e.target as HTMLButtonElement);
+    let nextIdx = 0;
+    if (key === "ArrowDown") {
+      nextIdx = currentIdx < 0 ? 0 : (currentIdx + 1) % buttons.length;
+    } else if (key === "ArrowUp") {
+      nextIdx = currentIdx < 0 ? buttons.length - 1 : (currentIdx - 1 + buttons.length) % buttons.length;
+    } else if (key === "End") {
+      nextIdx = buttons.length - 1;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    buttons[nextIdx]?.focus?.();
+    const nextTab = SETTINGS_NAV[nextIdx]?.[0];
+    if (nextTab) openSettings(nextTab);
+  }, [openSettings]);
   const [status, setStatus] = useState<Status | null>(null);
   const [balances, setBalances] = useState<RouteBalance[]>([]);
   const [usageDisplay, setUsageDisplay] = useState<UsageDisplay>("used");
@@ -593,7 +683,7 @@ export default function App() {
       void (async () => setAppInfo(await invoke<AppInfo>("get_app_info")))();
     });
     const unlistenNavAbout = listen("navigate-about", () => {
-      setSettingsTab("about");
+      openSettings("about");
     });
     const unlistenCompat = listen<CompatReport>("compat-report-updated", ({ payload }) => {
       setCompatReport(payload);
@@ -619,7 +709,7 @@ export default function App() {
       void unlistenBalance.then((f) => f());
       void unlistenDisplay.then((f) => f());
     };
-  }, [refreshAutoQueue, changeRepairInput, refreshBalances]);
+  }, [refreshAutoQueue, changeRepairInput, refreshBalances, openSettings]);
 
   const cancelAutoItem = async (threadId: string) => {
     setAutoQueueError(null);
@@ -678,7 +768,7 @@ export default function App() {
   const running = !!status?.running;
 
   return (
-    <div className="layout" style={{ "--side-width": `${sidebar.width}px` } as CSSProperties}>
+    <div className="layout" style={{ "--side-width": `${sidebar.width}px` } as CSSProperties} onKeyDown={handleLayoutKeyDown}>
       <aside className="side">
         <div className="brand">
           <div className="brand-row">
@@ -695,58 +785,98 @@ export default function App() {
           </div>
           {addr && <div className="brand-addr">{addr}</div>}
         </div>
-        <nav className="nav">
-          {(
-            [
-              ["usage", "用量"],
-              ["repair", "任务"],
-              ["log", "记录"],
-            ] as [Page, string][]
-          ).map(([key, label]) => (
-            <button
-              key={key}
-              className={`nav-item ${page === key ? "active" : ""}`}
-              onClick={() => setPage(key)}
-            >
-              {label}
-            </button>
-          ))}
-        </nav>
-        <div className="side-footer">
-          <button
-            type="button"
-            className="side-settings-btn"
-            aria-haspopup="dialog"
-            title={
-              updateBadge
-                ? updateBadge.ready
-                  ? `有更新 ${updateBadge.version} 已就绪，可安装`
-                  : `有更新 ${updateBadge.version} 可用`
-                : "打开设置"
-            }
-            onClick={() => setSettingsTab("general")}
-          >
-            <span className="side-settings-left">
-              <svg
-                width="15"
-                height="15"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.9"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <circle cx="12" cy="12" r="3" />
-                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
-              </svg>
-              <span>设置</span>
-              {updateBadge && <span className="nav-dot side-settings-dot" />}
-            </span>
-            <span className="side-settings-ver">v{appInfo?.version ?? "1.1.0"}</span>
-          </button>
-        </div>
+        {settingsTab === null ? (
+          <>
+<nav className="nav">
+{(
+[
+["usage", "用量"],
+["repair", "任务"],
+["log", "记录"],
+] as [Page, string][]
+).map(([key, label]) => (
+<button
+key={key}
+className={`nav-item ${page === key ? "active" : ""}`}
+onClick={() => setPage(key)}
+>
+{label}
+</button>
+))}
+</nav>
+  
+<div className="side-footer">
+<button
+type="button"
+className="side-settings-btn"
+title={
+updateBadge
+? updateBadge.ready
+? `有更新 ${updateBadge.version} 已就绪，可安装`
+: `有更新 ${updateBadge.version} 可用`
+: "打开设置"
+}
+onClick={() => openSettings("general")}
+>
+<span className="side-settings-left">
+<svg
+width="15"
+height="15"
+viewBox="0 0 24 24"
+fill="none"
+stroke="currentColor"
+strokeWidth="1.9"
+strokeLinecap="round"
+strokeLinejoin="round"
+aria-hidden="true"
+>
+<circle cx="12" cy="12" r="3" />
+<path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+</svg>
+<span>设置</span>
+{updateBadge && <span className="nav-dot side-settings-dot" />}
+</span>
+<span className="side-settings-ver">v{appInfo?.version ?? "1.1.0"}</span>
+</button>
+</div>
+          </>
+        ) : (
+          <>
+<button
+ref={backBtnRef}
+type="button"
+className="side-back-btn"
+autoFocus
+onClick={closeSettings}
+>
+←返回应用
+</button>
+<nav className="settings-side-nav" aria-label="设置分类" onKeyDown={handleSettingsNavKeyDown}>
+{SETTINGS_NAV.map(([key, label]) => (
+<button
+key={key}
+type="button"
+data-tab={key}
+className={`settings-nav-item ${settingsTab === key ? "active" : ""}`}
+aria-current={settingsTab === key ? "page" : undefined}
+onClick={() => openSettings(key)}
+>
+<span>{label}</span>
+{key === "about" && updateBadge && (
+<span
+className="nav-dot"
+title={
+updateBadge.ready
+? `有更新 ${updateBadge.version} 已就绪，可安装`
+: `有更新 ${updateBadge.version} 可用`
+}
+/>
+        )}
+</button>
+))}
+</nav>
+          </>
+        )}
       </aside>
       <div
         className={sidebarDragging ? "side-resizer active" : "side-resizer"}
@@ -814,100 +944,114 @@ export default function App() {
         }}
       />
 
-      <main className="content">
-        {page === "usage" && (
-          <UsagePage
-            status={status}
-            balances={balances}
-            entryOrder={rows.map((r) => r.key.trim()).filter(Boolean)}
-            usageDisplay={usageDisplay}
-            onChangeDisplay={(mode) => void changeUsageDisplay(mode)}
-            onRefreshAll={manualRefreshBalances}
-            onRefreshEntry={refreshEntryBalance}
-            onGoSettings={() => setSettingsTab("entries")}
-          />
+      <div className="workspace-host">
+        <main
+          className={settingsTab !== null ? "content workspace-suspended" : "content"}
+          data-workspace="main"
+          inert={settingsTab !== null}
+          aria-hidden={settingsTab !== null}
+        >
+
+          {page === "usage" && (
+            <UsagePage
+              status={status}
+              balances={balances}
+              entryOrder={rows.map((r) => r.key.trim()).filter(Boolean)}
+              usageDisplay={usageDisplay}
+              onChangeDisplay={(mode) => void changeUsageDisplay(mode)}
+              onRefreshAll={manualRefreshBalances}
+              onRefreshEntry={refreshEntryBalance}
+              onGoSettings={() => openSettings("entries")}
+            />
+          )}
+          {page === "log" && (
+            <RepairLogPage
+              records={repairLog}
+              query={repairLogQuery}
+              setQuery={setRepairLogQuery}
+              onDelete={deleteLogRecord}
+              onClear={clearLog}
+            />
+          )}
+          {page === "repair" && (
+            <RepairPage
+              autoQueue={autoQueue}
+              autoQueueError={autoQueueError}
+              onAutoCancel={cancelAutoItem}
+              onAutoExecute={executeAutoNow}
+              onOpenLog={() => setPage("log")}
+              input={repairInput}
+              setInput={changeRepairInput}
+              preview={preview}
+              onPreview={previewMigration}
+              onClosePreview={() => setPreview(null)}
+              tasks={unifiedTasks}
+              selectableIds={selectableIds}
+              busy={unifiedBusy}
+              scanning={scanning}
+              repairProgress={repairProgress}
+              error={unifiedError}
+              scannedAt={unifiedScannedAt}
+              defaultModel={defaultModel}
+              onScan={scanUnified}
+              onRepairSelected={enqueueRepairs}
+              onRefreshQueue={refreshAutoQueue}
+              repairUnavailable={repairUnavailable}
+              compatReport={compatReport}
+              compatBusy={compatBusy}
+              compatCopied={compatCopied}
+              onRunCompatCheck={runCompatCheck}
+              onCopyCompatSummary={copyCompatSummary}
+              batchRefreshSeq={batchRefreshSeq}
+              panelHiddenSeq={panelHiddenSeq}
+              lastBatchThreadIds={lastBatchThreadIds}
+              onProviderChangeReport={handleProviderChangeReport}
+            />
+          )}
+        </main>
+        {settingsEverOpened && (
+          <main
+            id="settings-workspace"
+            className={settingsTab === null ? "content settings-workspace workspace-suspended" : "content settings-workspace"}
+            data-workspace="settings"
+            aria-label="设置工作区"
+            inert={settingsTab === null}
+            aria-hidden={settingsTab === null}
+          >
+            <SettingsPanel
+              activeTab={settingsTab ?? lastSettingsTab}
+              rows={rows}
+              base={base}
+              addr={addr}
+              saving={saving}
+              message={message}
+              setMessage={setMessage}
+              runtimeInfo={runtimeInfo}
+              runtimeError={runtimeError}
+              keyStatuses={keyStatuses}
+              aggregatedModels={aggregatedModels}
+              multiAgentNote={multiAgentNote}
+              onRefreshKeys={refreshKeyStatuses}
+              onRefreshAggregated={refreshAggregated}
+              onPersistConfig={persistConfig}
+              onEditUsage={setUsageEdit}
+              appInfo={appInfo}
+              updateBusy={updateBusy}
+              updateMessage={updateMessage}
+              updateMessageKind={updateMessageKind}
+              onCheckUpdate={checkUpdate}
+              onDownloadUpdate={downloadUpdate}
+              onInstallUpdate={installUpdate}
+              onOpenExternal={openExternal}
+              compatReport={compatReport}
+              compatBusy={compatBusy}
+              compatCopied={compatCopied}
+              onRunCompatCheck={runCompatCheck}
+              onCopyCompatSummary={copyCompatSummary}
+            />
+          </main>
         )}
-        {page === "log" && (
-          <RepairLogPage
-            records={repairLog}
-            query={repairLogQuery}
-            setQuery={setRepairLogQuery}
-            onDelete={deleteLogRecord}
-            onClear={clearLog}
-          />
-        )}
-        {page === "repair" && (
-          <RepairPage
-            autoQueue={autoQueue}
-            autoQueueError={autoQueueError}
-            onAutoCancel={cancelAutoItem}
-            onAutoExecute={executeAutoNow}
-            onOpenLog={() => setPage("log")}
-            input={repairInput}
-            setInput={changeRepairInput}
-            preview={preview}
-            onPreview={previewMigration}
-            onClosePreview={() => setPreview(null)}
-            tasks={unifiedTasks}
-            selectableIds={selectableIds}
-            busy={unifiedBusy}
-            scanning={scanning}
-            repairProgress={repairProgress}
-            error={unifiedError}
-            scannedAt={unifiedScannedAt}
-            defaultModel={defaultModel}
-            onScan={scanUnified}
-            onRepairSelected={enqueueRepairs}
-            onRefreshQueue={refreshAutoQueue}
-            repairUnavailable={repairUnavailable}
-            compatReport={compatReport}
-            compatBusy={compatBusy}
-            compatCopied={compatCopied}
-            onRunCompatCheck={runCompatCheck}
-            onCopyCompatSummary={copyCompatSummary}
-            batchRefreshSeq={batchRefreshSeq}
-            panelHiddenSeq={panelHiddenSeq}
-            lastBatchThreadIds={lastBatchThreadIds}
-            onProviderChangeReport={handleProviderChangeReport}
-          />
-        )}
-      </main>
-      {settingsTab !== null && (
-        <SettingsModal
-          activeTab={settingsTab}
-          onSelectTab={setSettingsTab}
-          onClose={() => setSettingsTab(null)}
-          updateBadge={updateBadge}
-          rows={rows}
-          base={base}
-          addr={addr}
-          saving={saving}
-          message={message}
-          setMessage={setMessage}
-          runtimeInfo={runtimeInfo}
-          runtimeError={runtimeError}
-          keyStatuses={keyStatuses}
-          aggregatedModels={aggregatedModels}
-          multiAgentNote={multiAgentNote}
-          onRefreshKeys={refreshKeyStatuses}
-          onRefreshAggregated={refreshAggregated}
-          onPersistConfig={persistConfig}
-          onEditUsage={setUsageEdit}
-          appInfo={appInfo}
-          updateBusy={updateBusy}
-          updateMessage={updateMessage}
-          updateMessageKind={updateMessageKind}
-          onCheckUpdate={checkUpdate}
-          onDownloadUpdate={downloadUpdate}
-          onInstallUpdate={installUpdate}
-          onOpenExternal={openExternal}
-          compatReport={compatReport}
-          compatBusy={compatBusy}
-          compatCopied={compatCopied}
-          onRunCompatCheck={runCompatCheck}
-          onCopyCompatSummary={copyCompatSummary}
-        />
-      )}
+      </div>
       {batchSummary && (
         <RepairResultModal
           summary={batchSummary}

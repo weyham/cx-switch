@@ -88,7 +88,7 @@ const mocks = {
     '@tauri-apps/api/core': { invoke: async (cmd, args) => {
             calls.push({ cmd, args });
             switch (cmd) {
-                case 'get_config': return { config: { entries: {} } };
+                case 'get_config': return { config: { ...loadTsModule(path.join(__dirname, 'types.ts')).emptyConfig, entries: {} }, source: 'test' };
                 case 'get_entry_api_key_statuses': return { statuses: {} };
                 case 'get_aggregated_models': return { models: [], multi_agent_note: '' };
                 case 'get_compat_report': return null;
@@ -864,55 +864,30 @@ test('修复与更改结果弹窗展示完整原因、默认筛选失败并支�
     }
 });
 
-test('独立设置弹窗展示 4 项左栏标签与更新红点', () => {
-    const modalPath = path.resolve(path.join(__dirname, 'components/SettingsModal.tsx'));
-    const restoreReact = patchReactHooks({
-        useRef: (init) => ({ current: init }),
-        useEffect: () => {},
+test('内嵌设置展示 4 项分类标签与更新红点（无弹窗遮罩/关闭X）', async () => {
+    resetAppHarness();
+    appInfoMock = async () => ({
+        version: '1.1.0', product: 'Codex Switch', repository: 'weyham/cx-switch',
+        update_source: 'cdn', update_status: '有更新', update_note: '', available_version: '1.2.0',
     });
-    moduleCache.delete(modalPath);
+    render();
+    await tick();
+    await tick();
     try {
-        const modal = loadTsModule(modalPath);
-        const rendered = ssr(modal.default({
-            activeTab: 'about',
-            onSelectTab: () => {},
-            onClose: () => {},
-            updateBadge: { version: '1.2.0', ready: false, manualOnly: false },
-            rows: [],
-            base: { listen: '127.0.0.1:8788', log_level: 'info', log_file: '', entries: {}, orphan_header: true },
-            addr: null,
-            saving: false,
-            message: null,
-            setMessage: () => {},
-            runtimeInfo: null,
-            runtimeError: null,
-            keyStatuses: {},
-            aggregatedModels: [],
-            multiAgentNote: '',
-            onRefreshKeys: () => {},
-            onRefreshAggregated: () => {},
-            onPersistConfig: async () => null,
-            onEditUsage: () => {},
-            appInfo: null,
-            updateBusy: false,
-            updateMessage: null,
-            onCheckUpdate: () => {},
-            onDownloadUpdate: () => {},
-            onInstallUpdate: () => {},
-            onOpenExternal: () => {},
-            compatReport: null,
-            compatBusy: false,
-            compatCopied: false,
-            onRunCompatCheck: () => {},
-            onCopyCompatSummary: () => {},
-        }));
-        const labels = [...rendered.matchAll(/class="settings-nav-item[^"]*"[^>]*><span>([^<]+)<\/span>/g)].map(m => m[1]);
+        nodes.find(e => e.type === 'button' && e.props.className === 'side-settings-btn').props.onClick();
+        await tick();
+        const aside = nodes.find(e => e.type === 'aside' && e.props.className === 'side');
+        const sideHtml = ssr(aside);
+        const labels = [...sideHtml.matchAll(/class="settings-nav-item[^"]*"[^>]*><span>([^<]+)<\/span>/g)].map(m => m[1]);
         assert.deepEqual(labels, ['全局与接入', '上游入口', '兼容自检', '关于与更新']);
-        assert.match(rendered, /nav-dot/);
-        assert.match(rendered, /<h3>关于与更新<\/h3>/);
+        assert.match(sideHtml, /nav-dot/);
+        assert.doesNotMatch(html, /settings-modal-close/);
+        settingsCatBtn('关于与更新').onClick();
+        render();
+        assert.match(html, /<h3>关于与更新<\/h3>/);
+        assert.equal(nodes.some(e => e.type === 'dialog'), false);
     } finally {
-        restoreReact();
-        moduleCache.delete(modalPath);
+        resetAppHarness();
     }
 });
 
@@ -4202,6 +4177,306 @@ test('A 920 与 800 默认宽度验收契约：默认侧栏 400/360、正文 520
     assert.ok(containerBlock.includes('"detail reset"'), '自适应用量网格包含 detail reset 区域');
     assert.match(containerBlock, /grid-template-columns:\s*minmax\(0, 1fr\) auto/);
 });
+const wsMain = (which) => {
+    const el = nodes.find(e => e.type === 'main' && e.props && e.props['data-workspace'] === which);
+    assert.ok(el, '缺少工作区 main ' + which);
+    return el;
+};
+const isSuspendedMain = (el) => typeof el.props.className === 'string' && el.props.className.split(' ').includes('workspace-suspended');
+const visibleMainCount = () => nodes.filter(e => e.type === 'main' && e.props['aria-hidden'] !== true && e.props['aria-hidden'] !== 'true').length;
+const layoutEsc = (over = {}) => {
+    const layout = nodes.find(e => e.type === 'div' && typeof e.props.className === 'string' && e.props.className.split(' ').includes('layout'));
+    assert.ok(layout && typeof layout.props.onKeyDown === 'function', 'layout 需有键盘 Esc 处理');
+    const ev = {
+        key: 'Escape', defaultPrevented: false,
+        target: { closest: () => null },
+        preventDefault() { this.defaultPrevented = true; },
+        stopPropagation() {},
+        ...over,
+    };
+    layout.props.onKeyDown(ev);
+    render();
+    return ev;
+};
+const settingsNavLabels = () => {
+    const aside = nodes.find(e => e.type === 'aside' && e.props.className === 'side');
+    const h = ssr(aside);
+    return [...h.matchAll(/class="settings-nav-item[^"]*"[^>]*><span>([^<]+)<\/span>/g)].map(m => m[1]);
+};
+const inMain = (which, pred) => {
+    const allMains = nodes.filter(e => e.type === 'main' && e.props && e.props['data-workspace']);
+    const target = allMains.find(m => m.props['data-workspace'] === which);
+    assert.ok(target, '缺少 main ' + which);
+    const i = nodes.indexOf(target);
+    const later = allMains.map(m => nodes.indexOf(m)).filter(idx => idx > i);
+    const end = later.length ? Math.min(...later) : nodes.length;
+    return nodes.slice(i, end).find(pred);
+};
+const settingsCatBtn = (label) => {
+    const b = nodes.find(e => e.type === 'button' && typeof e.props.className === 'string' && e.props.className.startsWith('settings-nav-item') && ssr(e).includes('<span>' + label + '</span>'));
+    assert.ok(b, '缺少设置分类按钮 ' + label);
+    return b.props;
+};
+const settingsHeading = () => {
+    const h3 = inMain('settings', e => e.type === 'h3');
+    return h3 ? [].concat(h3.props.children).join('') : '';
+};
+
+test('B 设置内嵌：同一 side 品牌/返回/四分类、无遮罩关闭X、三入口返回点不被切换或重复事件覆盖', async () => {
+    resetAppHarness();
+    appInfoMock = async () => ({ version: '1.1.0', product: 'Codex Switch', update_status: '有更新', available_version: '1.2.0' });
+    inventoryTasks = [p11Inv('t1', '任务甲', { modelMismatch: 'm' })];
+    render();
+    await tick();
+    await tick();
+    navigate('任务');
+    await tick();
+
+    // 入口 1：设置按钮 -> general
+    nodes.find(e => e.type === 'button' && e.props.className === 'side-settings-btn').props.onClick();
+    await tick();
+    const side = nodes.find(e => e.type === 'aside' && e.props.className === 'side');
+    const sideHtml = ssr(side);
+    const iBrand = sideHtml.indexOf('brand-status');
+    const iBack = sideHtml.indexOf('←返回应用');
+    const iFirstCat = sideHtml.indexOf('全局与接入');
+    assert.ok(iBrand >= 0 && iBrand < iBack && iBack < iFirstCat, '顺序应为品牌/状态 -> ←返回应用 -> 四分类');
+    assert.deepEqual(settingsNavLabels(), ['全局与接入', '上游入口', '兼容自检', '关于与更新']);
+    assert.equal(nodes.filter(e => e.type === 'dialog').length, 0, '内嵌设置不得渲染 dialog');
+    assert.equal(nodes.some(e => e.props?.['aria-label'] === '关闭设置' || e.props?.className?.includes('settings-modal-close')), false, '无关闭 X');
+    assert.equal(nodes.some(e => typeof e.props?.className === 'string' && e.props.className.split(' ').includes('modal-overlay')), false, '无遮罩 overlay');
+    assert.equal(settingsHeading(), '全局与接入');
+    assert.equal(isSuspendedMain(wsMain('main')), true);
+    assert.equal(isSuspendedMain(wsMain('settings')), false);
+    assert.equal(visibleMainCount(), 1, '任意时刻只暴露一个可见 main 地标');
+
+    // 分类切换 + 重复事件不得覆盖首次返回点（首次进入时 page 是 repair）
+    settingsCatBtn('兼容自检').onClick();
+    render();
+    assert.equal(settingsHeading(), '兼容自检');
+    events['navigate-about']?.();
+    await tick();
+    events['navigate-about']?.();
+    await tick();
+    assert.equal(settingsHeading(), '关于与更新');
+    const aboutBtn = nodes.find(e => e.type === 'button' && e.props.className?.startsWith('settings-nav-item') && ssr(e).includes('关于与更新'));
+    assert.match(ssr(aboutBtn), /nav-dot/, '关于与更新分类保留更新红点');
+
+
+    const escEv = layoutEsc();
+    assert.equal(escEv.defaultPrevented, true);
+    assert.equal(isSuspendedMain(wsMain('settings')), true);
+    assert.equal(isSuspendedMain(wsMain('main')), false);
+    assert.equal(nodes.find(e => e.type === 'button' && e.props.className === 'side-settings-btn') !== undefined, true);
+    const activeNav = nodes.find(e => e.type === 'button' && e.props.className?.includes('nav-item active'));
+    assert.equal([].concat(activeNav.props.children).join(''), '任务', 'Esc 回到设置前 page=repair');
+
+    // 入口 3：navigate-about 直接进 about，点「←返回应用」回 repair
+    events['navigate-about']?.();
+    await tick();
+    assert.equal(settingsHeading(), '关于与更新');
+    const backBtn = nodes.find(e => e.type === 'button' && e.props.className === 'side-back-btn');
+    assert.ok(backBtn);
+    backBtn.props.onClick();
+    await tick();
+    const activeNav2 = nodes.find(e => e.type === 'button' && e.props.className?.includes('nav-item active'));
+    assert.equal([].concat(activeNav2.props.children).join(''), '任务');
+
+    // 入口 2：onGoSettings -> entries；已打开时重复触发 onGoSettings 与 navigate-about 也不覆盖返回点
+    navigate('用量');
+    await tick();
+    buttonExact('前往设置添加入口').onClick();
+    await tick();
+    assert.equal(settingsHeading(), '上游入口');
+    const repeatGo = inMain('main', e => e.type === 'button' && e.props.children === '前往设置添加入口');
+    assert.ok(repeatGo, 'usage 页的 UsagePage 在设置打开时仍挂载隐藏');
+    repeatGo.props.onClick();
+    render();
+    events['navigate-about']?.();
+    await tick();
+    assert.equal(settingsHeading(), '关于与更新');
+    layoutEsc();
+    const activeNav3 = nodes.find(e => e.type === 'button' && e.props.className?.includes('nav-item active'));
+    assert.equal([].concat(activeNav3.props.children).join(''), '用量');
+});
+
+test('B 保留主页面实例/过滤/勾选/折叠/滚动机制与设置表单草稿状态', async () => {
+    resetAppHarness();
+    inventoryTasks = [
+        p11Inv('keep-a', '筛选目标甲', { modelMismatch: 'old-m', project: 'projA', updatedAt: 2000 }),
+        p11Inv('keep-b', '另一项目乙', { project: 'projB', updatedAt: 1000 }),
+    ];
+    render();
+    await tick();
+    navigate('任务');
+    await tick();
+
+    const searchInput = () => inMain('main', e => e.type === 'input' && typeof e.props.placeholder === 'string' && e.props.placeholder.includes('搜索标题'));
+    const filterSelect = () => inMain('main', e => e.type === 'select' && e.props['aria-label'] === '状态筛选');
+    searchInput().props.onChange({ target: { value: '筛选目标' } });
+    filterSelect().props.onChange({ target: { value: 'needs_repair' } });
+    render();
+    const rowCb = () => inMain('main', e => e.type === 'input' && e.props.type === 'checkbox' && e.props['aria-label'] === '筛选目标甲');
+    assert.ok(rowCb(), '筛选后目标任务可见可勾选');
+    if (!rowCb().props.checked) rowCb().props.onChange();
+    render();
+    assert.equal(rowCb().props.checked, true, '点击后任务已勾选');
+
+    // 折叠项目 A，检查 aria-expanded=false 与勾选状态在进出设置后都保留
+    const projBtn = () => inMain('main', e => e.type === 'button' && e.props.className === 'project-name-button');
+    projBtn().props.onClick();
+    render();
+    assert.equal(projBtn().props['aria-expanded'], false);
+
+    nodes.find(e => e.type === 'button' && e.props.className === 'side-settings-btn').props.onClick();
+    await tick();
+    assert.equal(wsMain('main').props.hidden, undefined, '主工作区不使用 hidden/display:none 隐藏以保留 scrollTop');
+    assert.equal(isSuspendedMain(wsMain('main')), true);
+    assert.equal(wsMain('main').props.inert, true);
+
+    // 设置内编辑全局表单草稿
+    const listenInput = () => inMain('settings', e => e.type === 'input' && e.props['aria-label'] === '监听地址（仅回环）');
+    assert.ok(listenInput(), '设置内嵌复用 SettingsPage 监听地址表单');
+    listenInput().props.onChange({ target: { value: '127.0.0.1:8799' } });
+    render();
+    assert.equal(listenInput().props.value, '127.0.0.1:8799');
+
+    layoutEsc();
+    await tick();
+    assert.equal(isSuspendedMain(wsMain('main')), false);
+    assert.equal(projBtn().props['aria-expanded'], false, '折叠局部状态未因进设置丢失');
+    assert.equal(searchInput().props.value, '筛选目标', '过滤输入局部状态未丢失');
+    assert.equal(filterSelect().props.value, 'needs_repair', '筛选下拉局部状态未丢失');
+    // 取消折叠后勾选仍在
+    projBtn().props.onClick();
+    render();
+    assert.equal(rowCb().props.checked, true, '勾选项局部状态未丢失');
+
+    // 关闭后设置面板仍挂载隐藏（保留设置内草稿与设置滚动容器），重新打开草稿仍在
+    assert.equal(isSuspendedMain(wsMain('settings')), true);
+    assert.equal(listenInput().props.value, '127.0.0.1:8799', '关闭后设置表单组件未卸载、草稿保留');
+    nodes.find(e => e.type === 'button' && e.props.className === 'side-settings-btn').props.onClick();
+    await tick();
+    assert.equal(listenInput().props.value, '127.0.0.1:8799', '重新打开后设置草稿仍在');
+
+    const css = fs.readFileSync(path.join(__dirname, 'App.css'), 'utf8');
+    const suspendedRule = css.match(/\.workspace-suspended\s*\{[^}]*\}/)?.[0] ?? '';
+    assert.match(suspendedRule, /visibility:\s*hidden/);
+    assert.doesNotMatch(suspendedRule, /display\s*:\s*none/, 'scroll 容器隐藏不能用 display:none，否则浏览器 scrollTop 丢失');
+});
+
+test('B 子 dialog Esc 守卫：div[role=dialog]、.modal-overlay、dialog[open] 均不连带退出设置', async () => {
+    resetAppHarness();
+    const prevDoc = globalThis.document;
+    let childOpenInDom = false;
+    globalThis.document = {
+        activeElement: null,
+        querySelector: () => (childOpenInDom ? { tagName: 'DIV' } : null),
+    };
+    try {
+        render();
+        await tick();
+        navigate('任务');
+        await tick();
+        nodes.find(e => e.type === 'button' && e.props.className === 'side-settings-btn').props.onClick();
+        await tick();
+
+        // 1) target.closest 命中 div[role=dialog]
+        layoutEsc({ target: { closest: (sel) => (sel.includes('[role="dialog"]') ? { cls: 'role-dialog' } : null) } });
+        assert.equal(isSuspendedMain(wsMain('settings')), false, 'target 在 div[role=dialog] 内 Esc 不退设置');
+
+        // 2) target.closest 命中 .modal-overlay
+        layoutEsc({ target: { closest: (sel) => (sel.includes('.modal-overlay') ? { cls: 'overlay' } : null) } });
+        assert.equal(isSuspendedMain(wsMain('settings')), false, 'target 在 .modal-overlay 内 Esc 不退设置');
+
+        // 3) target.closest 命中 dialog[open]
+        layoutEsc({ target: { closest: (sel) => (sel.includes('dialog[open]') ? { tag: 'dialog' } : null) } });
+        assert.equal(isSuspendedMain(wsMain('settings')), false, 'target 在 dialog[open] 内 Esc 不退设置');
+
+        // 4) document.querySelector 检测到打开中的子弹窗（焦点不在弹窗内也不退设置）
+        childOpenInDom = true;
+        const evBlocked = layoutEsc({ target: { closest: () => null } });
+        assert.equal(evBlocked.defaultPrevented, false, '子弹窗打开时 settings 不抢 preventDefault，让子弹窗自行处理 Esc');
+        assert.equal(isSuspendedMain(wsMain('settings')), false, 'document 存在打开子弹窗时不退设置');
+
+        // 5) 子弹窗关闭后 Esc 正常退出设置
+        childOpenInDom = false;
+        layoutEsc({ target: { closest: () => null } });
+        assert.equal(isSuspendedMain(wsMain('settings')), true, '子弹窗关闭后 Esc 正常退出设置');
+    } finally {
+        resetAppHarness();
+        if (prevDoc === undefined) delete globalThis.document;
+        else globalThis.document = prevDoc;
+    }
+});
+
+test('B 无障碍：返回焦点恢复、autoFocus/Tab 可聚焦、方向键导航、ARIA 与可见焦点 CSS', async () => {
+    resetAppHarness();
+    const prevDoc = globalThis.document;
+    let focusCount = 0;
+    const fakeTrigger = { focus: () => { focusCount += 1; } };
+    globalThis.document = { activeElement: fakeTrigger, querySelector: () => null };
+    try {
+        render();
+        await tick();
+        nodes.find(e => e.type === 'button' && e.props.className === 'side-settings-btn').props.onClick();
+        await tick();
+
+        const back = nodes.find(e => e.type === 'button' && e.props.className === 'side-back-btn').props;
+        assert.equal(back.autoFocus, true);
+        assert.equal(back.type, 'button');
+        assert.ok(back.tabIndex === undefined || back.tabIndex === 0, '返回按钮 Tab 可聚焦');
+
+        const navButtons = nodes.filter(e => e.type === 'button' && e.props.className?.startsWith('settings-nav-item'));
+        assert.equal(navButtons.length, 4);
+        for (const b of navButtons) assert.ok(b.props.tabIndex === undefined || b.props.tabIndex === 0, '分类按钮 Tab 可聚焦');
+        const activeBtn = navButtons.find(b => b.props.className.includes('active'));
+        assert.equal(activeBtn.props['aria-current'], 'page');
+        const nav = nodes.find(e => e.type === 'nav' && e.props['aria-label'] === '设置分类');
+        assert.ok(nav && typeof nav.props.onKeyDown === 'function');
+
+        // 方向键移动焦点并切换分类，不退出设置
+        const focused = [];
+        const mockBtns = ['general', 'entries', 'compat', 'about'].map(k => ({ dataset: { tab: k }, focus() { focused.push(k); } }));
+        const currentTarget = { querySelectorAll: () => mockBtns };
+        let pd = false;
+        nav.props.onKeyDown({ key: 'ArrowDown', currentTarget, target: mockBtns[0], preventDefault: () => { pd = true; }, stopPropagation() {} });
+        render();
+        assert.equal(pd, true);
+        assert.deepEqual(focused, ['entries']);
+        assert.equal(settingsHeading(), '上游入口');
+        assert.equal(isSuspendedMain(wsMain('settings')), false);
+
+        focused.length = 0;
+        nav.props.onKeyDown({ key: 'ArrowUp', currentTarget, target: mockBtns[0], preventDefault() {}, stopPropagation() {} });
+        render();
+        assert.deepEqual(focused, ['about'], 'ArrowUp 从首项环绕到末项');
+
+        assert.equal(focusCount, 0, '分类切换不触发返回焦点恢复');
+        layoutEsc();
+        await tick();
+        assert.equal(focusCount, 1, 'Esc 退出设置后焦点恢复到打开前触发元素');
+
+        // 再次打开并点返回，同样恢复焦点
+        nodes.find(e => e.type === 'button' && e.props.className === 'side-settings-btn').props.onClick();
+        await tick();
+        nodes.find(e => e.type === 'button' && e.props.className === 'side-back-btn').props.onClick();
+        await tick();
+        assert.equal(focusCount, 2, '返回按钮退出同样恢复焦点');
+
+        assert.equal(visibleMainCount(), 1, '返回后仅一个可见 main');
+        const css = fs.readFileSync(path.join(__dirname, 'App.css'), 'utf8');
+        for (const sel of ['side-back-btn', 'settings-nav-item', 'side-resizer']) {
+            const re = new RegExp('\\.' + sel + ':focus-visible[^{]*\\{[^}]*outline\\s*:');
+            assert.match(css, re, sel + ' 需要可见 :focus-visible 焦点框');
+        }
+    } finally {
+        resetAppHarness();
+        if (prevDoc === undefined) delete globalThis.document;
+        else globalThis.document = prevDoc;
+    }
+});
+
 test('A 偏好边界：1280拖480缩窗500锁死时按键或无效拖拽不覆盖480偏好，变宽恢复480，双击单独回400', async () => {
     resetAppHarness();
     const w = withSidebarWindow(1280);

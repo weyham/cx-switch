@@ -628,6 +628,13 @@ export interface CleanupResult {
 export type Page = "usage" | "repair" | "log";
 export type SettingsTab = "general" | "entries" | "compat" | "about";
 
+export const SETTINGS_NAV: Array<[SettingsTab, string]> = [
+  ["general", "全局与接入"],
+  ["entries", "上游入口"],
+  ["compat", "兼容自检"],
+  ["about", "关于与更新"],
+];
+
 // ---------- 上游入口编辑态 ----------
 
 export interface EntryRow {
