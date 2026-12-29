@@ -176,14 +176,22 @@ pub(super) fn run_image_slim_pipeline(
 
 pub(super) fn sanitize_batch_detail(line: &str) -> String {
     let cleaned = if let Some(rest) = line.strip_prefix("备份 ") {
+        // 跨平台提取末段：同时识别 `/` 与 `\`，不依赖宿主 Path 分隔符语义；
+        // 空段、根路径或末端分隔符一律保守返回「备份已创建」。
         if rest.contains('/') || rest.contains('\\') {
-            let name = Path::new(rest)
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .filter(|n| !n.is_empty());
+            let trimmed = rest.trim_end();
+            let name = if trimmed.is_empty() || trimmed.ends_with('/') || trimmed.ends_with('\\') {
+                None
+            } else {
+                trimmed
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            };
             match name {
-                Some(file) => format!("备份 {file}"),
-                None => "备份已创建".to_string(),
+                Some(file) if !file.ends_with(':') => format!("备份 {file}"),
+                _ => "备份已创建".to_string(),
             }
         } else {
             line.to_string()

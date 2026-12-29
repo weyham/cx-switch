@@ -471,10 +471,31 @@ fn explicit_same_provider_model_target_dispatches_to_app_server_independently_of
 
 #[test]
 fn execute_with_probe_summary_collects_counts_and_sanitized_details() {
-    assert_eq!(
-        sanitize_batch_detail(r"备份 C:\secret\path\rollout-1.bak"),
-        "备份 rollout-1.bak"
-    );
+    for (input, expected) in [
+        (r"备份 C:\secret\path\rollout-1.bak", "备份 rollout-1.bak"),
+        ("备份 /tmp/secret/path/rollout-2.bak", "备份 rollout-2.bak"),
+        (
+            r"备份 \\nas-share\team\private\rollout-3.bak",
+            "备份 rollout-3.bak",
+        ),
+        (
+            r"备份 C:\dir/sub\secret\rollout-4.bak",
+            "备份 rollout-4.bak",
+        ),
+        ("备份 /mnt/c/dir\\sub/rollout-5.bak", "备份 rollout-5.bak"),
+        ("备份 C:\\dir\\", "备份已创建"),
+        ("备份 /tmp/dir/", "备份已创建"),
+        ("备份 /", "备份已创建"),
+        ("备份 \\", "备份已创建"),
+        ("备份 rollout-plain.bak", "备份 rollout-plain.bak"),
+    ] {
+        let out = sanitize_batch_detail(input);
+        assert_eq!(out, expected, "备份路径脱敏跨平台一致性: {input}");
+        assert!(
+            !out.contains("secret") && !out.contains("private") && !out.contains("path"),
+            "脱敏结果不得残留任何目录段: {out}"
+        );
+    }
     let dir = tempfile::tempdir().unwrap();
     let codex_home = dir.path().join("codex");
     std::fs::create_dir_all(codex_home.join("sessions")).unwrap();

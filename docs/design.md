@@ -791,7 +791,9 @@ apply 三个入口都是 async，不阻塞 UI 线程。
 - **受控密钥存储**：`SecretsStore` 按 `(entryKey, keyId)` 独立加解密与落盘（Windows DPAPI、macOS/Linux 权限收敛），
   `keyId = "default"` 直接复用旧 `secrets.json` 中的 `entryKey` 存储槽位（旧单密钥零迁移），非 `default` 使用
   `entryKey::keyId` 存储键（`keyId` 仅允许 ASCII 字母、数字、`-`、`_` 且 ≤64 字符）。日志、`config.json`、导出与前端
-  只出现 `configured` 与脱敏掩码（如 `sk-...a1b2`），绝不出现明文。
+  只出现 `configured` 与脱敏掩码（如 `sk-...a1b2`），绝不出现明文。macOS/Linux 使用 `local-file:` 受控格式，
+  每次写入设置父目录 `0700` 与文件 `0600`，权限设置失败或写入后权限位复核不符即 fail closed。
+  批处理详情（含备份路径说明）同时识别 `/` 与 `\` 分隔符只保留末段文件名（空、根或末端分隔符显示「备份已创建」），再经统一脱敏输出。
 - **Key 管理 IPC（独立于 `save_config`）**：
   - `set_entry_api_key`：支持 `{ entryKey, keyId, apiKey }`（`keyId` 缺省为 `default`），同时兼容旧调用 `{ key, apiKey }`；
     立即热更新运行中代理的内存密钥表并触发一次余额刷新。

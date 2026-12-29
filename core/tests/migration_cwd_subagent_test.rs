@@ -373,7 +373,23 @@ fn cwd_enqueue_gate_only_missing_cwd_and_history_reprojection_does_not_write_fil
     let item = &ar.queue.items[0];
     assert_eq!(item.thread_id, missing_tid);
     assert!(item.kinds.cwd && !item.kinds.model && !item.kinds.migration);
-    assert_eq!(item.target_cwd.as_deref(), Some(new_dir.to_str().unwrap()));
+    let stored_target = std::path::PathBuf::from(
+        item.target_cwd
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .expect("入队后必须记录非空目标 cwd"),
+    );
+    assert!(
+        stored_target.is_absolute() && stored_target.is_dir(),
+        "存储的目标 cwd 必须是存在的本机绝对目录"
+    );
+    assert_eq!(
+        stored_target
+            .canonicalize()
+            .expect("存储的目标 cwd 必须可规范化"),
+        new_dir.canonicalize().expect("new_dir 必须可规范化"),
+        "长路径与 8.3 短路径应解析为同一目标目录"
+    );
     assert!(!item.requires_validation);
     assert_eq!(
         item.project.as_deref(),

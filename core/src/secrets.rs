@@ -379,7 +379,9 @@ impl SecretsStore {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("设置密钥库目录权限失败：{e}"))?;
+            ensure_mode(parent, 0o700, "密钥库目录")?;
         }
 
         let payload = SecretsFile {
@@ -415,6 +417,7 @@ impl SecretsStore {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
                 .map_err(|e| format!("设置密钥文件权限失败 {}: {e}", tmp.display()))?;
+            ensure_mode(&tmp, 0o600, "密钥文件")?;
         }
         if let Err(e) = std::fs::rename(&tmp, &self.path) {
             let _ = std::fs::remove_file(&tmp);
@@ -422,6 +425,23 @@ impl SecretsStore {
         }
         Ok(())
     }
+}
+
+/// Unix 上设置权限后复核实际权限位：未收敛到目标 mode 时 fail closed。
+#[cfg(unix)]
+fn ensure_mode(path: &Path, expected: u32, label: &str) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path)
+        .map_err(|e| format!("读取{label}权限失败：{e}"))?
+        .permissions()
+        .mode()
+        & 0o777;
+    if mode != expected {
+        return Err(format!(
+            "{label}权限未收敛（期望 {expected:o}，实际 {mode:o}）"
+        ));
+    }
+    Ok(())
 }
 
 /// 按当前平台保护明文密钥。
@@ -572,9 +592,9 @@ mod tests {
         assert!(st.configured);
         assert_eq!(st.mask.as_deref(), Some("sk-...a1b2"));
 
-        let disk = std::fs::read_to_string(&path).unwrap();
         #[cfg(windows)]
         {
+            let disk = std::fs::read_to_string(&path).unwrap();
             assert!(!disk.contains(secret), "Windows 落盘文件不得含明文");
             assert!(disk.contains(DPAPI_PREFIX));
         }
@@ -613,6 +633,36 @@ mod tests {
         let mut tampered = cipher.clone();
         tampered[0] ^= 0xFF;
         assert!(dpapi_unprotect(&tampered, DPAPI_ENTROPY).is_err());
+    }
+
+    #[cfg(unix)]
+    fn assert_unix_permissions_converged(path: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let file_mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "Unix 密钥文件权限必须为 0600");
+        let dir_mode = std::fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "Unix 密钥库父目录权限必须为 0700");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_ensure_mode_verifies_actual_permission_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_util::TempWorkDir::new("secrets-ensure-mode");
+        std::fs::create_dir_all(&*dir).unwrap();
+        let path = dir.join("perm-check.json");
+        std::fs::write(&path, b"{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            ensure_mode(&path, 0o600, "测试文件").is_err(),
+            "0644 文件不得通过 0600 权限收敛校验"
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(ensure_mode(&path, 0o600, "测试文件").is_ok());
     }
 
     #[cfg(unix)]
@@ -669,13 +719,42 @@ mod tests {
         assert!(st2.configured);
         assert_eq!(st2.mask.as_deref(), Some("sk-...2222"));
 
-        // 落盘文件无明文；磁盘存储键 default 仍叫 "kimi"，非 default 为 "kimi::key2"。
+        // 磁盘存储键 default 仍叫 "kimi"，非 default 为 "kimi::key2"；格式与权限按平台安全模型分别断言。
         let disk = std::fs::read_to_string(&path).unwrap();
-        assert!(!disk.contains(s_default) && !disk.contains(s_two));
         let v: serde_json::Value = serde_json::from_str(&disk).unwrap();
         assert!(v["keys"].get("kimi").is_some());
         assert!(v["keys"].get("kimi::key2").is_some());
         assert!(v["keys"].get("kimi::default").is_none());
+        // 掩码映射在所有平台都不含完整明文。
+        assert!(!v["masks"].to_string().contains(s_default));
+        assert!(!v["masks"].to_string().contains(s_two));
+
+        #[cfg(windows)]
+        {
+            assert!(
+                !disk.contains(s_default) && !disk.contains(s_two),
+                "Windows 落盘文件不得含明文"
+            );
+            for key_name in ["kimi", "kimi::key2"] {
+                let stored = v["keys"][key_name].as_str().expect("密钥条目为字符串");
+                let hex_part = stored
+                    .strip_prefix(DPAPI_PREFIX)
+                    .expect("Windows 条目必须为 dpapi: 格式");
+                assert!(!hex_part.is_empty() && hex::decode(hex_part).is_ok());
+            }
+        }
+        #[cfg(unix)]
+        {
+            assert_eq!(storage_backend_name(), "file-0600");
+            for key_name in ["kimi", "kimi::key2"] {
+                let stored = v["keys"][key_name].as_str().expect("密钥条目为字符串");
+                assert!(
+                    stored.starts_with(LOCAL_FILE_PREFIX),
+                    "Unix 条目须为 local-file: 受控文件格式"
+                );
+            }
+            assert_unix_permissions_converged(&path);
+        }
 
         // 重新加载后加解密与池映射正确；Debug 与状态序列化不含明文。
         let reloaded = SecretsStore::load(&path).unwrap();
@@ -698,12 +777,23 @@ mod tests {
             Some(s_default)
         );
         assert_eq!(defaults_only.len(), 1);
-        assert!(!format!("{reloaded:?}").contains(s_two));
+        let dbg = format!("{reloaded:?}");
         assert!(
-            !serde_json::to_string(&reloaded.status_for_key("kimi", "key2"))
-                .unwrap()
-                .contains(s_two)
+            !dbg.contains(s_default) && !dbg.contains(s_two),
+            "Debug 不得含明文"
         );
+        for (kid, mask) in [("default", "sk-...1111"), ("key2", "sk-...2222")] {
+            let st = reloaded.status_for_key("kimi", kid);
+            assert_eq!(st.mask.as_deref(), Some(mask));
+            let st_json = serde_json::to_string(&st).unwrap();
+            assert!(!st_json.contains(s_default) && !st_json.contains(s_two));
+            let st_val: serde_json::Value = serde_json::from_str(&st_json).unwrap();
+            assert_eq!(
+                st_val.as_object().map(|o| o.len()),
+                Some(3),
+                "状态序列化仅含 configured/mask/storage 三字段"
+            );
+        }
 
         let mut reloaded = reloaded;
         reloaded.clear_for_key("kimi", "key2").unwrap();
@@ -717,6 +807,30 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some(s_default)
+        );
+        // 删除一槽重写后复验：被删槽明文从落盘文件消失；Unix 权限仍 0700/0600；重载往返一致。
+        let disk_after_clear = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !disk_after_clear.contains(s_two),
+            "已清除槽位的明文不得残留在密钥库文件中"
+        );
+        #[cfg(windows)]
+        assert!(!disk_after_clear.contains(s_default));
+        #[cfg(unix)]
+        assert_unix_permissions_converged(&path);
+        let reloaded_after_clear = SecretsStore::load(&path).unwrap();
+        assert_eq!(
+            reloaded_after_clear
+                .get_plaintext_for_key("kimi", "default")
+                .unwrap()
+                .as_deref(),
+            Some(s_default)
+        );
+        assert_eq!(
+            reloaded_after_clear
+                .get_plaintext_for_key("kimi", "key2")
+                .unwrap(),
+            None
         );
         assert!(reloaded.set_for_key("kimi", "bad/id", "x").is_err());
         assert_eq!(
