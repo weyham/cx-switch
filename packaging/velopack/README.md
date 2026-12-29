@@ -1,6 +1,6 @@
 # Velopack 安装 splash
 
-Velopack 安装器没有向导，只在安装过程中显示一张 splash。本目录存放 Halcyon 的
+Velopack 安装器没有向导，只在安装过程中显示一张 splash。本目录存放 Codex Switch 的
 splash 素材与生成脚本。
 
 ## 最终产物
@@ -8,10 +8,9 @@ splash 素材与生成脚本。
 `splash.png`（1760×990、RGB、不透明）= **程序化图标版**：
 
 - 底：深青到近黑的竖向渐变 + 标记后方一层极淡的径向青色辉光；
-- 图标：`src-tauri/icons/halcyon-app.png`（真实品牌图标；其 chevron 是透明镂空，
-  会自动取底色，因此深浅底都成立）；
+- 图标：`src-tauri/icons/cx-switch-app.png`（六瓣三色编织结，透明外底，适配深浅背景）；
 - 文字（全部由 `make-splash.py` 用 Pillow 绘制，不经过 AI）：
-  - 产品名 `Halcyon`：粗体，淡米色 `#F5EEDC`，108px + 8px 字距；
+  - 产品名 `Codex Switch`：粗体，淡米色 `#F5EEDC`，108px + 8px 字距；
   - slogan `任务不掉线，Codex好伴侣`：常规体，冷灰青 `#96B5B7`，44px，一行居中；
 - 版式：图标居中偏上，产品名 + slogan 纵向居中于画面下半部，四周留白充足。
 

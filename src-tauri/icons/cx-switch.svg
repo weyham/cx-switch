@@ -1,39 +1,19 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" fill="none">
-  <defs>
-    <linearGradient id="bgGrad" x1="512" y1="52" x2="512" y2="972" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#1B1E26" />
-      <stop offset="100%" stop-color="#121418" />
-    </linearGradient>
-    <linearGradient id="accentGrad" x1="416" y1="512" x2="788" y2="512" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#60A5FA" />
-      <stop offset="100%" stop-color="#22D3EE" />
-    </linearGradient>
-    <filter id="cyanGlow" x="590" y="366" width="292" height="292" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
-      <feGaussianBlur stdDeviation="24" result="blur" />
-      <feColorMatrix in="blur" type="matrix" values="0 0 0 0 0.133  0 0 0 0 0.827  0 0 0 0 0.933  0 0 0 0.45 0" result="coloredBlur" />
-      <feMerge>
-        <feMergeNode in="coloredBlur" />
-        <feMergeNode in="SourceGraphic" />
-      </feMerge>
-    </filter>
-  </defs>
-
-  <!-- Obsidian squircle base with transparent exterior -->
-  <rect x="52" y="52" width="920" height="920" rx="216" fill="url(#bgGrad)" />
-  <rect x="57" y="57" width="910" height="910" rx="211" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="10" />
-
-  <!-- Secondary branches (top and bottom) -->
-  <path d="M 416 512 C 516 512, 520 312, 624 312 L 710 312" stroke="#525866" stroke-width="44" stroke-linecap="round" stroke-linejoin="round" />
-  <path d="M 416 512 C 516 512, 520 712, 624 712 L 710 712" stroke="#525866" stroke-width="44" stroke-linecap="round" stroke-linejoin="round" />
-  <circle cx="736" cy="312" r="50" fill="#525866" />
-  <circle cx="736" cy="712" r="50" fill="#525866" />
-
-  <!-- Primary center branch with blue-to-cyan gradient and subtle glow -->
-  <g filter="url(#cyanGlow)">
-    <path d="M 416 512 L 710 512" stroke="url(#accentGrad)" stroke-width="48" stroke-linecap="round" />
-    <circle cx="736" cy="512" r="52" fill="#22D3EE" />
+  <!-- Pure transparent six-petal interlocking rosette (Sky Blue / Amber / Coral Orange) -->
+  <g stroke-width="76.74" stroke-linejoin="round" fill="none">
+    <path d="M 441.99 390.74 L 584.91 390.74 A 138.14 138.14 0 1 0 453.53 209.92" stroke="#38BDF8" stroke-linecap="butt" />
+    <circle cx="441.99" cy="390.74" r="38.37" fill="#38BDF8" />
+    <path d="M 441.99 390.74 L 584.91 390.74 A 138.14 138.14 0 1 0 453.53 209.92" stroke="#38BDF8" stroke-linecap="butt" transform="rotate(60 512 512)" />
+    <circle cx="441.99" cy="390.74" r="38.37" fill="#38BDF8" transform="rotate(60 512 512)" />
+    <path d="M 441.99 390.74 L 584.91 390.74 A 138.14 138.14 0 1 0 453.53 209.92" stroke="#FBBF24" stroke-linecap="butt" transform="rotate(120 512 512)" />
+    <circle cx="441.99" cy="390.74" r="38.37" fill="#FBBF24" transform="rotate(120 512 512)" />
+    <path d="M 441.99 390.74 L 584.91 390.74 A 138.14 138.14 0 1 0 453.53 209.92" stroke="#FBBF24" stroke-linecap="butt" transform="rotate(180 512 512)" />
+    <circle cx="441.99" cy="390.74" r="38.37" fill="#FBBF24" transform="rotate(180 512 512)" />
+    <path d="M 441.99 390.74 L 584.91 390.74 A 138.14 138.14 0 1 0 453.53 209.92" stroke="#EB8246" stroke-linecap="butt" transform="rotate(240 512 512)" />
+    <circle cx="441.99" cy="390.74" r="38.37" fill="#EB8246" transform="rotate(240 512 512)" />
+    <path d="M 441.99 390.74 L 584.91 390.74 A 138.14 138.14 0 1 0 453.53 209.92" stroke="#EB8246" stroke-linecap="butt" transform="rotate(300 512 512)" />
+    <circle cx="441.99" cy="390.74" r="38.37" fill="#EB8246" transform="rotate(300 512 512)" />
+    <path d="M 441.99 390.74 L 584.91 390.74 A 138.14 138.14 0 0 0 704.99 320.89" stroke="#38BDF8" stroke-linecap="butt" />
+    <circle cx="441.99" cy="390.74" r="38.37" fill="#38BDF8" />
   </g>
-
-  <!-- Left bold white chevron terminal prompt '>' -->
-  <path d="M 244 378 L 368 512 L 244 646" stroke="#F8FAFC" stroke-width="64" stroke-linecap="round" stroke-linejoin="round" />
 </svg>
