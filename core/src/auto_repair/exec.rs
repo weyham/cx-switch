@@ -880,7 +880,7 @@ impl AutoRepair {
                         }
                         ModelRepairStep::RetryLater => {
                             self.queue.items[i].retry_after_ms = now_ms() + 30_000;
-                            self.prune_and_save();
+                            self.save_pending_snapshot();
                             continue;
                         }
                         ModelRepairStep::Abort => {
@@ -1172,7 +1172,7 @@ impl AutoRepair {
                             }
                             ModelRepairStep::RetryLater => {
                                 self.queue.items[i].retry_after_ms = now_ms() + 30_000;
-                                self.prune_and_save();
+                                self.save_pending_snapshot();
                                 continue;
                             }
                             ModelRepairStep::Abort => {

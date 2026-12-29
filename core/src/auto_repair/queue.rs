@@ -1244,4 +1244,11 @@ impl AutoRepair {
         prune_image_selections(&mut self.queue);
         self.save();
     }
+
+    /// 仅将过滤后的待执行队列克隆快照落盘：绝不修改当前内存队列的 Vec 长度或索引，
+    /// 供按索引迭代的循环内 `RetryLater` 分支安全持久化重试状态。
+    pub(super) fn save_pending_snapshot(&self) {
+        let mut snapshot = self.clone();
+        snapshot.prune_and_save();
+    }
 }

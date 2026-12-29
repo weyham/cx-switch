@@ -3979,3 +3979,246 @@ fn p1i_subset_merge_ambiguity_conservatively_keeps_live_items() {
         Some(["img-keep".to_string()].as_slice())
     );
 }
+fn p1r_compile_selective_writer_mock(build_dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(build_dir).unwrap();
+    let src = r##"
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+fn str_field(line: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\":\"");
+    let start = line.find(&pat)? + pat.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+fn num_field(line: &str, key: &str) -> Option<u64> {
+    let pat = format!("\"{key}\":");
+    let start = line.find(&pat)? + pat.len();
+    let digits: String = line[start..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+fn main() {
+    let home = PathBuf::from(std::env::var("CODEX_HOME").unwrap_or_default());
+    let stdin = io::stdin();
+    let mut out = io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() { continue; }
+        let id = num_field(&line, "id").unwrap_or(1);
+        if line.contains("\"initialize\"") {
+            let _ = writeln!(out, "{{\"id\":{id},\"result\":{{\"userAgent\":\"mock\"}}}}");
+        } else if line.contains("\"thread/resume\"") {
+            let tid = str_field(&line, "threadId").unwrap_or_default();
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(home.join("mock-resumes.txt")) {
+                let _ = writeln!(f, "resume:{tid}");
+            }
+            let busy = fs::read_to_string(home.join("mock-busy-tid.txt")).unwrap_or_default().trim().to_string();
+            if tid == busy {
+                let _ = writeln!(out, "{{\"id\":{id},\"error\":{{\"code\":-32000,\"message\":\"thread already has an active writer\"}}}}");
+            } else if str_field(&line, "cwd").is_some() {
+                let _ = writeln!(out, "{{\"id\":{id},\"error\":{{\"code\":-32000,\"message\":\"mock cwd use fast fallback\"}}}}");
+            } else {
+                let model = str_field(&line, "model").unwrap_or_else(|| "gpt-5".to_string());
+                let prov = str_field(&line, "modelProvider").unwrap_or_else(|| "openai".to_string());
+                let _ = writeln!(out, "{{\"id\":{id},\"result\":{{\"thread\":{{\"id\":\"{tid}\"}},\"model\":\"{model}\",\"modelProvider\":\"{prov}\"}}}}");
+            }
+        } else if line.contains("\"id\"") {
+            let _ = writeln!(out, "{{\"id\":{id},\"result\":{{}}}}");
+        } else { continue; }
+        let _ = out.flush();
+    }
+}
+"##;
+    let src_path = build_dir.join("mock_selective_busy.rs");
+    std::fs::write(&src_path, src).unwrap();
+    let exe_path = build_dir.join(format!(
+        "mock-selective-busy{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let out = std::process::Command::new(rustc)
+        .args(["--edition=2021"])
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&exe_path)
+        .output()
+        .expect("编译 selective writer mock 失败");
+    assert!(
+        out.status.success(),
+        "rustc failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    exe_path
+}
+
+fn p1r_assert_retry_later_merge_disk_consistent(
+    f: &ModelProviderFixture,
+    live: &mut AutoRepair,
+    original_items: &[QueueItem],
+    worker_queue: &AutoRepairQueue,
+    t2: &str,
+) {
+    live.merge_batch_result(original_items, worker_queue);
+    live.save();
+    let reloaded = AutoRepair::load(&f.data_dir);
+    assert_eq!(
+        reloaded.queue.items.len(),
+        1,
+        "Done 项移除后应只剩 RetryLater 项: {:?}",
+        reloaded.queue.items
+    );
+    let rem = &reloaded.queue.items[0];
+    assert_eq!(rem.thread_id, t2);
+    assert_eq!(rem.status, QueueStatus::Pending);
+    assert!(rem.retry_after_ms > 0, "重试项须保留 retry_after_ms");
+    assert_eq!(reloaded.queue.items, live.queue.items);
+    let file_text = std::fs::read_to_string(f.data_dir.join("auto-repair-queue.json")).unwrap();
+    let file_json: serde_json::Value = serde_json::from_str(&file_text).unwrap();
+    assert_eq!(
+        file_json["items"],
+        serde_json::to_value(&reloaded.queue.items).unwrap(),
+        "落盘队列文件 items 必须与重新加载后的内存队列一致"
+    );
+}
+
+#[test]
+fn p1r_model_retry_later_after_done_does_not_oob_or_skip_third() {
+    let _serial = crate::MIGRATION_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let f = setup_model_provider_fixture("openai", "gpt-5", &["gpt-5"], "openai", "gpt-old");
+    let t2 = add_s5_model_task(&f.home, &f.work, "openai", "gpt-old");
+    let t3 = add_s5_model_task(&f.home, &f.work, "openai", "gpt-old");
+    std::fs::write(f.home.join("mock-busy-tid.txt"), t2.as_bytes()).unwrap();
+    let mock_exe = p1r_compile_selective_writer_mock(&f.home.join("mock-selective"));
+
+    let mut ar = AutoRepair::load(&f.data_dir);
+    ar.queue.target_provider = "openai".to_string();
+    ar.queue.target_model = "gpt-5".to_string();
+    queue_model_item(&mut ar, &f.tid, None);
+    queue_model_item(&mut ar, &t2, None);
+    queue_model_item(&mut ar, &t3, None);
+    ar.save();
+
+    let mut worker = AutoRepair::load(&f.data_dir);
+    let original_items = worker.queue.items.clone();
+    let mut live = worker.clone();
+    let summary1 = {
+        let mut cb = |_: usize, _: usize, tid: &str, _: RepairOutcome, _: u64| {
+            live.remove_batch_item(&original_items, tid);
+        };
+        worker.execute_with_probe_summary(Some(&mock_exe), &f.work, &f.home, &mut cb, |_| false)
+    };
+    assert_eq!(
+        summary1.remaining, 1,
+        "仅 RetryLater 第 2 项剩余 1 个 Pending（第 3 项已继续处理）: {summary1:?}"
+    );
+    assert_eq!(summary1.failed, 0, "不得有失败项: {summary1:?}");
+    assert_eq!(
+        summary1.done, 2,
+        "第 1 项与第 3 项都应完成 Done: {summary1:?}"
+    );
+    assert!(summary1.items.iter().all(|e| e.thread_id != t2));
+    assert!(summary1
+        .items
+        .iter()
+        .any(|e| e.thread_id == f.tid && e.outcome == RepairOutcome::Done));
+    assert!(summary1
+        .items
+        .iter()
+        .any(|e| e.thread_id == t3 && e.outcome == RepairOutcome::Done));
+    // mock app-server 不直接写 DB；通过 mock 收到的真实 resume 顺序证明 t1→t2→t3 均被处理（t2 busy 后未跳过 t3）。
+    let resumes = std::fs::read_to_string(f.home.join("mock-resumes.txt")).unwrap();
+    assert_eq!(
+        resumes.lines().collect::<Vec<_>>(),
+        vec![
+            format!("resume:{}", f.tid),
+            format!("resume:{t2}"),
+            format!("resume:{t3}")
+        ],
+        "mock 应按序收到 t1、t2、t3 的 thread/resume（t2 RetryLater 后 t3 继续）"
+    );
+    assert_eq!(
+        fixture_db_model_for_tid(&f, &t2),
+        ("openai".to_string(), "gpt-old".to_string())
+    );
+    p1r_assert_retry_later_merge_disk_consistent(
+        &f,
+        &mut live,
+        &original_items,
+        &worker.queue,
+        &t2,
+    );
+}
+
+#[test]
+fn p1r_cwd_retry_later_after_done_does_not_oob_or_skip_third() {
+    let _serial = crate::MIGRATION_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let f = setup_model_provider_fixture("openai", "gpt-5", &["gpt-5"], "openai", "gpt-old");
+    let t2 = add_s5_model_task(&f.home, &f.work, "openai", "gpt-old");
+    let t3 = add_s5_model_task(&f.home, &f.work, "openai", "gpt-old");
+    std::fs::write(f.home.join("mock-busy-tid.txt"), t2.as_bytes()).unwrap();
+    let mock_exe = p1r_compile_selective_writer_mock(&f.home.join("mock-selective-cwd"));
+
+    let target_cwd = f.home.join("cwd-repaired-target");
+    std::fs::create_dir_all(&target_cwd).unwrap();
+    let target_str = target_cwd.to_string_lossy().to_string();
+    let mk_cwd_item = |tid: &str| QueueItem {
+        thread_id: tid.to_string(),
+        title: None,
+        project: None,
+        status: QueueStatus::Pending,
+        migration_from: None,
+        target_provider: None,
+        target_model: None,
+        target_cwd: Some(target_str.clone()),
+        requires_validation: false,
+        automatic: false,
+        retry_after_ms: 0,
+        kinds: RepairKinds {
+            model: false,
+            migration: false,
+            cwd: true,
+            roots: false,
+            lineage: false,
+            images: false,
+        },
+    };
+    let mut ar = AutoRepair::load(&f.data_dir);
+    ar.queue.items = vec![mk_cwd_item(&f.tid), mk_cwd_item(&t2), mk_cwd_item(&t3)];
+    ar.save();
+
+    let mut worker = AutoRepair::load(&f.data_dir);
+    let original_items = worker.queue.items.clone();
+    let mut live = worker.clone();
+    let summary1 = {
+        let mut cb = |_: usize, _: usize, tid: &str, _: RepairOutcome, _: u64| {
+            live.remove_batch_item(&original_items, tid);
+        };
+        worker.execute_with_probe_summary(Some(&mock_exe), &f.work, &f.home, &mut cb, |_| false)
+    };
+    assert_eq!(
+        summary1.remaining, 1,
+        "cwd 仅 RetryLater 第 2 项剩余 1 个 Pending（第 3 项已继续处理）: {summary1:?}"
+    );
+    assert_eq!(summary1.failed, 0, "cwd 不得有失败项: {summary1:?}");
+    assert_eq!(
+        summary1.done, 2,
+        "cwd 第 1 项与第 3 项都应完成 Done: {summary1:?}"
+    );
+    assert!(summary1.items.iter().all(|e| e.thread_id != t2));
+    assert_eq!(
+        fixture_db_model_for_tid(&f, &t3),
+        ("openai".to_string(), "gpt-old".to_string())
+    );
+    p1r_assert_retry_later_merge_disk_consistent(
+        &f,
+        &mut live,
+        &original_items,
+        &worker.queue,
+        &t2,
+    );
+}
