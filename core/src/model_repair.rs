@@ -28,25 +28,7 @@ pub fn is_guardian_review_payload(payload: &Value) -> bool {
 }
 
 use crate::rewrite::ModelInfo;
-
-/// 一个 thread 的模型与提供商只读判定结果（供统一扫描汇总）。
-#[derive(Debug, Clone)]
-pub(crate) struct TaskModelReport {
-    pub thread_id: String,
-    /// 任务名（状态库标题 → 侧边栏标题 → 首条用户消息）。
-    pub title: Option<String>,
-    /// 项目名（状态库项目名回退链）。
-    pub project: Option<String>,
-    /// 任务 provider 未登记（不存在）或配置不可用（失效）时的 provider 标识。
-    pub provider_mismatch: Option<String>,
-    /// 模型在任务 provider 下不可用或前缀不兼容（模型失效）。
-    pub model_mismatch: Option<String>,
-    /// `"missing"`（提供商不存在）/ `"unavailable"`（提供商失效）；合法时为 `None`。
-    pub provider_issue_kind: Option<String>,
-    pub can_migrate: bool,
-    /// 是否属于已归档任务（只读诊断，禁止自动修复或迁移）。
-    pub archived: bool,
-}
+use crate::unified_scan::UnifiedTask;
 
 /// 单个已扫描文件的最小信息。
 #[derive(Debug, Clone)]
@@ -65,7 +47,6 @@ struct ScannedFile {
 struct ScannedThread {
     guardian: bool,
     in_archived_dir: bool,
-    project: Option<String>,
     first_user_message: Option<String>,
     files: Vec<ScannedFile>,
 }
@@ -941,13 +922,14 @@ fn active_shard<'a>(files: &'a [ScannedFile], preferred: Option<&Path>) -> Optio
     files.iter().max_by_key(|f| (f.modified, &f.path))
 }
 
+/// 只读扫描模型与提供商问题任务（供统一扫描汇总；项目归属由统一扫描从 task_center 补齐）。
 /// 支持可选纳入 `archived_sessions`（归档任务仅只读诊断，`can_migrate` 恒为 `false`）。
-pub(crate) fn scan_for_threads_with_options(
+pub(crate) fn scan_model_provider_tasks(
     sessions_root: &Path,
     info: &ModelInfo,
     selected: Option<&HashSet<String>>,
     include_archived: bool,
-) -> Vec<TaskModelReport> {
+) -> Vec<UnifiedTask> {
     if selected.is_some_and(HashSet::is_empty) {
         return Vec::new();
     }
@@ -985,7 +967,6 @@ pub(crate) fn scan_for_threads_with_options(
                     }
                 }
                 let mut thread_id = String::new();
-                let mut project: Option<String> = None;
                 let mut first_user_message: Option<String> = None;
                 let mut authority = RolloutAuthority::default();
                 let mut last_turn_context_model: Option<String> = None;
@@ -1007,16 +988,6 @@ pub(crate) fn scan_for_threads_with_options(
                     authority.observe(&record, payload);
                     if record.get("type").and_then(Value::as_str) == Some("session_meta") {
                         guardian |= is_guardian_review_payload(payload);
-                    }
-                    // 项目名：session_meta.cwd 的目录名（turn_context.cwd 兜底，
-                    // 两者指向同一工作目录）。
-                    if project.is_none() {
-                        if let Some(cwd) = payload.pointer("/cwd").and_then(Value::as_str) {
-                            // 必须用共享的跨平台解析：cwd 是写入端平台的写法，
-                            // 宿主 Path::file_name() 在 macOS 上会把整条
-                            // `F:\\Projects\\X` 当成一个文件名（跨平台写入端的真实形态）。
-                            project = crate::unified_scan::project_name_from_cwd(cwd);
-                        }
                     }
                     // 标题回退链第二档：首条用户消息前 40 字。
                     if first_user_message.is_none()
@@ -1047,9 +1018,6 @@ pub(crate) fn scan_for_threads_with_options(
                     let entry = thread_map.entry(thread_id).or_default();
                     entry.guardian |= guardian;
                     entry.in_archived_dir |= in_archived;
-                    if entry.project.is_none() {
-                        entry.project = project;
-                    }
                     if entry.first_user_message.is_none() {
                         entry.first_user_message = first_user_message;
                     }
@@ -1065,7 +1033,6 @@ pub(crate) fn scan_for_threads_with_options(
     }
 
     // 标题回退：状态库（name → title）→ global-state 侧边栏描述 → 首条用户消息。
-    // 项目名仅取状态库 projects 连表，不从 cwd 推断归属。全部只读、全容错。
     let sidebar_titles = load_sidebar_titles(sessions_root);
     let registry = load_provider_registry_status(
         sessions_codex_home(sessions_root),
@@ -1133,28 +1100,21 @@ pub(crate) fn scan_for_threads_with_options(
                         })
                 });
 
-            // 标题回退链：侧边栏标题 → 首条用户消息；都没有则留 None，
-            // 由前端回退到短 thread id。
             let title = state_db
                 .titles
                 .get(&thread_id)
                 .cloned()
                 .or_else(|| sidebar_titles.get(&thread_id).cloned())
                 .or(scanned.first_user_message);
-            let project = state_db
-                .projects
-                .get(&thread_id)
-                .cloned()
-                .or(scanned.project);
-            Some(TaskModelReport {
+            Some(UnifiedTask {
                 thread_id,
                 title,
-                project,
                 provider_mismatch: issue.provider_mismatch,
                 model_mismatch: issue.model_mismatch,
                 provider_issue_kind: issue.provider_issue_kind,
                 can_migrate,
                 archived,
+                ..Default::default()
             })
         })
         .collect()

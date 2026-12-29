@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::model_repair::{
-    is_guardian_review_payload, load_display_index, scan_for_threads_with_options,
+    is_guardian_review_payload, load_display_index, scan_model_provider_tasks,
     GUARDIAN_REVIEW_SOURCE,
 };
 use crate::repair::{
@@ -23,7 +23,7 @@ use crate::repair::{
 use crate::rewrite::ModelInfo;
 use crate::roots_repair::{scan_stale_roots, StaleRoot};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnifiedTask {
     pub thread_id: String,
@@ -83,18 +83,15 @@ impl UnifiedTask {
     }
 }
 
-#[derive(Default)]
-struct Entry {
-    title: Option<String>,
-    project: Option<String>,
-    model_mismatch: Option<String>,
-    provider_mismatch: Option<String>,
-    provider_issue_kind: Option<String>,
-    can_migrate: bool,
-    archived: bool,
-    stale_roots: Vec<StaleRoot>,
-    lineage_breaks: Vec<LineageBreak>,
-    oversized_images: usize,
+fn entry_mut<'a>(
+    map: &'a mut HashMap<String, UnifiedTask>,
+    thread_id: &str,
+) -> &'a mut UnifiedTask {
+    map.entry(thread_id.to_string())
+        .or_insert_with(|| UnifiedTask {
+            thread_id: thread_id.to_string(),
+            ..Default::default()
+        })
 }
 
 /// cwd → 项目名（最后一段目录名）。
@@ -115,8 +112,8 @@ pub fn project_name_from_cwd(cwd: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// 从 rollout 第一行 session_meta 提取 thread id 与项目名（cwd 目录名；支持 `.jsonl` 与 `.jsonl.zst`）。
-fn extract_thread_meta(path: &Path) -> Option<(String, Option<String>, bool)> {
+/// 从 rollout 第一行 session_meta 提取 thread id 与 Guardian 标记（支持 `.jsonl` 与 `.jsonl.zst`）。
+fn extract_thread_meta(path: &Path) -> Option<(String, bool)> {
     let line = read_shard_first_line(path).ok()?;
     let record: Value = serde_json::from_str(&line).ok()?;
     let payload = record.get("payload")?;
@@ -125,11 +122,7 @@ fn extract_thread_meta(path: &Path) -> Option<(String, Option<String>, bool)> {
         .or_else(|| payload.get("session_id"))
         .and_then(Value::as_str)
         .map(str::to_string)?;
-    let project = payload
-        .get("cwd")
-        .and_then(Value::as_str)
-        .and_then(project_name_from_cwd);
-    Some((thread_id, project, is_guardian_review_payload(payload)))
+    Some((thread_id, is_guardian_review_payload(payload)))
 }
 
 /// 全量统一扫描（可选纳入 `archived_sessions` 只读诊断）。
@@ -159,19 +152,13 @@ pub fn scan_selected_with_options(
     include_archived: bool,
 ) -> Vec<UnifiedTask> {
     let display = load_display_index(sessions_root);
-    let mut map: HashMap<String, Entry> = HashMap::new();
+    let mut map: HashMap<String, UnifiedTask> = HashMap::new();
     let mut guardian_threads = HashSet::new();
 
     // 1) 提供商与模型状态统一来自 model_repair 按任务 provider 的只读判定，不再对照全局默认 provider。
-    for task in scan_for_threads_with_options(sessions_root, info, selected, include_archived) {
-        let entry = map.entry(task.thread_id.clone()).or_default();
-        entry.model_mismatch = task.model_mismatch;
-        entry.provider_mismatch = task.provider_mismatch;
-        entry.provider_issue_kind = task.provider_issue_kind;
-        entry.can_migrate = task.can_migrate && !task.archived;
-        entry.archived |= task.archived;
-        entry.title = entry.title.take().or(task.title);
-        entry.project = entry.project.take().or(task.project);
+    for mut task in scan_model_provider_tasks(sessions_root, info, selected, include_archived) {
+        task.can_migrate = task.can_migrate && !task.archived;
+        map.insert(task.thread_id.clone(), task);
     }
 
     // 2) 遍历全部 rollout 分片，收集图片与血缘校验素材：
@@ -203,7 +190,7 @@ pub fn scan_selected_with_options(
             let meta = extract_thread_meta(&p);
             if let Some(ref_id) = shard_ref_id(&p) {
                 if let Ok(size) = shard_uncompressed_len(&p) {
-                    if let Some((ref owner, _, _)) = meta {
+                    if let Some((ref owner, _)) = meta {
                         shard_sizes_by_owner
                             .entry((owner.clone(), ref_id.clone()))
                             .or_insert(size);
@@ -211,7 +198,7 @@ pub fn scan_selected_with_options(
                     shard_sizes.entry(ref_id).or_insert(size);
                 }
             }
-            let Some((thread_id, project, guardian)) = meta else {
+            let Some((thread_id, guardian)) = meta else {
                 continue;
             };
             if selected.is_some_and(|ids| !ids.contains(&thread_id)) {
@@ -221,7 +208,7 @@ pub fn scan_selected_with_options(
                 guardian_threads.insert(thread_id.clone());
             }
             if in_archived {
-                map.entry(thread_id.clone()).or_default().archived = true;
+                entry_mut(&mut map, &thread_id).archived = true;
             }
             if let Some((base_ref, _ord, off)) = read_history_base(&p) {
                 links.push((
@@ -243,11 +230,7 @@ pub fn scan_selected_with_options(
             if image_outputs == 0 {
                 continue;
             }
-            let entry = map.entry(thread_id).or_default();
-            if entry.project.is_none() {
-                entry.project = project;
-            }
-            entry.oversized_images += image_outputs;
+            entry_mut(&mut map, &thread_id).oversized_images += image_outputs;
         }
     }
 
@@ -258,8 +241,7 @@ pub fn scan_selected_with_options(
             .or_else(|| shard_sizes.get(&parent_ref))
             .copied();
         if is_repairable_lineage_break(child_compressed, offset, parent_size) {
-            map.entry(thread_id)
-                .or_default()
+            entry_mut(&mut map, &thread_id)
                 .lineage_breaks
                 .push(LineageBreak {
                     shard: shard_name,
@@ -271,38 +253,22 @@ pub fn scan_selected_with_options(
 
     // 3) 目录失效（全局状态 writable roots）
     for report in scan_stale_roots(codex_home) {
-        let entry = map.entry(report.thread_id).or_default();
-        entry.stale_roots = report.stale;
+        entry_mut(&mut map, &report.thread_id).stale_roots = report.stale;
     }
 
-    struct ProjectMeta {
-        project: Option<String>,
-        project_source: Option<String>,
-        parent_thread_id: Option<String>,
-        cwd_exists: Option<bool>,
-    }
-    let center_lookup: HashMap<String, ProjectMeta> = crate::task_center::list_tasks(
-        codex_home,
-        Some(info),
-        &crate::task_center::TaskFilter {
-            include_archived: true,
-            include_guardian_review: true,
-            ..Default::default()
-        },
-    )
-    .into_iter()
-    .map(|t| {
-        (
-            t.thread_id,
-            ProjectMeta {
-                project: t.project,
-                project_source: t.project_source,
-                parent_thread_id: t.parent_thread_id,
-                cwd_exists: t.cwd_exists,
+    let center_lookup: HashMap<String, crate::task_center::TaskSummary> =
+        crate::task_center::list_tasks(
+            codex_home,
+            Some(info),
+            &crate::task_center::TaskFilter {
+                include_archived: true,
+                include_guardian_review: true,
+                ..Default::default()
             },
         )
-    })
-    .collect();
+        .into_iter()
+        .map(|t| (t.thread_id.clone(), t))
+        .collect();
 
     // 合并 + 展示信息 + 过滤无问题任务
     let mut tasks: Vec<UnifiedTask> = map
@@ -313,29 +279,23 @@ pub fn scan_selected_with_options(
                 && display.sources.get(thread_id).map(String::as_str)
                     != Some(GUARDIAN_REVIEW_SOURCE)
         })
-        .map(|(thread_id, entry)| {
+        .map(|(thread_id, mut entry)| {
             let meta = center_lookup.get(&thread_id);
-            let project = meta.and_then(|m| m.project.clone());
-            UnifiedTask {
-                title: display.titles.get(&thread_id).cloned().or(entry.title),
-                project,
-                project_source: meta.and_then(|m| m.project_source.clone()),
-                parent_thread_id: meta.and_then(|m| m.parent_thread_id.clone()),
-                cwd_exists: meta.and_then(|m| m.cwd_exists),
-                thread_id,
-                model_mismatch: entry.model_mismatch,
-                provider_mismatch: entry.provider_mismatch,
-                provider_issue_kind: entry.provider_issue_kind,
-                can_migrate: !entry.archived
-                    && entry.can_migrate
-                    && entry.lineage_breaks.is_empty(),
-                archived: entry.archived,
-                stale_roots: entry.stale_roots,
-                lineage_breaks: entry.lineage_breaks,
-                oversized_images: entry
-                    .oversized_images
-                    .saturating_sub(crate::config::DEFAULT_IMAGE_SLIM_KEEP_RECENT),
-            }
+            entry.title = display
+                .titles
+                .get(&thread_id)
+                .cloned()
+                .or(entry.title.take());
+            entry.project = meta.and_then(|m| m.project.clone());
+            entry.project_source = meta.and_then(|m| m.project_source.clone());
+            entry.parent_thread_id = meta.and_then(|m| m.parent_thread_id.clone());
+            entry.cwd_exists = meta.and_then(|m| m.cwd_exists);
+            entry.can_migrate =
+                !entry.archived && entry.can_migrate && entry.lineage_breaks.is_empty();
+            entry.oversized_images = entry
+                .oversized_images
+                .saturating_sub(crate::config::DEFAULT_IMAGE_SLIM_KEEP_RECENT);
+            entry
         })
         .filter(UnifiedTask::has_issues)
         .collect();
