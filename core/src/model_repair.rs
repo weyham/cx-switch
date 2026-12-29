@@ -365,10 +365,15 @@ pub(crate) struct ProviderRegistryStatus {
 }
 
 fn catalog_slugs_at(path: &Path) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Some(bytes) = crate::config::read_bounded_optional_bytes(
+        path,
+        crate::config::MAX_OPTIONAL_MODEL_JSON_BYTES,
+    )
+    .ok()
+    .flatten() else {
         return Vec::new();
     };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return Vec::new();
     };
     val.get("models")
@@ -381,10 +386,15 @@ fn catalog_slugs_at(path: &Path) -> Vec<String> {
 
 fn catalog_halcyon_fallback(codex_home: &Path) -> HashSet<String> {
     let mut slugs = Vec::new();
-    if let Ok(text) = std::fs::read_to_string(codex_home.join("config.toml")) {
-        if let Ok(val) = toml::from_str::<toml::Value>(text.trim_start_matches('\u{feff}')) {
-            if let Some(rel) = val.get("model_catalog_json").and_then(toml::Value::as_str) {
-                slugs.extend(catalog_slugs_at(&codex_home.join(rel)));
+    if let Some(bytes) = crate::config::read_bounded_bytes(
+        &codex_home.join("config.toml"),
+        crate::config::MAX_CONFIG_FILE_BYTES,
+    ) {
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            if let Ok(val) = toml::from_str::<toml::Value>(text.trim_start_matches('\u{feff}')) {
+                if let Some(rel) = val.get("model_catalog_json").and_then(toml::Value::as_str) {
+                    slugs.extend(catalog_slugs_at(&codex_home.join(rel)));
+                }
             }
         }
     }
@@ -401,42 +411,68 @@ fn catalog_halcyon_fallback(codex_home: &Path) -> HashSet<String> {
 
 /// 离线模型修复执行专用的「任务 provider 正证据可用模型集合」。
 ///
-/// 与扫描「未知不误报」严格区分：只收集该 provider 自身的目录 / 缓存证据，
-/// 绝不把全局 `ModelInfo.default_model` 并入其他 provider 的可用集合；
-/// 集合为空即表示无正面证据，执行侧必须 fail closed（`contains` 为 false）。
+/// 与扫描「未知不误报」严格区分：统一复用 `ModelInfoCache`（有界读取 + active profile 覆盖语义）与
+/// Halcyon 路由来源，绝不借其它 provider 的目录或全局默认模型充当正证据；
+/// `ModelInfoCache.get()` 为 `None`、或已安装 live 回调返回 `None`/panic 时一律空集 fail closed。
 pub(crate) fn task_provider_models_for_execution(
+    model_info_cache: &crate::rewrite::ModelInfoCache,
     codex_home: &Path,
     task_provider: &str,
-    halcyon_models: Option<&HashSet<String>>,
+    halcyon_live: Option<&(dyn Fn() -> Option<HashSet<String>> + Send + Sync)>,
+    halcyon_static: Option<&HashSet<String>>,
 ) -> HashSet<String> {
+    let compatible = |s: String| {
+        let t = s.trim().to_string();
+        if !t.is_empty() && crate::config::is_provider_model_compatible(task_provider, &t) {
+            Some(t)
+        } else {
+            None
+        }
+    };
+    // ModelInfoCache 有界读取/解析失败（含目录超限、配置非法或 active profile 缺失）一律 fail closed。
+    let Some(info) = model_info_cache.get() else {
+        return HashSet::new();
+    };
+
     if task_provider == crate::config::HALCYON_PROVIDER_ID {
-        return match halcyon_models {
-            // 已注入 live 路由模型时以 live 路由为准，磁盘目录残留不覆盖 live。
-            Some(live) => live
-                .iter()
-                .filter(|m| crate::config::is_provider_model_compatible(task_provider, m))
-                .map(|m| m.trim().to_string())
-                .collect(),
-            None => catalog_halcyon_fallback(codex_home),
-        };
+        if let Some(cb) = halcyon_live {
+            // 已安装 live 回调：回调返回 None 或 panic 均 fail closed，绝不回退批初静态快照或磁盘目录。
+            let live = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cb))
+                .ok()
+                .flatten();
+            return live.into_iter().flatten().filter_map(&compatible).collect();
+        }
+        if let Some(static_set) = halcyon_static {
+            // 未安装 live 回调时的纯测试静态来源。
+            return static_set.iter().cloned().filter_map(compatible).collect();
+        }
+        return catalog_halcyon_fallback(codex_home);
     }
 
-    let mut slugs = Vec::new();
-    if let Ok(text) = std::fs::read_to_string(codex_home.join("config.toml")) {
-        if let Ok(val) = toml::from_str::<toml::Value>(text.trim_start_matches('\u{feff}')) {
-            if let Some(rel) = val.get("model_catalog_json").and_then(toml::Value::as_str) {
-                slugs.extend(catalog_slugs_at(&codex_home.join(rel)));
-            }
+    if task_provider == "openai" {
+        if info.default_provider == "openai" {
+            // ModelInfo 已按 active profile 目录合并，并仅在 openai 活跃时并入 models_cache。
+            return info
+                .available_models
+                .into_iter()
+                .filter_map(compatible)
+                .collect();
         }
+        // 全局活跃 provider 非 openai 时，openai 只采用有界 models_cache 候选，不借用其它 provider 的目录。
+        return crate::migration::read_models_cache_candidates(codex_home, "openai")
+            .into_iter()
+            .filter_map(compatible)
+            .collect();
     }
-    slugs.extend(crate::migration::read_models_cache_candidates(
-        codex_home,
-        task_provider,
-    ));
-    slugs
+
+    // 自定义 provider：仅当 active profile 解析后的 provider 即该自定义源时，ModelInfoCache 目录证据才明确归属它；
+    // 否则不借全局目录或无归属 models_cache，无正证据 fail closed。
+    if info.default_provider != task_provider {
+        return HashSet::new();
+    }
+    info.available_models
         .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && crate::config::is_provider_model_compatible(task_provider, s))
+        .filter_map(compatible)
         .collect()
 }
 

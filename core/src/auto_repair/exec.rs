@@ -324,22 +324,6 @@ pub(super) fn resolve_effective_model_target(
     }
 }
 
-/// 显式迁移 guard 配置一致性：起始指纹必须存在（进入时已可读）且当前内容哈希完全一致。
-fn resolve_halcyon_models_now(
-    provider: &Option<
-        std::sync::Arc<dyn Fn() -> Option<std::collections::HashSet<String>> + Send + Sync>,
-    >,
-    fallback: &Option<std::collections::HashSet<String>>,
-) -> Option<std::collections::HashSet<String>> {
-    if let Some(p) = provider.as_ref() {
-        if let Ok(set) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p())) {
-            if set.is_some() {
-                return set;
-            }
-        }
-    }
-    fallback.clone()
-}
 pub(super) fn explicit_guard_snapshot_matches(
     initial: Option<([u8; 32], bool)>,
     current: Option<([u8; 32], bool)>,
@@ -993,15 +977,13 @@ impl AutoRepair {
                                     available_models: [target.clone()].into_iter().collect(),
                                 })
                             } else {
-                                let halcyon_now = resolve_halcyon_models_now(
-                                    &live_halcyon_provider,
-                                    &fallback_halcyon_models,
-                                );
                                 let available =
                                     crate::model_repair::task_provider_models_for_execution(
+                                        &model_info_cache,
                                         codex_home,
                                         &tp,
-                                        halcyon_now.as_ref(),
+                                        live_halcyon_provider.as_deref(),
+                                        fallback_halcyon_models.as_ref(),
                                     );
                                 if available.contains(target.trim()) {
                                     Some(ModelInfo {
@@ -1026,12 +1008,12 @@ impl AutoRepair {
                     let live_for_guard = live_halcyon_provider.clone();
                     let fallback_for_guard = fallback_halcyon_models.clone();
                     let target_still_allowed = || {
-                        let halcyon_now =
-                            resolve_halcyon_models_now(&live_for_guard, &fallback_for_guard);
                         let available = crate::model_repair::task_provider_models_for_execution(
+                            &model_info_cache,
                             codex_home,
                             &task_provider,
-                            halcyon_now.as_ref(),
+                            live_for_guard.as_deref(),
+                            fallback_for_guard.as_ref(),
                         );
                         crate::config::is_provider_model_compatible(&task_provider, &target)
                             && (is_explicit || available.contains(target.trim()))

@@ -3414,3 +3414,167 @@ fn p1i_legacy_same_tid_two_items_merge_and_remove_by_identity() {
         "没有任何 Pending 图片项后残留选择应被清理"
     );
 }
+#[test]
+fn p1ab_openai_profile_catalog_override_blocks_root_only_target() {
+    let _serial = crate::MIGRATION_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let f = setup_model_provider_fixture("openai", "gpt-5", &["gpt-5"], "openai", "gpt-old");
+    std::fs::write(f.home.join("next.json"), r#"{"models":[{"slug":"gpt-6"}]}"#).unwrap();
+    let mut cfg = std::fs::read_to_string(f.home.join("config.toml")).unwrap();
+    cfg = cfg.replace(
+        "[model_providers.halcyon]",
+        "profile = \"work\"\n\n[model_providers.halcyon]",
+    );
+    cfg.push_str("\n[profiles.work]\nmodel = \"gpt-6\"\nmodel_catalog_json = \"next.json\"\n");
+    std::fs::write(f.home.join("config.toml"), cfg).unwrap();
+
+    // 确认 ModelInfoCache 本身已按 active profile 给出 gpt-6 而非根目录 gpt-5。
+    let cache = crate::rewrite::ModelInfoCache::new(f.home.clone());
+    let info = cache.get().expect("active profile 配置有效");
+    assert_eq!(info.default_provider, "openai");
+    assert_eq!(info.default_model, "gpt-6");
+    assert!(info.available_models.contains("gpt-6"));
+
+    let before_shard = std::fs::read(&f.shard).unwrap();
+    let mut ar = AutoRepair::load(&f.data_dir);
+    ar.queue.target_provider = "openai".to_string();
+    ar.queue.target_model = "gpt-5".to_string();
+    queue_model_item(&mut ar, &f.tid, None);
+    let summary =
+        ar.execute_with_probe_summary(None, &f.work, &f.home, &mut |_, _, _, _, _| {}, |_| false);
+    assert_eq!(
+        summary.done, 0,
+        "active profile 目录已不含根目录 gpt-5，非显式执行不得借根目录写入: {summary:?}"
+    );
+    assert_eq!(
+        summary.skipped, 1,
+        "无 active profile 目录证据应跳过: {summary:?}"
+    );
+    assert_eq!(
+        fixture_db_model(&f),
+        ("openai".to_string(), "gpt-old".to_string())
+    );
+    assert_eq!(std::fs::read(&f.shard).unwrap(), before_shard);
+
+    // 正向对照：active profile 目录中的 gpt-6 可正常作为非显式目标执行。
+    let t2 = add_s5_model_task(&f.home, &f.work, "openai", "gpt-old-2");
+    let mut ar2 = AutoRepair::load(&f.data_dir);
+    ar2.queue.target_provider = "openai".to_string();
+    ar2.queue.target_model = "gpt-6".to_string();
+    queue_model_item(&mut ar2, &t2, None);
+    let s2 =
+        ar2.execute_with_probe_summary(None, &f.work, &f.home, &mut |_, _, _, _, _| {}, |_| false);
+    assert_eq!(s2.done, 1, "active profile 目录内 gpt-6 应正常执行: {s2:?}");
+    assert_eq!(
+        fixture_db_model_for_tid(&f, &t2),
+        ("openai".to_string(), "gpt-6".to_string())
+    );
+}
+
+#[test]
+fn p1ab_oversize_catalog_makes_model_info_cache_none_and_execution_skips() {
+    let _serial = crate::MIGRATION_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let f = setup_model_provider_fixture("openai", "gpt-5", &["gpt-5"], "openai", "gpt-old");
+    let pad_len = (crate::config::MAX_OPTIONAL_MODEL_JSON_BYTES as usize) + 1024;
+    let mut body = String::from(r#"{"models":[{"slug":"gpt-5"}],"pad":""#);
+    body.push_str(&"x".repeat(pad_len));
+    body.push_str("\"}\n");
+    std::fs::write(f.home.join("catalog.json"), &body).unwrap();
+    assert!(
+        std::fs::metadata(f.home.join("catalog.json"))
+            .unwrap()
+            .len()
+            > crate::config::MAX_OPTIONAL_MODEL_JSON_BYTES
+    );
+    assert!(
+        crate::rewrite::ModelInfoCache::new(f.home.clone())
+            .get()
+            .is_none(),
+        "32MiB+ 目录下 ModelInfoCache.get 必须为 None"
+    );
+
+    let before_shard = std::fs::read(&f.shard).unwrap();
+    let mut ar = AutoRepair::load(&f.data_dir);
+    ar.queue.target_provider = "openai".to_string();
+    ar.queue.target_model = "gpt-5".to_string();
+    queue_model_item(&mut ar, &f.tid, None);
+    let summary =
+        ar.execute_with_probe_summary(None, &f.work, &f.home, &mut |_, _, _, _, _| {}, |_| false);
+    assert_eq!(
+        summary.done, 0,
+        "ModelInfoCache.get 为 None 时执行必须 fail closed 跳过: {summary:?}"
+    );
+    assert_eq!(summary.skipped, 1);
+    assert_eq!(
+        fixture_db_model(&f),
+        ("openai".to_string(), "gpt-old".to_string())
+    );
+    assert_eq!(std::fs::read(&f.shard).unwrap(), before_shard);
+}
+
+#[test]
+fn p1b_live_halcyon_callback_none_or_panic_fail_closed_and_static_only_distinct() {
+    let _serial = crate::MIGRATION_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let f = setup_model_provider_fixture("openai", "gpt-5", &["gpt-5"], "halcyon", "hcy-old-a");
+    assert!(crate::rewrite::ModelInfoCache::new(f.home.clone())
+        .get()
+        .is_some());
+
+    // A) 已安装 live 回调返回 None：不得回退批初静态 halcyon_models。
+    let mut ar = AutoRepair::load(&f.data_dir);
+    ar.set_halcyon_models(["hcy-live/a".to_string()].into_iter().collect());
+    ar.set_live_halcyon_models_provider(|| None);
+    ar.queue.target_provider = "halcyon".to_string();
+    ar.queue.target_model = "hcy-live/a".to_string();
+    queue_model_item(&mut ar, &f.tid, None);
+    let sa =
+        ar.execute_with_probe_summary(None, &f.work, &f.home, &mut |_, _, _, _, _| {}, |_| false);
+    assert_eq!(
+        sa.done, 0,
+        "live 回调返回 None 时不得回退批初静态快照: {sa:?}"
+    );
+    assert_eq!(sa.skipped, 1);
+    assert_eq!(
+        fixture_db_model(&f),
+        ("halcyon".to_string(), "hcy-old-a".to_string())
+    );
+
+    // B) 已安装 live 回调 panic：同样 fail closed。
+    let t_b = add_s5_model_task(&f.home, &f.work, "halcyon", "hcy-old-b");
+    let mut ar_b = AutoRepair::load(&f.data_dir);
+    ar_b.set_halcyon_models(["hcy-live/a".to_string()].into_iter().collect());
+    ar_b.set_live_halcyon_models_provider(|| -> Option<HashSet<String>> {
+        panic!("simulated poisoned routes lock")
+    });
+    ar_b.queue.target_provider = "halcyon".to_string();
+    ar_b.queue.target_model = "hcy-live/a".to_string();
+    queue_model_item(&mut ar_b, &t_b, None);
+    let sb =
+        ar_b.execute_with_probe_summary(None, &f.work, &f.home, &mut |_, _, _, _, _| {}, |_| false);
+    assert_eq!(sb.done, 0, "live 回调 panic 不得回退批初静态快照: {sb:?}");
+    assert_eq!(sb.skipped, 1);
+    assert_eq!(
+        fixture_db_model_for_tid(&f, &t_b),
+        ("halcyon".to_string(), "hcy-old-b".to_string())
+    );
+
+    // C) 未安装 live 回调的纯测试静态来源：保留原静态来源语义。
+    let t_c = add_s5_model_task(&f.home, &f.work, "halcyon", "hcy-old-c");
+    let mut ar_c = AutoRepair::load(&f.data_dir);
+    ar_c.set_halcyon_models(["hcy-live/a".to_string()].into_iter().collect());
+    ar_c.queue.target_provider = "halcyon".to_string();
+    ar_c.queue.target_model = "hcy-live/a".to_string();
+    queue_model_item(&mut ar_c, &t_c, None);
+    let sc =
+        ar_c.execute_with_probe_summary(None, &f.work, &f.home, &mut |_, _, _, _, _| {}, |_| false);
+    assert_eq!(sc.done, 1, "未安装 live 回调时纯测试静态来源仍有效: {sc:?}");
+    assert_eq!(
+        fixture_db_model_for_tid(&f, &t_c),
+        ("halcyon".to_string(), "hcy-live/a".to_string())
+    );
+}
