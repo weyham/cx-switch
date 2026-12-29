@@ -27,6 +27,7 @@ let migrationOptionsMock = null;
 let unifiedScanMock = null;
 let appInfoMock = null;
 let taskDetailMock = null;
+let balancesMock = null;
 let validationMock = null;
 let imageListMock = null;
 let imageSlimSubmitMock = null;
@@ -87,7 +88,9 @@ const mocks = {
                     return {};
                 case 'get_status':
                 case 'get_runtime_info': return {};
-                case 'get_balances': return { routes: [] };
+                case 'get_balances':
+                    if (balancesMock) return balancesMock();
+                    return { routes: [] };
                 case 'get_auto_repair_queue': return queue;
                 case 'scan_unified':
                     if (unifiedScanMock) return unifiedScanMock(args);
@@ -219,6 +222,7 @@ function resetAppHarness() {
     unifiedScanMock = null;
     appInfoMock = null;
     taskDetailMock = null;
+    balancesMock = null;
     validationMock = null;
     imageListMock = null;
     imageSlimSubmitMock = null;
@@ -2822,4 +2826,131 @@ test('S3 详情抽屉迟到错误不覆盖当前任务，关闭与 panel-hidden 
     await tick();
     await tick();
     assert.equal(drawerRoot(), undefined);
+});
+test('S5 normalizeModelReasoning 保留未声明支持集时的合法显式默认档且 toConfig 一致', () => {
+    const reasoning = loadTsModule(path.join(__dirname, 'reasoning.ts'));
+    const types = loadTsModule(path.join(__dirname, 'types.ts'));
+    assert.equal(typeof reasoning.normalizeModelReasoning, 'function');
+
+    assert.deepEqual(reasoning.normalizeModelReasoning(null, 'low'), {
+        supported_reasoning_levels: null, default_reasoning_level: 'low',
+    });
+    assert.deepEqual(reasoning.normalizeModelReasoning(undefined, 'MAX'), {
+        supported_reasoning_levels: null, default_reasoning_level: 'max',
+    });
+    assert.deepEqual(reasoning.normalizeModelReasoning(null, 'bogus'), {
+        supported_reasoning_levels: null, default_reasoning_level: null,
+    });
+    assert.deepEqual(reasoning.normalizeModelReasoning(null, null), {
+        supported_reasoning_levels: null, default_reasoning_level: null,
+    });
+    assert.deepEqual(reasoning.normalizeModelReasoning([], 'low'), {
+        supported_reasoning_levels: null, default_reasoning_level: 'low',
+    });
+    assert.deepEqual(reasoning.normalizeModelReasoning(['medium', 'high'], 'low'), {
+        supported_reasoning_levels: ['medium', 'high'], default_reasoning_level: 'high',
+    });
+    assert.deepEqual(reasoning.normalizeModelReasoning(['low', 'high'], 'low'), {
+        supported_reasoning_levels: ['low', 'high'], default_reasoning_level: 'low',
+    });
+    assert.deepEqual(reasoning.normalizeModelReasoning(['none'], null), {
+        supported_reasoning_levels: ['none'], default_reasoning_level: 'none',
+    });
+
+    const base = { listen: '127.0.0.1:8788', log_level: 'info', log_file: '', orphan_header: true, entries: {} };
+    const row = {
+        ...blankPoolRow('entry-reason', false),
+        models: [
+            { id: 'm1', context_window: null, supported_reasoning_levels: null, default_reasoning_level: 'low' },
+            { id: 'm2', context_window: null, supported_reasoning_levels: ['medium', 'high'], default_reasoning_level: 'low' },
+            { id: 'm3', context_window: null, supported_reasoning_levels: null, default_reasoning_level: null },
+        ],
+    };
+    const cfg = types.toConfig([row], base);
+    assert.deepEqual(cfg.entries['entry-reason'].models.map(m => ({
+        s: m.supported_reasoning_levels, d: m.default_reasoning_level,
+    })), [
+        { s: null, d: 'low' },
+        { s: ['medium', 'high'], d: 'high' },
+        { s: null, d: null },
+    ]);
+});
+
+test('S5 非 default 单 Key 与空 Key 池按池结构展示，用量页与浮窗不误报未配置 Key', async () => {
+    resetAppHarness();
+    const types = loadTsModule(path.join(__dirname, 'types.ts'));
+    const keyRow = (keyId, label, configured, masked, pct) => ({
+        keyId, label, enabled: true, priority: 0, configured, masked,
+        rows: pct == null ? null : [{ label: '5h', pct, reset: null, reset_at_ms: null, detail: null, text: '' }],
+        status: configured ? 'ok' : '未配置 API Key',
+        fetchedAtMs: Date.now(),
+    });
+
+    assert.equal(types.hasMultiKeyPool({ keys: undefined }), false);
+    assert.equal(types.hasMultiKeyPool({ keys: [keyRow('default', '默认 Key', true, 'sk-...1111', 10)] }), false);
+    assert.equal(types.hasMultiKeyPool({ keys: [keyRow('key-2', '副号', true, 'sk-...2222', 42)] }), true);
+    assert.equal(types.hasMultiKeyPool({ keys: [] }), true);
+
+    const now = Date.now();
+    const soloBal = {
+        name: 'solo-pool', display_name: '仅副号入口', preset: 'glm', has_key: false,
+        status: '未配置 API Key', fetched_at_ms: now, rows: [],
+        keys: [keyRow('key-2', '副号独苗', true, 'sk-...2222', 42)],
+    };
+    const emptyBal = {
+        name: 'empty-pool', display_name: '空池入口', preset: 'glm', has_key: false,
+        status: '未配置 API Key', fetched_at_ms: now, rows: [], keys: [],
+    };
+    const defaultOnlyBal = {
+        name: 'default-only', display_name: '旧单 Key 入口', preset: 'glm', has_key: true,
+        status: 'ok', fetched_at_ms: now,
+        rows: [{ label: '周', pct: 33, reset: null, reset_at_ms: null, detail: null, text: '' }],
+        keys: [keyRow('default', '默认 Key', true, 'sk-...1111', 33)],
+    };
+    const allBalances = [soloBal, emptyBal, defaultOnlyBal];
+
+    const UsagePage = loadTsModule(path.join(__dirname, 'pages/UsagePage.tsx')).default;
+    await renderElement(() => react.createElement(UsagePage, {
+        status: null, balances: allBalances, entryOrder: allBalances.map(b => b.name), usageDisplay: 'used',
+        onChangeDisplay: () => {}, onRefreshAll: () => {}, onRefreshEntry: async () => {}, onGoSettings: () => {},
+    }));
+    await tick();
+    const pageCards = nodes.filter(e => e.type === 'section' && e.props.className === 'card usage-entry-card');
+    const cardFor = (name) => ssr(pageCards.find(c => ssr(c).includes('entry-key-badge">' + name + '<')));
+    const soloHtml = cardFor('solo-pool');
+    assert.match(soloHtml, /副号独苗/);
+    assert.match(soloHtml, /sk-\.\.\.2222/);
+    assert.match(soloHtml, /42%/);
+    assert.doesNotMatch(soloHtml, /未配置受控 API Key/);
+    const emptyHtml = cardFor('empty-pool');
+    assert.match(emptyHtml, /Key 池为空/);
+    assert.doesNotMatch(emptyHtml, /未配置受控 API Key/);
+    const defaultHtml = cardFor('default-only');
+    assert.doesNotMatch(defaultHtml, /usage-key-group/);
+    assert.match(defaultHtml, /33%/);
+
+    balancesMock = () => ({ usage_display: 'used', routes: allBalances });
+    const prevWindow = globalThis.window;
+    globalThis.window = { addEventListener: () => {}, removeEventListener: () => {} };
+    try {
+        const UsagePopover = loadTsModule(path.join(__dirname, 'UsagePopover.tsx')).default;
+        await renderElement(() => react.createElement(UsagePopover));
+        await tick();
+        await tick();
+        const popEntries = nodes.filter(e => e.type === 'div' && e.props.className === 'pop-entry');
+        const popFor = (name) => ssr(popEntries.find(e => ssr(e).includes('>' + name + '<') || ssr(e).includes(name + '</span>')));
+        const popSolo = popFor('仅副号入口');
+        assert.match(popSolo, /副号独苗/);
+        assert.match(popSolo, /42%/);
+        assert.doesNotMatch(popSolo, /pop-status">未配置 API Key</);
+        const popEmpty = popFor('空池入口');
+        assert.match(popEmpty, /Key 池为空/);
+        assert.doesNotMatch(popEmpty, /pop-status">未配置 API Key</);
+        const popDefault = popFor('旧单 Key 入口');
+        assert.doesNotMatch(popDefault, /pop-key-block/);
+        assert.match(popDefault, /33%/);
+    } finally {
+        if (prevWindow === undefined) delete globalThis.window;
+        else globalThis.window = prevWindow;
+    }
 });

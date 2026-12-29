@@ -252,7 +252,16 @@ export default function UsagePage({
               </div>
 
               {hasMultiKeyPool(b) ? (
-                <div className="usage-key-groups">{b.keys!.map((k) => renderKeyGroup(k))}</div>
+                b.keys!.length > 0 ? (
+                  <div className="usage-key-groups">{b.keys!.map((k) => renderKeyGroup(k))}</div>
+                ) : (
+                  <div className="usage-entry-empty">
+                    <span className="hint">Key 池为空，当前入口无可用 Key，请求将被拒绝。可在设置中恢复默认 Key 或添加 Key。</span>
+                    <button className="link-btn" onClick={onGoSettings}>
+                      前往设置配置 Key →
+                    </button>
+                  </div>
+                )
               ) : missingKey ? (
                 <div className="usage-entry-empty">
                   <span className="hint">未配置受控 API Key，暂不查询上游用量。</span>

@@ -33,3 +33,21 @@ export function fallbackReasoningLevel(levels?: readonly string[] | null, prefer
   if (canonical.includes("high")) return "high";
   return canonical[canonical.length - 1];
 }
+
+/** 模型推理配置归一化：未声明支持集（规范化后为 null）时保留合法显式默认档；声明了支持集时仅在集合内回退。 */
+export function normalizeModelReasoning(
+  supported?: readonly string[] | null,
+  preferred?: string | null,
+): { supported_reasoning_levels: string[] | null; default_reasoning_level: string | null } {
+  const supportedReasoningLevels = normalizeModelReasoningLevels(supported);
+  const normalizedPreferred = preferred?.trim().toLowerCase() || "";
+  const explicitDefault =
+    normalizedPreferred && (REASONING_LEVELS as readonly string[]).includes(normalizedPreferred)
+      ? normalizedPreferred
+      : null;
+  const defaultReasoningLevel =
+    supportedReasoningLevels === null
+      ? explicitDefault
+      : fallbackReasoningLevel(supportedReasoningLevels, explicitDefault);
+  return { supported_reasoning_levels: supportedReasoningLevels, default_reasoning_level: defaultReasoningLevel };
+}

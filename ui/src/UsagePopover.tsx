@@ -189,36 +189,40 @@ export default function UsagePopover() {
                 </div>
 
                 {hasMultiKeyPool(b) ? (
-                  <div className="pop-key-groups">
-                    {b.keys!.map((k: RouteKeyBalance) => (
-                      <div className="pop-key-block" key={k.keyId} data-key-id={k.keyId}>
-                        <div className="pop-key-head">
-                          <strong>{k.label || k.keyId}</strong>
-                          <span className="hint">{k.enabled ? "启用" : "停用"} · {k.configured ? (k.masked ?? "***") : "未配置"}</span>
-                          {k.cooldownUntilMs != null && k.cooldownUntilMs > nowMs && (
-                            <span className="pill pill-warn">冷却中</span>
+                  b.keys!.length > 0 ? (
+                    <div className="pop-key-groups">
+                      {b.keys!.map((k: RouteKeyBalance) => (
+                        <div className="pop-key-block" key={k.keyId} data-key-id={k.keyId}>
+                          <div className="pop-key-head">
+                            <strong>{k.label || k.keyId}</strong>
+                            <span className="hint">{k.enabled ? "启用" : "停用"} · {k.configured ? (k.masked ?? "***") : "未配置"}</span>
+                            {k.cooldownUntilMs != null && k.cooldownUntilMs > nowMs && (
+                              <span className="pill pill-warn">冷却中</span>
+                            )}
+                          </div>
+                          {k.rows && k.rows.length > 0 ? (
+                            <div className="pop-quota-rows">
+                              {k.rows.map((r, i) => {
+                                const m = computeQuotaMetrics(r, usageDisplay, nowMs);
+                                return (
+                                  <div className="pop-quota-row" key={i}>
+                                    <span className="pop-q-label">{r.label}</span>
+                                    <div className="pop-q-meter">{m ? <QuotaMeter row={r} display={usageDisplay} compact nowMs={nowMs} /> : null}</div>
+                                    <span className="pop-q-pct">{m ? `${m.shownPct}%` : (r.text || r.detail || "—")}</span>
+                                    <span className="pop-q-cd">{formatCountdown(r.reset_at_ms, nowMs) ?? ""}</span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <div className="pop-status">{k.status ?? "查询中…"}</div>
                           )}
                         </div>
-                        {k.rows && k.rows.length > 0 ? (
-                          <div className="pop-quota-rows">
-                            {k.rows.map((r, i) => {
-                              const m = computeQuotaMetrics(r, usageDisplay, nowMs);
-                              return (
-                                <div className="pop-quota-row" key={i}>
-                                  <span className="pop-q-label">{r.label}</span>
-                                  <div className="pop-q-meter">{m ? <QuotaMeter row={r} display={usageDisplay} compact nowMs={nowMs} /> : null}</div>
-                                  <span className="pop-q-pct">{m ? `${m.shownPct}%` : (r.text || r.detail || "—")}</span>
-                                  <span className="pop-q-cd">{formatCountdown(r.reset_at_ms, nowMs) ?? ""}</span>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        ) : (
-                          <div className="pop-status">{k.status ?? "查询中…"}</div>
-                        )}
-                      </div>
-                    ))}
-                  </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="pop-status">Key 池为空，无可用 Key（请在设置中恢复默认 Key 或添加 Key）</div>
+                  )
                 ) : missingKey ? (
                   <div className="pop-status">未配置 API Key</div>
                 ) : isOk ? (

@@ -1,5 +1,5 @@
 import type { BalanceCfg } from "./UsageDialog";
-import { canonicalReasoningLevels, fallbackReasoningLevel, normalizeModelReasoningLevels } from "./reasoning";
+import { canonicalReasoningLevels, fallbackReasoningLevel, normalizeModelReasoning } from "./reasoning";
 
 // ---------- 入口与配置类型 ----------
 
@@ -319,8 +319,9 @@ export interface RouteKeyBalance {
   cooldownUntilMs?: number | null;
 }
 
+/** 是否按 Key 池结构展示（非「仅 default 单槽」的显式 keys，含非 default 单 Key 与空池）。 */
 export function hasMultiKeyPool(b: Pick<RouteBalance, "keys">): boolean {
-  return Array.isArray(b.keys) && b.keys.length > 1;
+  return Array.isArray(b.keys) && !(b.keys.length === 1 && b.keys[0].keyId === "default");
 }
 
 export interface RouteBalance {
@@ -757,11 +758,7 @@ export function toConfig(rows: EntryRow[], base: ShimConfig): ShimConfig {
             m.context_window != null && Number.isFinite(m.context_window) && m.context_window > 0
               ? Math.floor(m.context_window)
               : null,
-          supported_reasoning_levels: normalizeModelReasoningLevels(m.supported_reasoning_levels),
-          default_reasoning_level: fallbackReasoningLevel(
-            canonicalReasoningLevels(m.supported_reasoning_levels),
-            m.default_reasoning_level,
-          ),
+          ...normalizeModelReasoning(m.supported_reasoning_levels, m.default_reasoning_level),
         }))
         .filter((m) => m.id.length > 0),
       compat,
