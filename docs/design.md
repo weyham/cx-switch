@@ -811,6 +811,8 @@ apply 三个入口都是 async，不阻塞 UI 线程。
 - **启动额度临时（provisional）映射与整轮原子发布**：`balance_poll` 按入口先在 `key_pool` 锁外完成本轮所有启用 Key 的查询与解析，
   同入口后台轮询与手动刷新并发或嵌套时，轮询开始分配递增 `round_id`，整轮提交仅接受 `round_id > latest_completed_round` 的轮次：
   被更新轮次取代的旧轮整轮拒绝（不写任何槽位快照、不写 `balance_rows`，手动 `poll_entry` 返回当前缓存且不重复广播）；凭据代次仍逐槽校验，防换 Key 过期写回。
+  UI 写回侧 `PollRoundOutcome` 另携带 `round_id`，并以 `balance_rounds` 记录每入口 UI 已写入轮次：即使两个池已采纳轮反序释放池锁后回写，
+  `apply_poll_outcome` 也仅在 `accepted && round_id > 已写入轮次` 时更新 `balance_rows`（固定先锁 `balance_rounds` 后锁 `balance_rows` 短临界区，锁外 emit 且仅实际更新时 emit），旧轮与拒绝轮返回当前缓存。
   无 reset 配额冷却解除须同时满足快照 `seq` 前进且成功观测时间 `fetched_at_ms` 严格晚于冷却写入 `set_at_ms`（同毫秒、更早旧观测或失败 `fetched_at_ms=None` 均保持冷却；
   后续真正更晚的成功观测即可解除，不限制窗口种类/空结果/耗尽快照，耗尽仍由候选资格排除）；reset 到期冷却与凭据失效清冷却语义不变。
   再在同一次池锁内一次性写入各槽位快照（逐槽仍按发起时捕获的凭据代次条件写回，单槽换 Key/失败只影响本槽，不阻断其它健康槽位），

@@ -93,12 +93,13 @@ pub fn poll_entry(app: &AppHandle, entry_key: &str) -> Option<RouteBalance> {
         poll_route_snapshot_with_outcome(&route, &state.secrets, &state.key_pool, &|url, auth| {
             balance::fetch_json(url, auth)
         });
-    let result = apply_poll_outcome_to_cache(
-        &mut state.balance_rows.lock().unwrap(),
+    let (result, updated) = apply_poll_outcome_locked(
+        &state.balance_rounds,
+        &state.balance_rows,
         &route.name,
         &outcome,
     );
-    if outcome.accepted {
+    if updated {
         let _ = app.emit(
             "balance-updated",
             serde_json::json!({ "entry_key": route.name }),
@@ -111,22 +112,42 @@ pub fn poll_entry(app: &AppHandle, entry_key: &str) -> Option<RouteBalance> {
 pub(crate) struct PollRoundOutcome {
     pub balance: RouteBalance,
     pub accepted: bool,
+    pub round_id: u64,
 }
 
-/// 仅采纳已接受的轮次写入 `balance_rows`；旧轮被拒绝时不写缓存并返回当前缓存值。
+fn apply_poll_outcome_locked(
+    rounds: &std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    cache: &std::sync::Mutex<std::collections::HashMap<String, RouteBalance>>,
+    entry_key: &str,
+    outcome: &PollRoundOutcome,
+) -> (RouteBalance, bool) {
+    // 固定锁序：先 balance_rounds 后 balance_rows；仅纯内存比较与写入，锁释放后调用方才 emit。
+    let mut r = rounds.lock().unwrap();
+    let mut c = cache.lock().unwrap();
+    apply_poll_outcome_to_cache(&mut r, &mut c, entry_key, outcome)
+}
+
+/// 写入 UI `balance_rows`：仅当池已采纳且 `round_id` 大于该入口 UI 已写入轮次时才写 rows+round；
+/// 反序到达的已采纳旧轮或池已拒绝轮返回当前缓存值且 `updated=false`（不触发 emit）。
 fn apply_poll_outcome_to_cache(
+    rounds: &mut std::collections::HashMap<String, u64>,
     cache: &mut std::collections::HashMap<String, RouteBalance>,
     entry_key: &str,
     outcome: &PollRoundOutcome,
-) -> RouteBalance {
-    if outcome.accepted {
+) -> (RouteBalance, bool) {
+    let prev_round = rounds.get(entry_key).copied().unwrap_or(0);
+    if outcome.accepted && outcome.round_id > prev_round {
+        rounds.insert(entry_key.to_string(), outcome.round_id);
         cache.insert(entry_key.to_string(), outcome.balance.clone());
-        return outcome.balance.clone();
+        return (outcome.balance.clone(), true);
     }
-    cache
-        .get(entry_key)
-        .cloned()
-        .unwrap_or_else(|| outcome.balance.clone())
+    (
+        cache
+            .get(entry_key)
+            .cloned()
+            .unwrap_or_else(|| outcome.balance.clone()),
+        false,
+    )
 }
 
 fn top_route_balance(
@@ -288,6 +309,7 @@ pub(crate) fn poll_route_snapshot_with_outcome(
     PollRoundOutcome {
         balance: top_route_balance(route, &per_key),
         accepted,
+        round_id,
     }
 }
 
@@ -1390,6 +1412,8 @@ mod tests {
         let inner_accepted = Arc::new(AtomicBool::new(false));
         let cache: Arc<Mutex<std::collections::HashMap<String, RouteBalance>>> =
             Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let cache_rounds: Arc<Mutex<std::collections::HashMap<String, u64>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
         let (ok1, nd, ia) = (
             outer_k1_done.clone(),
             nested_done.clone(),
@@ -1397,6 +1421,7 @@ mod tests {
         );
         let (route_c, secrets_c, pool_c) = (route.clone(), secrets.clone(), pool.clone());
         let cache_c = cache.clone();
+        let cache_rounds_c = cache_rounds.clone();
 
         let inner_fetch = |_: &str, auth: &str| -> Result<serde_json::Value, String> {
             if auth.contains("sk-nest-a-") {
@@ -1415,11 +1440,9 @@ mod tests {
                 // K2 在途回调内嵌套完成同入口新一轮（K1=100%、K2=29%）。
                 let inner_outcome =
                     poll_route_snapshot_with_outcome(&route_c, &secrets_c, &pool_c, &inner_fetch);
-                apply_poll_outcome_to_cache(
-                    &mut cache_c.lock().unwrap(),
-                    &route_c.name,
-                    &inner_outcome,
-                );
+                let mut rr = cache_rounds_c.lock().unwrap();
+                let mut cc = cache_c.lock().unwrap();
+                apply_poll_outcome_to_cache(&mut rr, &mut cc, &route_c.name, &inner_outcome);
                 ia.store(inner_outcome.accepted, Ordering::SeqCst);
                 nd.store(true, Ordering::SeqCst);
                 Ok(glm_5h_body(28, Some(now_ms() + 3_600_000)))
@@ -1440,10 +1463,12 @@ mod tests {
 
         // UI balance_rows 缓存：内层 accepted 已写入 K1=100%；外层 rejected 不写缓存且返回当前缓存。
         {
+            let mut r = cache_rounds.lock().unwrap();
             let mut c = cache.lock().unwrap();
             let before_outer = c.get(&route.name).unwrap().rows[0].pct;
             assert_eq!(before_outer, Some(100));
-            let ret_after_outer = apply_poll_outcome_to_cache(&mut c, &route.name, &outer_outcome);
+            let (ret_after_outer, _) =
+                apply_poll_outcome_to_cache(&mut r, &mut c, &route.name, &outer_outcome);
             assert_eq!(c.get(&route.name).unwrap().rows[0].pct, Some(100));
             assert_eq!(ret_after_outer.rows[0].pct, Some(100));
         }
@@ -1482,5 +1507,191 @@ mod tests {
             Some(29),
             "外层旧轮 K2=28% 不得覆盖嵌套已完成新轮的 K2=29%"
         );
+    }
+    fn p2_out(round_id: u64, pct: i64, accepted: bool) -> PollRoundOutcome {
+        PollRoundOutcome {
+            balance: RouteBalance {
+                rows: vec![halcyon_core::balance::QuotaRow {
+                    label: "5h 额度".to_string(),
+                    pct: Some(pct),
+                    reset: None,
+                    reset_at_ms: None,
+                    window_secs: Some(18_000),
+                    detail: None,
+                }],
+                status: "ok".to_string(),
+                raw: None,
+                fetched_at_ms: Some(1_000 + round_id as i64),
+            },
+            accepted,
+            round_id,
+        }
+    }
+
+    fn pct_of_rb(rb: &RouteBalance) -> Option<i64> {
+        rb.rows.first().and_then(|r| r.pct)
+    }
+
+    #[test]
+    fn p2_ui_two_accepted_reverse_application_and_rejected_round_semantics() {
+        let rounds = std::sync::Mutex::new(std::collections::HashMap::new());
+        let cache = std::sync::Mutex::new(std::collections::HashMap::new());
+
+        // 两个 accepted 轮次反序应用：先应用 round_id=2 (100)，后应用 round_id=1 (12)。
+        let (ret2, upd2) = apply_poll_outcome_locked(&rounds, &cache, "k1", &p2_out(2, 100, true));
+        assert!(upd2);
+        assert_eq!(pct_of_rb(&ret2), Some(100));
+
+        let (ret1, upd1) = apply_poll_outcome_locked(&rounds, &cache, "k1", &p2_out(1, 12, true));
+        assert!(!upd1, "反序旧 accepted 轮不得标记更新（不触发 emit）");
+        assert_eq!(
+            pct_of_rb(&ret1),
+            Some(100),
+            "反序旧轮须返回当前缓存值 100 而非旧值 12"
+        );
+        assert_eq!(pct_of_rb(&cache.lock().unwrap()["k1"]), Some(100));
+        assert_eq!(rounds.lock().unwrap().get("k1").copied(), Some(2));
+
+        // 正序应用 round 3、round 4 正常更新。
+        assert!(apply_poll_outcome_locked(&rounds, &cache, "k1", &p2_out(3, 88, true)).1);
+        assert!(apply_poll_outcome_locked(&rounds, &cache, "k1", &p2_out(4, 66, true)).1);
+        assert_eq!(pct_of_rb(&cache.lock().unwrap()["k1"]), Some(66));
+
+        // accepted=false 即使 round_id 更大也不写缓存、不推进已写入轮次号，也不阻挡后续更小 round 的 accepted 写入。
+        let (_, upd_rej) = apply_poll_outcome_locked(&rounds, &cache, "k1", &p2_out(99, 55, false));
+        assert!(!upd_rej);
+        assert_eq!(pct_of_rb(&cache.lock().unwrap()["k1"]), Some(66));
+        assert_eq!(rounds.lock().unwrap().get("k1").copied(), Some(4));
+        let (_, upd5) = apply_poll_outcome_locked(&rounds, &cache, "k1", &p2_out(5, 44, true));
+        assert!(upd5);
+        assert_eq!(pct_of_rb(&cache.lock().unwrap()["k1"]), Some(44));
+        assert_eq!(rounds.lock().unwrap().get("k1").copied(), Some(5));
+
+        // 不同入口互相隔离。
+        let (_, upd_other) =
+            apply_poll_outcome_locked(&rounds, &cache, "other", &p2_out(1, 33, true));
+        assert!(upd_other);
+        assert_eq!(pct_of_rb(&cache.lock().unwrap()["k1"]), Some(44));
+        assert_eq!(pct_of_rb(&cache.lock().unwrap()["other"]), Some(33));
+    }
+
+    type RoundLogEntry = (u64, bool, Option<i64>);
+
+    #[test]
+    fn p2_ui_poll_pipeline_concurrent_no_deadlock_and_monotonic_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let tmp = TmpDir::new();
+        let mut store = halcyon_core::secrets::SecretsStore::empty(tmp.0.join("secrets.json"));
+        store.set_for_key("k1", "default", "sk-p2-a-11111").unwrap();
+        store.set_for_key("k1", "k2", "sk-p2-b-22222").unwrap();
+        let secrets = Arc::new(Mutex::new(store));
+        let keys = vec![
+            EntryKeyMeta {
+                id: "default".to_string(),
+                label: "A".to_string(),
+                enabled: true,
+                priority: 0,
+            },
+            EntryKeyMeta {
+                id: "k2".to_string(),
+                label: "B".to_string(),
+                enabled: true,
+                priority: 1,
+            },
+        ];
+        let route = make_route(keys);
+        let pool = halcyon_core::key_pool::KeyPoolState::shared();
+        let rounds: Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>> =
+            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let cache: Arc<std::sync::Mutex<std::collections::HashMap<String, RouteBalance>>> =
+            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let log: Arc<Mutex<Vec<RoundLogEntry>>> = Arc::new(Mutex::new(Vec::new()));
+        let counter = Arc::new(AtomicUsize::new(0));
+
+        let mut joins = Vec::new();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        for worker in 0..4usize {
+            let (r_c, s_c, p_c, rd_c, c_c, lg_c, cnt_c) = (
+                route.clone(),
+                secrets.clone(),
+                pool.clone(),
+                rounds.clone(),
+                cache.clone(),
+                log.clone(),
+                counter.clone(),
+            );
+            let (tx, rx) = std::sync::mpsc::channel();
+            let done_c = done_tx.clone();
+            let h = std::thread::spawn(move || {
+                let fetch = move |_: &str, _auth: &str| -> Result<serde_json::Value, String> {
+                    let n = cnt_c.fetch_add(1, Ordering::SeqCst);
+                    if n % 7 == 0 {
+                        std::thread::yield_now();
+                    }
+                    let pct = ((worker * 13 + n * 3) % 80) as i64;
+                    Ok(glm_5h_body(pct, Some(now_ms() + 3_600_000)))
+                };
+                for _ in 0..20 {
+                    let outcome = poll_route_snapshot_with_outcome(&r_c, &s_c, &p_c, &fetch);
+                    let (ret, _) = apply_poll_outcome_locked(&rd_c, &c_c, &r_c.name, &outcome);
+                    lg_c.lock().unwrap().push((
+                        outcome.round_id,
+                        outcome.accepted,
+                        pct_of_rb(&ret),
+                    ));
+                }
+                let _ = tx.send(());
+                let _ = done_c.send(());
+            });
+            joins.push((h, rx));
+        }
+        // 模拟 get_balances 只读 balance_rows 锁的并发读者。
+        for _ in 0..2 {
+            let c_c = cache.clone();
+            let done_c = done_tx.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let h = std::thread::spawn(move || {
+                for _ in 0..100 {
+                    let _snapshot = c_c.lock().unwrap().clone();
+                    std::thread::yield_now();
+                }
+                let _ = tx.send(());
+                let _ = done_c.send(());
+            });
+            joins.push((h, rx));
+        }
+        drop(done_tx);
+        // 有界等待全部线程完成：若锁序死锁会在超时处明确失败而非永久挂死。
+        for (h, rx) in joins {
+            rx.recv_timeout(Duration::from_secs(20))
+                .expect("poll/cache 并发不得在锁上死锁");
+            h.join().unwrap();
+        }
+        drop(done_rx);
+
+        let entries = log.lock().unwrap();
+        let (max_round, _, _) = entries
+            .iter()
+            .filter(|(_, acc, _)| *acc)
+            .max_by_key(|(rid, _, _)| *rid)
+            .copied()
+            .expect("至少有一条 accepted 轮次");
+        let expected_pct = entries
+            .iter()
+            .find(|(rid, acc, _)| *acc && *rid == max_round)
+            .and_then(|(_, _, pct)| *pct);
+        assert_eq!(rounds.lock().unwrap().get("k1").copied(), Some(max_round));
+        assert_eq!(
+            pct_of_rb(&cache.lock().unwrap()["k1"]),
+            expected_pct,
+            "全部写回完成后 UI 缓存必须等于最高已采纳轮次的值"
+        );
+        let pool_pct = five_h_pct(&pool, "k1", "default");
+        assert_eq!(
+            pool_pct, expected_pct,
+            "pool 已发布快照的 default pct 与 UI 缓存 final 值一致"
+        );
+        // 同时验证 pool 快照 default pct 与缓存展示的 5h 行一致。
+        assert_eq!(pct_of_rb(&cache.lock().unwrap()["k1"]), pool_pct);
     }
 }

@@ -97,6 +97,8 @@ pub struct ShimState {
     pub secrets: Mutex<halcyon_core::secrets::SecretsStore>,
     /// 路由名 → 余额/额度结果（轮询线程写入）。
     pub balance_rows: Mutex<HashMap<String, RouteBalance>>,
+    /// 每入口 UI 缓存已写入的最新轮次号（与 `balance_rows` 固定锁序：先 `balance_rounds` 后 `balance_rows`）。
+    pub balance_rounds: Mutex<HashMap<String, u64>>,
     /// 共享额度快照与 Key 池运行状态（轮询写入；路由与 UI 共读此快照，不另发额度请求）。
     pub key_pool: halcyon_core::key_pool::SharedKeyPool,
     /// 任务最近使用 Key 备注名共享存储（仅 label，跨代理重启保留同一实例）。
@@ -135,6 +137,7 @@ impl Default for ShimState {
             routes: Mutex::new(Vec::new()),
             secrets: Mutex::new(halcyon_core::secrets::SecretsStore::load_default()),
             balance_rows: Mutex::new(HashMap::new()),
+            balance_rounds: Mutex::new(HashMap::new()),
             key_pool: halcyon_core::key_pool::KeyPoolState::shared(),
             recent_key_usage: Arc::new(
                 halcyon_core::recent_key_usage::RecentKeyUsageStore::for_data_dir(
