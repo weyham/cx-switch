@@ -4666,3 +4666,170 @@ test('P2-A 密钥硬边界：密钥明文仅在未关闭子弹窗内，取消关
         resetAppHarness();
     }
 });
+
+test('P2-B 焦点圈定纯函数：Tab/Shift+Tab 双向循环、边界回绕、空容器兜底且 Escape 仅触发子弹窗关闭', () => {
+    const ft = loadTsModule(path.join(__dirname, 'focusTrap.ts'));
+    assert.equal(typeof ft.handleModalTrapKeyDown, 'function');
+    assert.equal(typeof ft.nextTrapFocusIndex, 'function');
+
+    assert.equal(ft.nextTrapFocusIndex(0, 3, false), 1);
+    assert.equal(ft.nextTrapFocusIndex(2, 3, false), 0, '末位 Tab 回首位');
+    assert.equal(ft.nextTrapFocusIndex(0, 3, true), 2, '首位 Shift+Tab 回末位');
+    assert.equal(ft.nextTrapFocusIndex(-1, 3, false), 0, '焦点不在列表内 Tab 进首位');
+    assert.equal(ft.nextTrapFocusIndex(-1, 3, true), 2, '焦点不在列表内 Shift+Tab 回末位');
+    assert.equal(ft.nextTrapFocusIndex(0, 0, false), -1);
+
+    const mkEl = (extra = {}) => ({
+        isConnected: true,
+        focusOpts: [],
+        focus(opts) { this.focusOpts.push(opts); },
+        getClientRects: () => [1],
+        closest: () => null,
+        getAttribute: () => null,
+        ...extra,
+    });
+    const a = mkEl();
+    const b = mkEl();
+    const hiddenEl = mkEl({ getClientRects: () => [] });
+    const inertEl = mkEl({ closest: (sel) => (sel === '[inert]' ? {} : null) });
+    const minusOne = mkEl({ getAttribute: (n) => (n === 'tabindex' ? '-1' : null) });
+    const closedDetailsEl = mkEl({ closest: (sel) => (sel === 'details:not([open])' ? {} : null) });
+    const all = [a, hiddenEl, b, inertEl, minusOne, closedDetailsEl];
+    const container = { items: [a, b], querySelectorAll: () => all, focusOpts: [], focus(opts) { this.focusOpts.push(opts); } };
+
+    assert.deepEqual(ft.getFocusableElements(container), [a, b], '排除不可见、inert、闭合 details 内与 tabindex=-1 控件');
+
+    const mkEv = (key, extra = {}) => ({
+        key, shiftKey: false, defaultPrevented: false, preventCount: 0, stopCount: 0,
+        preventDefault() { this.preventCount += 1; this.defaultPrevented = true; },
+        stopPropagation() { this.stopCount += 1; },
+        ...extra,
+    });
+    let escapeCount = 0;
+    const onEscape = () => { escapeCount += 1; };
+
+    // Tab 首位→次位→回首位；Shift+Tab 反向循环
+    let ev = mkEv('Tab', { target: a });
+    assert.equal(ft.handleModalTrapKeyDown(ev, container, onEscape, a), true);
+    assert.equal(ev.preventCount, 1);
+    assert.deepEqual(b.focusOpts, [{ preventScroll: true }]);
+
+    ev = mkEv('Tab', { target: b });
+    ft.handleModalTrapKeyDown(ev, container, onEscape, b);
+    assert.equal(a.focusOpts.length, 1, '末位 Tab 回绕到首位');
+
+    ev = mkEv('Tab', { shiftKey: true, target: a });
+    ft.handleModalTrapKeyDown(ev, container, onEscape, a);
+    assert.equal(b.focusOpts.length, 2, '首位 Shift+Tab 回绕到末位且不离开弹窗');
+
+    ev = mkEv('Tab', { shiftKey: true, target: {} });
+    ft.handleModalTrapKeyDown(ev, container, onEscape, mkEl());
+    assert.equal(b.focusOpts.length, 3, '焦点在容器外按 Shift+Tab 回末位仍在弹窗内');
+
+    // 无可见控件时回退聚焦容器自身
+    const emptyContainer = { querySelectorAll: () => [], focusOpts: [], focus(opts) { this.focusOpts.push(opts); } };
+    ev = mkEv('Tab');
+    assert.equal(ft.handleModalTrapKeyDown(ev, emptyContainer, onEscape), true);
+    assert.deepEqual(emptyContainer.focusOpts, [{ preventScroll: true }]);
+
+    // Escape 只关闭子弹窗并阻断冒泡（不连带退出设置）；其他按键不拦截
+    ev = mkEv('Escape');
+    assert.equal(ft.handleModalTrapKeyDown(ev, container, onEscape), true);
+    assert.equal(escapeCount, 1);
+    assert.equal(ev.preventCount, 1);
+    assert.equal(ev.stopCount, 1);
+
+    for (const key of ['Enter', 'a', 'ArrowDown']) {
+        ev = mkEv(key);
+        assert.equal(ft.handleModalTrapKeyDown(ev, container, onEscape, a), false);
+        assert.equal(ev.preventCount, 0, key + ' 不得 preventDefault');
+    }
+});
+
+test('P2-B EntryEditorModal 打开期间忽略外部 navigate-about 与分类切换，关闭后无隐藏 dialog 残留', async () => {
+    const ft = loadTsModule(path.join(__dirname, 'focusTrap.ts'));
+    resetAppHarness();
+    secretPoolStore = {};
+    const row = { ...blankPoolRow('entry-b', false), display_name: '入口B', upstream: 'https://b.example/v1', models: [{ id: 'm1' }] };
+    const initialBase = loadTsModule(path.join(__dirname, 'types.ts')).toConfig([row], loadTsModule(path.join(__dirname, 'types.ts')).emptyConfig);
+    const cfgInvokeOrig = mocks['@tauri-apps/api/core'].invoke;
+    mocks['@tauri-apps/api/core'].invoke = async (cmd, args) => {
+        if (cmd === 'get_config') return { config: initialBase, source: 'test' };
+        return cfgInvokeOrig(cmd, args);
+    };
+    try {
+        render();
+        await tick();
+        nodes.find(e => e.type === 'button' && e.props.className === 'side-settings-btn').props.onClick();
+        await tick();
+        settingsCatBtn('上游入口').onClick();
+        render();
+        inMain('settings', e => e.type === 'button' && e.props.children === '编辑').props.onClick();
+        render();
+
+        const pane = (key) => inMain('settings', e => e.props && e.props['data-settings-pane'] === key);
+        assert.ok(nodes.some(e => e.props && e.props.role === 'dialog'), '编辑器子弹窗已打开');
+        assert.equal(ft.hasActiveModalTrap(), true, '子弹窗打开期间焦点圈定注册处于活动态');
+        const modalCard = nodes.find(e => e.type === 'div' && typeof e.props.className === 'string' && e.props.className.includes('entry-editor-modal'));
+        assert.ok(modalCard && modalCard.props.tabIndex === -1, '弹窗卡片容器支持 tabindex=-1 兜底聚焦');
+
+        // 外部 navigate-about 与侧栏分类切换都必须被忽略，不得把弹窗藏进 inert/hidden pane
+        events['navigate-about']?.();
+        render();
+        settingsCatBtn('关于与更新').onClick();
+        render();
+        assert.equal(settingsHeading(), '上游入口', '子弹窗未关闭前仍停留上游入口');
+        assert.equal(Boolean(pane('entries').props.hidden), false);
+        assert.equal(Boolean(pane('entries').props.inert), false);
+        assert.equal(Boolean(pane('about').props.hidden), true, '关于 pane 不得切到前台');
+        assert.ok(nodes.some(e => e.props && e.props.role === 'dialog'), '编辑器仍可见挂载');
+
+        // 关闭子弹窗（取消/关闭）后焦点圈定注销、DOM 无任何 dialog（不存在隐藏但挂载的 dialog），再 Esc 才退出设置
+        nodes.filter(e => e.type === 'button' && e.props.children === '取消').at(-1).props.onClick();
+        render();
+        assert.equal(ft.hasActiveModalTrap(), false, '关闭后焦点圈定注册释放');
+        assert.equal(nodes.some(e => e.props && e.props.role === 'dialog' || e.props && typeof e.props.className === 'string' && e.props.className.includes('modal-overlay')), false, '关闭后不存在挂载的 dialog/overlay');
+        assert.equal(isSuspendedMain(wsMain('settings')), false, '第一次关闭仅关编辑器，设置仍打开');
+
+        layoutEsc();
+        await tick();
+        assert.equal(isSuspendedMain(wsMain('settings')), true, '第二次 Esc 才退出设置');
+    } finally {
+        mocks['@tauri-apps/api/core'].invoke = cfgInvokeOrig;
+        resetAppHarness();
+        assert.equal(ft.hasActiveModalTrap(), false, 'reset 后无焦点圈定令牌泄漏');
+    }
+});
+
+test('P2-B UsageDialog 使用共享焦点圈定并在关闭卸载后释放活动注册', async () => {
+    const ft = loadTsModule(path.join(__dirname, 'focusTrap.ts'));
+    const RealUsageDialog = loadTsModule(path.join(__dirname, 'UsageDialog.tsx')).default;
+    resetAppHarness();
+
+    // 使用 harness 的 useState hook 上下文
+    const HookHost = () => {
+        const [open, setOpen] = mocks.react.useState(true);
+        return open
+            ? jsx.jsx(RealUsageDialog, {
+                routeName: 'demo',
+                upstream: 'https://example.invalid/v1',
+                initial: null,
+                onApply: () => {},
+                onClose: () => setOpen(false),
+            })
+            : null;
+    };
+    await renderElement(() => jsx.jsx(HookHost, {}));
+    assert.equal(ft.hasActiveModalTrap(), true, 'UsageDialog 打开时注册焦点圈定');
+    const overlay = nodes.find(e => e.type === 'div' && e.props && e.props.className === 'modal-overlay');
+    const card = nodes.find(e => e.type === 'div' && e.props && e.props.className === 'modal' && e.props.tabIndex === -1);
+    assert.ok(overlay && card, 'UsageDialog overlay 与内层卡片存在');
+    assert.equal(overlay.props.role, 'dialog');
+    assert.equal(overlay.props['aria-modal'], 'true');
+
+    const closeBtn = nodes.find(e => e.type === 'button' && e.props.children === '关闭');
+    closeBtn.props.onClick();
+    render();
+    assert.equal(ft.hasActiveModalTrap(), false, 'UsageDialog 关闭卸载后焦点圈定释放');
+    resetAppHarness();
+});

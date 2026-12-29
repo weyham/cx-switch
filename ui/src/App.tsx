@@ -39,6 +39,7 @@ import {
 } from "./types";
 import { applyBatchOutcomesToTasks } from "./taskMerge";
 import { restoreReturnFocus, type FocusTargetLike } from "./focusRestore";
+import { hasActiveModalTrap } from "./focusTrap";
 import {
   SIDEBAR_DEFAULT_WIDTH,
   SIDEBAR_KEY_STEP,
@@ -89,6 +90,7 @@ function deriveUpdateBadge(appInfo: AppInfo | null): UpdateBadge | null {
 export default function App() {
   const [page, setPage] = useState<Page>("usage");
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
+  const [usageEdit, setUsageEdit] = useState<number | null>(null);
   const [sidebarPref, setSidebarPref] = useState<number>(readInitialSidebarPref);
   const [viewportWidth, setViewportWidth] = useState<number>(readViewportWidth);
   const [sidebarDragging, setSidebarDragging] = useState(false);
@@ -144,6 +146,8 @@ export default function App() {
   }, [page]);
 
   const openSettings = useCallback((tab: SettingsTab) => {
+    // 子弹窗打开期间忽略外部切分类（含托盘 navigate-about），防止弹窗被藏进 inert pane 形成不可见焦点陷阱。
+    if (settingsOpenRef.current && hasActiveModalTrap()) return;
     if (!settingsOpenRef.current) {
       settingsOpenRef.current = true;
       returnPageRef.current = pageRef.current;
@@ -159,6 +163,7 @@ export default function App() {
   const closeSettings = useCallback(() => {
     if (!settingsOpenRef.current) return;
     settingsOpenRef.current = false;
+    setUsageEdit(null);
     setPage(returnPageRef.current);
     setSettingsTab(null);
   }, []);
@@ -231,7 +236,6 @@ export default function App() {
 
   // 设置页状态
   const [rows, setRows] = useState<EntryRow[]>([]);
-  const [usageEdit, setUsageEdit] = useState<number | null>(null);
   const [base, setBase] = useState<ShimConfig>(emptyConfig);
   const [message, setMessage] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [saving, setSaving] = useState(false);

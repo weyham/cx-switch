@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useModalFocusTrap } from "./focusTrap";
 
 // ---------- 类型（与 core/src/config.rs 的 BalanceCfg/CustomSpec 对应） ----------
 
@@ -179,6 +180,7 @@ export default function UsageDialog({
   const [error, setError] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
   const [result, setResult] = useState<TestResult | null>(null);
+  const trapContainerRef = useModalFocusTrap(onClose);
 
   const patch = (p: Partial<FormState>) => setForm((f) => ({ ...f, ...p }));
 
@@ -269,8 +271,8 @@ export default function UsageDialog({
 
   const m = form.mode;
   return (
-    <div className="modal-overlay" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
+    <div className="modal-overlay" role="dialog" aria-modal="true" onClick={onClose}>
+      <div className="modal" onClick={(e) => e.stopPropagation()} ref={trapContainerRef} tabIndex={-1}>
         <div className="page-head">
           <h2>用量查询 · {routeName}</h2>
           <button onClick={onClose}>关闭</button>

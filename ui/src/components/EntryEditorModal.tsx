@@ -18,6 +18,7 @@ import {
 } from "../types";
 import FetchedModelPickerModal from "./FetchedModelPickerModal";
 import ReasoningLevelsEditor from "./ReasoningLevelsEditor";
+import { useModalFocusTrap } from "../focusTrap";
 import { normalizeModelReasoning, REASONING_LEVELS, unknownReasoningLevels } from "../reasoning";
 
 const PRESET_OPTIONS: Array<{ value: Preset | ""; label: string }> = [
@@ -58,6 +59,7 @@ export default function EntryEditorModal({
   const [keyMsg, setKeyMsg] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const trapContainerRef = useModalFocusTrap(onClose);
 
   // 拉取模型列表状态
   const [fetching, setFetching] = useState(false);
@@ -305,7 +307,7 @@ export default function EntryEditorModal({
   return (
     <>
       <div className="modal-overlay" role="dialog" aria-modal="true" aria-label={draft.isNew ? "添加上游入口" : "编辑上游入口"}>
-        <div className="modal entry-editor-modal">
+        <div className="modal entry-editor-modal" ref={trapContainerRef} tabIndex={-1}>
           <div className="page-head">
             <div>
               <h2>{draft.isNew ? "添加上游入口" : `编辑上游入口：${draft.display_name || keyTrimmed}`}</h2>
