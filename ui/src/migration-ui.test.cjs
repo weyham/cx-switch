@@ -3057,3 +3057,208 @@ test('S4 允许显式空 Key 池保存，最后一行可删除且不阻断保存
     assert.deepEqual(saved[0].keys, []);
     assert.equal(closed, 1);
 });
+function p11Inv(id, title, extra = {}) {
+    return {
+        threadId: id, title, project: 'demo', projectSource: 'assignment', parentThreadId: null,
+        cwd: 'C:\\Work', cwdExists: true, modelProvider: 'openai', model: 'm1', reasoningEffort: null,
+        source: 'normal', archived: false, createdAt: null, updatedAt: 1700000000,
+        rolloutPath: null, shardFormat: '.jsonl', shardCount: 1, totalBytes: 100,
+        hasComplexCheckpoint: false, providerMismatch: null, providerIssueKind: null,
+        modelMismatch: null, canMigrate: true, migrateBlockReason: null,
+        staleRootsCount: 0, lineageBreaksCount: 0, oversizedImages: 0, isParentOfOthers: false,
+        ...extra,
+    };
+}
+function p11Diag(id, title, extra = {}) {
+    return task(id, { title, staleRoots: [], lineageBreaks: [], oversizedImages: 0, ...extra });
+}
+const p11RowByTitle = (title) => {
+    const row = nodes.find(e => e.type === 'div' && typeof e.props.className === 'string' &&
+        e.props.className.split(' ')[0] === 'tc-row' && ssr(e).includes(title));
+    assert.ok(row, 'missing row ' + title);
+    return ssr(row);
+};
+const p11GroupHtml = (name) => {
+    const g = nodes.find(e => e.props && e.props['aria-label'] === '项目 ' + name);
+    assert.ok(g, 'missing group ' + name);
+    return ssr(g);
+};
+
+test('P1-1 mergeInventoryAndDiag 以 inventory 归属/cwd 为准且保留补充行，applyBatchOutcomesToTasks 按 outcome+kinds 精确清理', () => {
+    const merge = loadTsModule(path.join(__dirname, 'taskMerge.ts'));
+    const types = loadTsModule(path.join(__dirname, 'types.ts'));
+    const inv = [p11Inv('t-in', '当前标题', { project: null, projectSource: null, cwdExists: null })];
+    const diag = [p11Diag('t-in', '旧诊断标题', {
+        project: '旧目录项目', projectSource: 'assignment', cwdExists: false,
+        modelMismatch: 'old-m', providerMismatch: null,
+    }), p11Diag('t-extra', '补充行', { modelMismatch: 'old-m' })];
+
+    const rows = merge.mergeInventoryAndDiag(inv, diag);
+    assert.equal(rows.length, 2);
+    const inRow = rows.find(r => r.threadId === 't-in');
+    assert.equal(inRow.fromInventory, true);
+    assert.equal(inRow.project, null, 'inv.project=null 不得回退旧 diag.project');
+    assert.equal(inRow.projectSource, null, 'inv.projectSource=null 不得回退旧 diag.projectSource');
+    assert.equal(inRow.cwdExists, null, 'inv.cwdExists=null 不得回退旧 diag.cwdExists');
+    assert.equal(inRow.title, '当前标题');
+    const extraRow = rows.find(r => r.threadId === 't-extra');
+    assert.equal(extraRow.fromInventory, false);
+    assert.equal(extraRow.modelMismatch, 'old-m');
+
+    // 深扫 tasks=[] 时 inv 旧 modelMismatch 不回退进独立可修复集合
+    assert.equal(types.selectableTaskIds([], null).size, 0);
+
+    const t = (id, extra) => p11Diag(id, id, extra);
+    const input = [
+        t('ok-model', { modelMismatch: 'm', providerMismatch: null }),
+        t('ok-mig', { modelMismatch: 'm', providerMismatch: 'old-p' }),
+        t('roots-prov', { staleRoots: [{ path: 'x', action: 'Remove' }], providerMismatch: 'p', modelMismatch: undefined }),
+        t('img-only', { modelMismatch: 'keep-m', oversizedImages: 3 }),
+        t('fail-1', { modelMismatch: 'm-fail' }),
+        t('skip-1', { staleRoots: [{ path: 'y', action: 'Remove' }] }),
+        t('unexec-1', { lineageBreaks: [{ shard: 'a', parentRef: 'b', reason: 'r' }] }),
+        t('unknown-kinds', { modelMismatch: 'm-unknown' }),
+    ];
+    const items = [
+        { threadId: 'ok-model', title: null, project: null, outcome: 'done', details: [] },
+        { threadId: 'ok-mig', title: null, project: null, outcome: 'done', details: [] },
+        { threadId: 'roots-prov', title: null, project: null, outcome: 'done', details: [] },
+        { threadId: 'img-only', title: null, project: null, outcome: 'done', details: [] },
+        { threadId: 'fail-1', title: null, project: null, outcome: 'failed', details: ['err'] },
+        { threadId: 'skip-1', title: null, project: null, outcome: 'skipped', details: ['skip'] },
+        { threadId: 'unknown-kinds', title: null, project: null, outcome: 'done', details: [] },
+        { threadId: 'extra-only', title: null, project: null, outcome: 'skipped', phase: 'enqueue', details: ['入队跳过'] },
+    ];
+    const kinds = new Map([
+        ['ok-model', { model: true }],
+        ['ok-mig', { migration: true }],
+        ['roots-prov', { roots: true }],
+        ['img-only', { images: true }],
+        ['fail-1', { model: true }],
+        ['skip-1', { roots: true }],
+        ['unexec-1', { lineage: true }],
+    ]);
+    const next = merge.applyBatchOutcomesToTasks(input, items, kinds);
+    assert.equal(next.length, input.length, '不得删除任务导致补充行丢失');
+    const byId = Object.fromEntries(next.map(x => [x.threadId, x]));
+    assert.equal(byId['ok-model'].modelMismatch, undefined);
+    assert.equal(byId['ok-mig'].providerMismatch, undefined);
+    assert.equal(byId['roots-prov'].staleRoots.length, 0);
+    assert.equal(byId['roots-prov'].providerMismatch, 'p', '仅修 roots 成功不得清掉 providerMismatch');
+    assert.equal(byId['img-only'].modelMismatch, 'keep-m', '仅图片瘦身成功不得清掉模型故障');
+    assert.equal(byId['fail-1'].modelMismatch, 'm-fail');
+    assert.equal(byId['skip-1'].staleRoots.length, 1);
+    assert.equal(byId['unexec-1'].lineageBreaks.length, 1);
+    assert.equal(byId['unknown-kinds'].modelMismatch, 'm-unknown', '未知 kinds 保守保留诊断');
+
+    const selectable = types.selectableTaskIds(next, null);
+    assert.equal(selectable.has('ok-model'), false);
+    assert.equal(selectable.has('ok-mig'), false);
+    assert.equal(selectable.has('roots-prov'), false);
+    assert.equal(selectable.has('img-only'), true, '图片瘦身成功不影响原有模型故障的可修复资格');
+    assert.equal(selectable.has('fail-1'), true);
+    assert.equal(selectable.has('skip-1'), true);
+    assert.equal(selectable.has('unexec-1'), true);
+});
+
+test('P1-1 批次完成后成功项旧故障 chip 消除且不可重复入队修复，失败/跳过/未执行与补充行保留', async () => {
+    resetAppHarness();
+    queue = { ...queue, codex_running: true, executing: false };
+    inventoryTasks = [
+        p11Inv('ok-m', '修好模型项', { modelMismatch: 'old-m' }),
+        p11Inv('fail-m', '失败模型项', { modelMismatch: 'old-m' }),
+        p11Inv('skip-roots', '跳过目录项', { staleRootsCount: 1 }),
+        p11Inv('keep-unexec', '未执行模型项', { modelMismatch: 'old-m' }),
+    ];
+    tasks = [
+        p11Diag('ok-m', '修好模型项', { modelMismatch: 'old-m' }),
+        p11Diag('fail-m', '失败模型项', { modelMismatch: 'old-m' }),
+        p11Diag('skip-roots', '跳过目录项', { staleRoots: [{ path: 'x', action: 'Remove' }] }),
+        p11Diag('keep-unexec', '未执行模型项', { modelMismatch: 'old-m' }),
+        p11Diag('done-extra', '深扫补充修好项', { modelMismatch: 'old-m' }),
+        p11Diag('diag-only-extra', '深扫补充未执行项', { modelMismatch: 'old-m' }),
+    ];
+    render();
+    await tick();
+    navigate('任务');
+    await tick();
+    await scan();
+    assert.match(html, /当前筛选：独立可修复 6 项/);
+    assert.match(p11RowByTitle('修好模型项'), /模型失效/);
+
+    const k = (extra) => ({ model: false, roots: false, lineage: false, migration: false, images: false, cwd: false, ...extra });
+    const queueItems = [
+        { threadId: 'ok-m', status: 'pending', kinds: k({ model: true }) },
+        { threadId: 'done-extra', status: 'pending', kinds: k({ model: true }) },
+        { threadId: 'fail-m', status: 'pending', kinds: k({ model: true }) },
+        { threadId: 'skip-roots', status: 'pending', kinds: k({ roots: true }) },
+        { threadId: 'keep-unexec', status: 'pending', kinds: k({ model: true }) },
+    ];
+    await setQueue(queueItems, true);
+    await tick();
+    // 模拟后端执行结算后从队列剪枝（done/failed/skipped 移除，未执行保留 pending）
+    queue = {
+        ...queue,
+        queue: {
+            targetModel: 'selected-model',
+            items: [{ threadId: 'keep-unexec', title: '未执行模型项', status: 'pending', kinds: k({ model: true }) }],
+        },
+    };
+
+    events['auto-repair-batch-finished']?.({
+        payload: {
+            done: 2, failed: 1, skipped: 1, remaining: 1, elapsedMs: 120, paused: true,
+            items: [
+                { threadId: 'ok-m', title: '修好模型项', project: 'demo', outcome: 'done', details: [] },
+                { threadId: 'done-extra', title: '深扫补充修好项', project: null, outcome: 'done', details: [] },
+                { threadId: 'fail-m', title: '失败模型项', project: 'demo', outcome: 'failed', details: ['boom'] },
+                { threadId: 'skip-roots', title: '跳过目录项', project: 'demo', outcome: 'skipped', details: ['complex'] },
+            ],
+        },
+    });
+    await tick();
+    await tick();
+
+    assert.doesNotMatch(p11RowByTitle('修好模型项'), /模型失效/, 'done 后旧模型失效 chip 必须消除');
+    assert.match(p11RowByTitle('深扫补充修好项'), /深扫补充修好项/);
+    assert.doesNotMatch(p11RowByTitle('深扫补充修好项'), /模型失效/, 'fromInventory:false 补充行保留但已清故障');
+
+    assert.match(p11RowByTitle('失败模型项'), /模型失效/);
+    assert.match(p11RowByTitle('跳过目录项'), /目录失效/);
+    assert.match(p11RowByTitle('未执行模型项'), /模型失效/);
+    assert.match(p11RowByTitle('深扫补充未执行项'), /模型失效/);
+    assert.match(html, /当前筛选：独立可修复 3 项/);
+
+    // 即便仅对已成功项做管理勾选（排除其他仍在选中的未执行项干扰），也不能再次进入独立修复
+    if (box('深扫补充未执行项').checked) {
+        box('深扫补充未执行项').onChange();
+        render();
+    }
+    box('修好模型项').onChange();
+    render();
+    assert.equal(box('修好模型项').checked, true);
+    const repairBtn = nodes.find(e => e.type === 'button' && /^(排队)?修复所选/.test([].concat(e.props.children).join('')));
+    assert.match([].concat(repairBtn.props.children).join(''), /\(0\)$/);
+    assert.equal(repairBtn.props.disabled, true);
+    await repairBtn.props.onClick();
+    await tick();
+    assert.equal(callArgs('enqueue_unified_repairs').length, 0);
+});
+
+test('P1-1 列表中 inventory 的 project/projectSource/cwdExists 为 null 时不回退旧 diag 值', async () => {
+    resetAppHarness();
+    inventoryTasks = [p11Inv('attr-t', '归属测试项', { project: null, projectSource: null, cwdExists: null })];
+    tasks = [p11Diag('attr-t', '旧诊断标题', {
+        project: '旧项目组', projectSource: 'assignment', cwdExists: false,
+    })];
+    render();
+    await tick();
+    navigate('任务');
+    await tick();
+    await scan();
+
+    assert.ok(p11GroupHtml('未归属项目').includes('归属测试项'), 'project=null 应归入未归属项目组');
+    const oldGroup = nodes.find(e => e.props && e.props['aria-label'] === '项目 旧项目组');
+    assert.ok(!oldGroup || !ssr(oldGroup).includes('归属测试项'));
+    assert.doesNotMatch(p11RowByTitle('归属测试项'), /工作目录不存在/, 'cwdExists=null 不得回退旧 diag false');
+});

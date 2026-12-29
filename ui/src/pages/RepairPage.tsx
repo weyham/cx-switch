@@ -29,6 +29,7 @@ import {
 } from "../types";
 import { shortThreadId } from "./RepairLogPage";
 import { taskSeverity } from "../repairSeverity";
+import { mergeInventoryAndDiag, type MergedTaskRow } from "../taskMerge";
 
 function formatMb(bytes: number): string {
   if (bytes <= 0) return "0 MB";
@@ -61,31 +62,7 @@ type BackupModeChoice = "keep" | "older" | "all";
 type TaskViewTab = "active" | "archived" | "all";
 type TaskStatusFilter = "all" | "healthy" | "needs_repair" | "complex" | "has_images" | "cwd_missing";
 
-interface UnifiedListRow {
-  threadId: string;
-  title: string | null;
-  project: string | null;
-  modelProvider: string | null;
-  model: string | null;
-  projectSource: import("../types").ProjectSource | null;
-  parentThreadId: string | null;
-  cwdExists: boolean | null;
-  shardFormat: string | null;
-  totalBytes: number | null;
-  updatedAt: number | null;
-  archived: boolean;
-  hasComplexCheckpoint: boolean;
-  isParentOfOthers: boolean;
-  providerMismatch: string | null;
-  providerIssueKind: "missing" | "unavailable" | null;
-  modelMismatch: string | null;
-  staleRootsCount: number;
-  lineageBreaksCount: number;
-  oversizedImages: number;
-  fromInventory: boolean;
-  diag: UnifiedTask | null;
-  inv: TaskSummary | null;
-}
+type UnifiedListRow = MergedTaskRow;
 
 /// 仅统计真正的待修复项（提供商差异交由更改提供商处理，超大历史图片瘦身作为独立专项优化）。
 function rowHasIssue(r: UnifiedListRow): boolean {
@@ -816,70 +793,7 @@ export default function RepairPage({
   };
 
   // ---------- 合并盘点清单与深度诊断结果（单一事实源列表） ----------
-  const diagMap = new Map<string, UnifiedTask>();
-  for (const d of tasks ?? []) {
-    diagMap.set(d.threadId, d);
-  }
-  const mergedRows: UnifiedListRow[] = [];
-  const seenIds = new Set<string>();
-  for (const inv of inventory ?? []) {
-    const diag = diagMap.get(inv.threadId) ?? null;
-    seenIds.add(inv.threadId);
-    mergedRows.push({
-      threadId: inv.threadId,
-      title: inv.title ?? diag?.title ?? null,
-      project: inv.project ?? diag?.project ?? null,
-      modelProvider: inv.modelProvider,
-      model: inv.model,
-      projectSource: inv.projectSource ?? diag?.projectSource ?? null,
-      parentThreadId: inv.parentThreadId ?? diag?.parentThreadId ?? null,
-      cwdExists: inv.cwdExists ?? diag?.cwdExists ?? null,
-      shardFormat: inv.shardFormat,
-      totalBytes: inv.totalBytes,
-      updatedAt: inv.updatedAt,
-      archived: inv.archived || diag?.archived === true,
-      hasComplexCheckpoint: inv.hasComplexCheckpoint,
-      isParentOfOthers: inv.isParentOfOthers,
-      providerMismatch: diag?.providerMismatch ?? inv.providerMismatch,
-      providerIssueKind: diag?.providerIssueKind ?? inv.providerIssueKind ?? null,
-      modelMismatch: diag?.modelMismatch ?? inv.modelMismatch,
-      staleRootsCount: diag ? diag.staleRoots.length : inv.staleRootsCount,
-      lineageBreaksCount: diag ? diag.lineageBreaks.length : inv.lineageBreaksCount,
-      oversizedImages: diag ? diag.oversizedImages : inv.oversizedImages,
-      fromInventory: true,
-      diag,
-      inv,
-    });
-  }
-  // 深度诊断结果中若有未出现在盘点列表里的项，直接并入同一列表（绝不渲染第二张冗余表）
-  for (const diag of tasks ?? []) {
-    if (seenIds.has(diag.threadId)) continue;
-    mergedRows.push({
-      threadId: diag.threadId,
-      title: diag.title ?? null,
-      project: diag.project ?? null,
-      modelProvider: null,
-      model: null,
-      projectSource: diag.projectSource ?? null,
-      parentThreadId: diag.parentThreadId ?? null,
-      cwdExists: diag.cwdExists ?? null,
-      shardFormat: null,
-      totalBytes: null,
-      updatedAt: null,
-      archived: diag.archived === true,
-      hasComplexCheckpoint: false,
-      isParentOfOthers: false,
-      providerMismatch: diag.providerMismatch ?? null,
-      providerIssueKind: diag.providerIssueKind ?? null,
-      modelMismatch: diag.modelMismatch ?? null,
-      staleRootsCount: diag.staleRoots.length,
-      lineageBreaksCount: diag.lineageBreaks.length,
-      oversizedImages: diag.oversizedImages,
-      fromInventory: false,
-      diag,
-      inv: null,
-    });
-  }
+  const mergedRows: UnifiedListRow[] = mergeInventoryAndDiag(inventory, tasks);
 
   const providerSet = new Set<string>();
   for (const r of mergedRows) {

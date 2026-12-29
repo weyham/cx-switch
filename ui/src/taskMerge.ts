@@ -1,0 +1,149 @@
+import type {
+  AutoQueueItem,
+  BatchRepairEntry,
+  ProjectSource,
+  TaskSummary,
+  UnifiedTask,
+} from "./types";
+
+export interface MergedTaskRow {
+  threadId: string;
+  title: string | null;
+  project: string | null;
+  modelProvider: string | null;
+  model: string | null;
+  projectSource: ProjectSource | null;
+  parentThreadId: string | null;
+  cwdExists: boolean | null;
+  shardFormat: string | null;
+  totalBytes: number | null;
+  updatedAt: number | null;
+  archived: boolean;
+  hasComplexCheckpoint: boolean;
+  isParentOfOthers: boolean;
+  providerMismatch: string | null;
+  providerIssueKind: "missing" | "unavailable" | null;
+  modelMismatch: string | null;
+  staleRootsCount: number;
+  lineageBreaksCount: number;
+  oversizedImages: number;
+  fromInventory: boolean;
+  diag: UnifiedTask | null;
+  inv: TaskSummary | null;
+}
+
+/**
+ * 合并当前盘点与最近一次深扫：
+ * - inventory 行中归属、项目、cwd、归档等当前事实一律以 inv 为准（null 为有效值，不回退旧 diag）；
+ * - 深诊故障项在有 diag 时以 diag 为准，无 diag 时才回退 inv 计数；
+ * - 不在 inventory 中的深扫补充行保留并照常展示。
+ */
+export function mergeInventoryAndDiag(
+  inventory: readonly TaskSummary[] | null | undefined,
+  tasks: readonly UnifiedTask[] | null | undefined,
+): MergedTaskRow[] {
+  const diagMap = new Map<string, UnifiedTask>();
+  for (const d of tasks ?? []) diagMap.set(d.threadId, d);
+
+  const rows: MergedTaskRow[] = [];
+  const seenIds = new Set<string>();
+  for (const inv of inventory ?? []) {
+    const diag = diagMap.get(inv.threadId) ?? null;
+    seenIds.add(inv.threadId);
+    rows.push({
+      threadId: inv.threadId,
+      title: inv.title ?? null,
+      project: inv.project ?? null,
+      modelProvider: inv.modelProvider ?? null,
+      model: inv.model ?? null,
+      projectSource: inv.projectSource ?? null,
+      parentThreadId: inv.parentThreadId ?? null,
+      cwdExists: inv.cwdExists ?? null,
+      shardFormat: inv.shardFormat ?? null,
+      totalBytes: inv.totalBytes ?? null,
+      updatedAt: inv.updatedAt ?? null,
+      archived: inv.archived,
+      hasComplexCheckpoint: inv.hasComplexCheckpoint,
+      isParentOfOthers: inv.isParentOfOthers,
+      providerMismatch: diag ? (diag.providerMismatch ?? null) : (inv.providerMismatch ?? null),
+      providerIssueKind: diag ? (diag.providerIssueKind ?? null) : (inv.providerIssueKind ?? null),
+      modelMismatch: diag ? (diag.modelMismatch ?? null) : (inv.modelMismatch ?? null),
+      staleRootsCount: diag ? diag.staleRoots.length : inv.staleRootsCount,
+      lineageBreaksCount: diag ? diag.lineageBreaks.length : inv.lineageBreaksCount,
+      oversizedImages: diag ? diag.oversizedImages : inv.oversizedImages,
+      fromInventory: true,
+      diag,
+      inv,
+    });
+  }
+
+  for (const diag of tasks ?? []) {
+    if (seenIds.has(diag.threadId)) continue;
+    rows.push({
+      threadId: diag.threadId,
+      title: diag.title ?? null,
+      project: diag.project ?? null,
+      modelProvider: null,
+      model: null,
+      projectSource: diag.projectSource ?? null,
+      parentThreadId: diag.parentThreadId ?? null,
+      cwdExists: diag.cwdExists ?? null,
+      shardFormat: null,
+      totalBytes: null,
+      updatedAt: null,
+      archived: diag.archived === true,
+      hasComplexCheckpoint: false,
+      isParentOfOthers: false,
+      providerMismatch: diag.providerMismatch ?? null,
+      providerIssueKind: diag.providerIssueKind ?? null,
+      modelMismatch: diag.modelMismatch ?? null,
+      staleRootsCount: diag.staleRoots.length,
+      lineageBreaksCount: diag.lineageBreaks.length,
+      oversizedImages: diag.oversizedImages,
+      fromInventory: false,
+      diag,
+      inv: null,
+    });
+  }
+  return rows;
+}
+
+/**
+ * 按批次实际结算结果（而非仅 threadIds）更新深扫快照：
+ * - 仅 outcome === "done" 且非入队跳过的项视为执行成功；
+ * - 按入队时记录的 kinds 只清理对应已成功修复门类，避免误清未执行/未请求的门类；
+ * - 失败、跳过、未执行、未知 kinds 的项保守保留原诊断，也不删除任何深扫条目（保留补充行）。
+ */
+export function applyBatchOutcomesToTasks(
+  tasks: UnifiedTask[] | null,
+  items: readonly BatchRepairEntry[],
+  kindsByThreadId?: ReadonlyMap<string, AutoQueueItem["kinds"]>,
+): UnifiedTask[] | null {
+  if (!tasks || tasks.length === 0 || items.length === 0) return tasks;
+  const doneIds = new Set<string>();
+  for (const item of items) {
+    if (item.phase !== "enqueue" && item.outcome === "done") doneIds.add(item.threadId);
+  }
+  if (doneIds.size === 0) return tasks;
+
+  let changed = false;
+  const next = tasks.map((t) => {
+    if (!doneIds.has(t.threadId)) return t;
+    const kinds = kindsByThreadId?.get(t.threadId);
+    if (!kinds) return t;
+    const clearModel = Boolean(kinds.model || kinds.migration);
+    const clearProvider = Boolean(kinds.migration);
+    const clearRoots = Boolean(kinds.roots);
+    const clearLineage = Boolean(kinds.lineage);
+    if (!clearModel && !clearProvider && !clearRoots && !clearLineage) return t;
+    changed = true;
+    return {
+      ...t,
+      ...(clearModel ? { modelMismatch: undefined } : {}),
+      ...(clearProvider ? { providerMismatch: undefined, providerIssueKind: null } : {}),
+      ...(clearRoots ? { staleRoots: [] } : {}),
+      ...(clearLineage ? { lineageBreaks: [] } : {}),
+    };
+  });
+  return changed ? next : tasks;
+}
