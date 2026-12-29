@@ -26,6 +26,7 @@ let enqueueProviderChangeMock = null;
 let migrationOptionsMock = null;
 let unifiedScanMock = null;
 let appInfoMock = null;
+let taskDetailMock = null;
 let validationMock = null;
 let imageListMock = null;
 let imageSlimSubmitMock = null;
@@ -115,7 +116,9 @@ const mocks = {
                     outcomes: args.threadIds.map((id) => ({ threadId: id, status: 'done', error: null, backupPath: null })),
                 };
                 case 'export_tasks_report': return 'report.json';
-                case 'get_codex_task_detail': return { summary: inventoryTasks.find((t) => t.threadId === args?.threadId) ?? inventoryTasks[0], shardFiles: [], staleRoots: [], lineageBreaks: [], replayError: null };
+                case 'get_codex_task_detail':
+                    if (taskDetailMock) return taskDetailMock(args);
+                    return { summary: inventoryTasks.find((t) => t.threadId === args?.threadId) ?? inventoryTasks[0], shardFiles: [], staleRoots: [], lineageBreaks: [], replayError: null };
                 case 'get_migration_target_options':
                     if (migrationOptionsMock) return migrationOptionsMock(args);
                     return { targetProvider: args?.targetProvider ?? target, defaultModel: 'selected-model', candidateModels: ['selected-model'], missingKeyWarning: null, sourceNote: '' };
@@ -215,6 +218,7 @@ function resetAppHarness() {
     migrationOptionsMock = null;
     unifiedScanMock = null;
     appInfoMock = null;
+    taskDetailMock = null;
     validationMock = null;
     imageListMock = null;
     imageSlimSubmitMock = null;
@@ -2685,4 +2689,137 @@ test('S2 更新角标由 appInfo 直接派生，有更新/待安装/需手动下
         assert.equal(settingsBtn().title, expectedTitle, status);
         assert.equal(dot(), expectedDot, status);
     }
+});
+function s3Summary(id, title) {
+    return {
+        threadId: id, title, project: 'demo', projectSource: 'assignment',
+        cwd: 'C:\\Work', cwdExists: true, modelProvider: 'openai', model: 'm1', reasoningEffort: 'high',
+        source: 'normal', archived: false, createdAt: null, updatedAt: null, rolloutPath: null,
+        shardFormat: '.jsonl', shardCount: 1, totalBytes: 100, hasComplexCheckpoint: false,
+        providerMismatch: null, modelMismatch: null, canMigrate: true, migrateBlockReason: null,
+        staleRootsCount: 0, lineageBreaksCount: 0, oversizedImages: 0, isParentOfOthers: false,
+    };
+}
+function s3Detail(id, title) {
+    return { summary: s3Summary(id, title), shardFiles: [], staleRoots: [], lineageBreaks: [], replayError: null };
+}
+function findInTree(el, pred) {
+    if (!el || typeof el !== 'object') return null;
+    if (pred(el)) return el;
+    for (const c of [].concat(el.props?.children ?? [])) {
+        const hit = findInTree(c, pred);
+        if (hit) return hit;
+    }
+    return null;
+}
+const drawerRoot = () => nodes.find(e => e.type === 'aside' && e.props['aria-label'] === '任务详情');
+const drawerHtml = () => (drawerRoot() ? ssr(drawerRoot()) : '');
+function drawerBtn(text) {
+    const root = drawerRoot();
+    assert.ok(root, 'drawer should exist');
+    const btn = findInTree(root, e => e.type === 'button' && [].concat(e.props.children).join('') === text);
+    assert.ok(btn, 'drawer button ' + text);
+    return btn.props;
+}
+function rowDetailBtn(tid) {
+    const rows = nodes.filter(e => e.type === 'div' && typeof e.props.className === 'string' && e.props.className.split(' ').includes('tc-row'));
+    const row = rows.find(r => findInTree(r, e => e.type === 'button' && e.props['aria-label'] === '诊断任务 ' + tid));
+    assert.ok(row, 'row for ' + tid);
+    const btn = findInTree(row, e => e.type === 'button' && e.props.children === '详情');
+    assert.ok(btn, 'detail button for ' + tid);
+    return btn.props;
+}
+
+test('S3 详情抽屉 A→B 快速切换慢返回 A 不覆盖 B，抽屉操作只作用于 B', async () => {
+    resetAppHarness();
+    queue = { ...queue, codex_running: false };
+    inventoryTasks = [s3Summary('thread-a', '任务甲-A'), s3Summary('thread-b', '任务乙-B')];
+    const pending = {};
+    taskDetailMock = ({ threadId }) => new Promise((resolve, reject) => {
+        (pending[threadId] ??= []).push({ resolve, reject });
+    });
+    render();
+    await tick();
+    navigate('任务');
+    await tick();
+
+    rowDetailBtn('thread-a').onClick();
+    await tick();
+    rowDetailBtn('thread-b').onClick();
+    await tick();
+    assert.deepEqual(callArgs('get_codex_task_detail').map(c => c.threadId), ['thread-a', 'thread-b']);
+
+    pending['thread-b'].shift().resolve(s3Detail('thread-b', '任务乙-B'));
+    await tick();
+    await tick();
+    assert.match(drawerHtml(), /任务乙-B/);
+
+    pending['thread-a'].shift().resolve(s3Detail('thread-a', '任务甲-A'));
+    await tick();
+    await tick();
+    assert.ok(drawerRoot());
+    assert.match(drawerHtml(), /任务乙-B/);
+    assert.doesNotMatch(drawerHtml(), /任务甲-A/);
+    assert.match(drawerHtml(), /<code>thread-b<\/code>/);
+
+    drawerBtn('归档').onClick();
+    await tick();
+    await tick();
+    const manageCalls = callArgs('manage_codex_tasks');
+    assert.ok(manageCalls.length >= 1);
+    assert.equal(manageCalls.at(-1).action, 'archive');
+    assert.deepEqual(manageCalls.at(-1).threadIds, ['thread-b']);
+    if (pending['thread-b']?.length) {
+        pending['thread-b'].shift().resolve(s3Detail('thread-b', '任务乙-B'));
+        await tick();
+        await tick();
+    }
+
+    drawerBtn('诊断此任务').onClick();
+    await tick();
+    await tick();
+    assert.deepEqual(callArgs('scan_unified').at(-1), { input: 'thread-b', includeArchived: false });
+});
+
+test('S3 详情抽屉迟到错误不覆盖当前任务，关闭与 panel-hidden 使在途请求失效', async () => {
+    resetAppHarness();
+    queue = { ...queue, codex_running: false };
+    inventoryTasks = [s3Summary('thread-a', '任务甲-A'), s3Summary('thread-b', '任务乙-B')];
+    const pending = {};
+    taskDetailMock = ({ threadId }) => new Promise((resolve, reject) => {
+        (pending[threadId] ??= []).push({ resolve, reject });
+    });
+    render();
+    await tick();
+    navigate('任务');
+    await tick();
+
+    rowDetailBtn('thread-a').onClick();
+    await tick();
+    rowDetailBtn('thread-b').onClick();
+    await tick();
+    pending['thread-b'].shift().resolve(s3Detail('thread-b', '任务乙-B'));
+    await tick();
+    pending['thread-a'].shift().reject('stale-error-A');
+    await tick();
+    await tick();
+    assert.doesNotMatch(drawerHtml(), /stale-error-A/);
+    assert.match(drawerHtml(), /任务乙-B/);
+
+    drawerBtn('关闭').onClick();
+    render();
+    assert.equal(drawerRoot(), undefined);
+
+    rowDetailBtn('thread-a').onClick();
+    await tick();
+    assert.ok(drawerRoot());
+    assert.ok(pending['thread-a'].length === 1);
+    events['panel-hidden']?.();
+    await tick();
+    await tick();
+    assert.equal(drawerRoot(), undefined);
+    pending['thread-a'].shift().resolve(s3Detail('thread-a', '任务甲-A'));
+    await tick();
+    await tick();
+    assert.equal(drawerRoot(), undefined);
 });

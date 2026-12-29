@@ -621,6 +621,7 @@ export default function RepairPage({
   const prevExecutingRef = useRef(false);
   const lastRefreshSeqRef = useRef(0);
   const lastHiddenSeqRef = useRef(0);
+  const detailSeqRef = useRef(0);
 
   // ---------- 任务详情抽屉 ----------
   const [detailOpenId, setDetailOpenId] = useState<string | null>(null);
@@ -675,18 +676,29 @@ export default function RepairPage({
     [onScan, viewTab, autoQueue, input],
   );
 
+  const closeDetail = useCallback(() => {
+    detailSeqRef.current += 1;
+    setDetailOpenId(null);
+    setDetailData(null);
+    setDetailError(null);
+    setDetailLoading(false);
+  }, []);
+
   const openDetail = useCallback(async (threadId: string) => {
+    const seq = ++detailSeqRef.current;
     setDetailOpenId(threadId);
     setDetailLoading(true);
     setDetailError(null);
     setDetailData(null);
     try {
       const detail = await invoke<TaskDetail>("get_codex_task_detail", { threadId });
+      if (seq !== detailSeqRef.current) return;
       setDetailData(detail);
     } catch (e) {
+      if (seq !== detailSeqRef.current) return;
       setDetailError(`${e}`);
     } finally {
-      setDetailLoading(false);
+      if (seq === detailSeqRef.current) setDetailLoading(false);
     }
   }, []);
 
@@ -715,9 +727,7 @@ export default function RepairPage({
   useEffect(() => {
     if (panelHiddenSeq > lastHiddenSeqRef.current) {
       lastHiddenSeqRef.current = panelHiddenSeq;
-      setDetailOpenId(null);
-      setDetailData(null);
-      setDetailError(null);
+      closeDetail();
       setChangeProviderIds(null);
       setDeleteTargetIds(null);
       setImagePreviewId(null);
@@ -725,7 +735,7 @@ export default function RepairPage({
       setBatchMessage(null);
       setSelectedIds([]);
     }
-  }, [panelHiddenSeq]);
+  }, [panelHiddenSeq, closeDetail]);
 
   const runManageAction = async (
     action: "archive" | "unarchive" | "delete" | "rename",
@@ -762,7 +772,7 @@ export default function RepairPage({
       if (action === "delete") {
         setSelectedIds((ids) => ids.filter((id) => !threadIds.includes(id)));
         if (detailOpenId && threadIds.includes(detailOpenId)) {
-          setDetailOpenId(null);
+          closeDetail();
         }
       }
       await loadInventory();
@@ -1009,6 +1019,10 @@ export default function RepairPage({
         ? "请先勾选可修复任务"
         : undefined;
   const mgmtDisabledTitle = codexDisabledTitle ?? (manageSelectedIds.length === 0 ? "请先勾选任务" : undefined);
+  const detailForDrawer =
+    detailData && detailOpenId && detailData.summary.threadId === detailOpenId ? detailData : null;
+  const canActOnDetail = (tid: string) =>
+    Boolean(detailOpenId && detailForDrawer && tid === detailOpenId);
 
   return (
     <div className="page-body tc-page">
@@ -1587,32 +1601,43 @@ export default function RepairPage({
 
       {detailOpenId && (
         <TaskDetailDrawer
-          detail={detailData}
+          detail={detailForDrawer}
           loading={detailLoading}
           error={detailError}
           codexRunning={codexRunning}
           actionBusy={actionBusy}
-          onClose={() => setDetailOpenId(null)}
+          onClose={closeDetail}
           onScanSingle={(tid) => {
-            setDetailOpenId(null);
+            if (!canActOnDetail(tid)) return;
+            closeDetail();
             setInput(tid);
             void handleScan(true, tid);
           }}
           onPreviewSingle={(tid) => {
-            setDetailOpenId(null);
+            if (!canActOnDetail(tid)) return;
+            closeDetail();
             setInput(tid);
             void onPreview(tid);
           }}
           onOpenChangeProvider={(tid) => {
-            setDetailOpenId(null);
+            if (!canActOnDetail(tid)) return;
+            closeDetail();
             setChangeProviderIds([tid]);
           }}
-          onRename={(tid, name) => runManageAction("rename", [tid], name)}
-          onArchiveToggle={(tid, archive) =>
-            runManageAction(archive ? "archive" : "unarchive", [tid])
-          }
-          onOpenFolder={handleOpenFolder}
+          onRename={async (tid, name) => {
+            if (!canActOnDetail(tid)) return;
+            await runManageAction("rename", [tid], name);
+          }}
+          onArchiveToggle={async (tid, archive) => {
+            if (!canActOnDetail(tid)) return;
+            await runManageAction(archive ? "archive" : "unarchive", [tid]);
+          }}
+          onOpenFolder={async (tid) => {
+            if (!canActOnDetail(tid)) return;
+            await handleOpenFolder(tid);
+          }}
           onRequestDelete={(tid) => {
+            if (!canActOnDetail(tid)) return;
             setBackupBeforeDelete(false);
             setDeleteTargetIds([tid]);
           }}
