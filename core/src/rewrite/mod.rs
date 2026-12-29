@@ -111,15 +111,35 @@ impl ModelSettings {
     }
 }
 
+const MAX_CATALOG_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// 可选文件内容指纹：缺失或不可读使用固定标记哈希，与空文件内容哈希区分（与 from_settings 容忍缺失语义一致）。
+fn optional_file_hash(path: &std::path::Path, max_bytes: u64) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    match crate::config::read_bounded_bytes(path, max_bytes) {
+        Some(bytes) => {
+            let mut hasher = Sha256::new();
+            hasher.update(b"present\0");
+            hasher.update(&bytes);
+            hasher.finalize().into()
+        }
+        None => Sha256::digest(b"absent").into(),
+    }
+}
+
 #[derive(Debug)]
 struct CachedModelInfo {
     settings: ModelSettings,
-    catalog_stamp: Option<(std::time::SystemTime, u64)>,
-    config_stamp: Option<(std::time::SystemTime, u64)>,
+    /// `None` 表示未配置目录文件；`Some` 为目录文件的内容或缺失标记哈希。
+    catalog_hash: Option<[u8; 32]>,
+    /// 仅 openai 默认 provider 时读取 `models_cache.json`，记录其内容或缺失标记哈希。
+    models_cache_hash: Option<[u8; 32]>,
+    config_hash: [u8; 32],
     info: ModelInfo,
 }
 
-/// 缓存 `ModelInfo`：`config.toml` 与目录文件 stamp 未变化时直接返回缓存，不重读文件或解析 TOML/JSON。
+/// 缓存 `ModelInfo`：按 SHA-256 内容指纹判断 `config.toml`、目录文件与 `models_cache.json` 是否变化。
+/// 内容未变时直接返回缓存，不重解析 TOML/JSON；`config.toml` 读取失败时 fail closed 返回 `None`。
 #[derive(Debug)]
 pub struct ModelInfoCache {
     codex_home: std::path::PathBuf,
@@ -135,38 +155,42 @@ impl ModelInfoCache {
     }
 
     pub fn get(&self) -> Option<ModelInfo> {
-        let stamp_of = |p: std::path::PathBuf| {
-            std::fs::metadata(p)
-                .ok()
-                .and_then(|m| Some((m.modified().ok()?, m.len())))
+        let catalog_hash_of = |rel: Option<&str>| {
+            rel.map(|rel| optional_file_hash(&self.codex_home.join(rel), MAX_CATALOG_FILE_BYTES))
         };
+        let models_cache_hash_of = |provider: &str| {
+            (provider == "openai").then(|| {
+                optional_file_hash(
+                    &self.codex_home.join("models_cache.json"),
+                    MAX_CATALOG_FILE_BYTES,
+                )
+            })
+        };
+
         let cfg_path = self.codex_home.join("config.toml");
-        let cfg_stamp = stamp_of(cfg_path);
+        let cfg_hash =
+            crate::config::bounded_file_sha256(&cfg_path, crate::config::MAX_CONFIG_FILE_BYTES)?;
         {
             let guard = self.inner.lock().unwrap();
             if let Some(cache) = guard.as_ref() {
-                if cache.config_stamp == cfg_stamp {
-                    let cat_stamp = cache
-                        .settings
-                        .model_catalog_json
-                        .as_ref()
-                        .and_then(|rel| stamp_of(self.codex_home.join(rel)));
-                    if cache.catalog_stamp == cat_stamp {
+                if cache.config_hash == cfg_hash {
+                    let cat_hash = catalog_hash_of(cache.settings.model_catalog_json.as_deref());
+                    let mc_hash = models_cache_hash_of(&cache.info.default_provider);
+                    if cache.catalog_hash == cat_hash && cache.models_cache_hash == mc_hash {
                         return Some(cache.info.clone());
                     }
                 }
             }
         }
         let settings = ModelSettings::load(&self.codex_home)?;
-        let catalog_stamp = settings
-            .model_catalog_json
-            .as_ref()
-            .and_then(|path| stamp_of(self.codex_home.join(path)));
         let info = ModelInfo::from_settings(&self.codex_home, &settings)?;
+        let catalog_hash = catalog_hash_of(settings.model_catalog_json.as_deref());
+        let models_cache_hash = models_cache_hash_of(&info.default_provider);
         *self.inner.lock().unwrap() = Some(CachedModelInfo {
             settings,
-            catalog_stamp,
-            config_stamp: cfg_stamp,
+            catalog_hash,
+            models_cache_hash,
+            config_hash: cfg_hash,
             info: info.clone(),
         });
         Some(info)
@@ -960,6 +984,107 @@ model_catalog_json = "models.json"
             cache.get().unwrap().available_models,
             HashSet::from(["glm-5.3".to_string(), "deepseek-v4-pro".to_string()])
         );
+    }
+
+    #[test]
+    fn model_info_cache_fingerprint_equal_length_writes_and_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let cfg = home.join("config.toml");
+        std::fs::write(
+            &cfg,
+            "model='m'\nmodel_provider='alpha'\nmodel_catalog_json='models.json'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("models.json"),
+            r#"{"models":[{"slug":"model-a1"}]}"#,
+        )
+        .unwrap();
+        let cache = ModelInfoCache::new(home.to_path_buf());
+
+        reset_test_model_info_builds();
+        assert_eq!(cache.get().unwrap().default_provider, "alpha");
+        let initial_builds = test_model_info_builds();
+        for _ in 0..20 {
+            assert_eq!(cache.get().unwrap().default_provider, "alpha");
+        }
+        assert_eq!(
+            test_model_info_builds(),
+            initial_builds,
+            "内容指纹未变时必须命中缓存而不重解析 TOML/JSON"
+        );
+
+        for i in 0..50 {
+            let provider = if i % 2 == 0 { "alpha" } else { "bravo" };
+            std::fs::write(
+                &cfg,
+                format!(
+                    "model='m'\nmodel_provider='{provider}'\nmodel_catalog_json='models.json'\n"
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                cache.get().unwrap().default_provider,
+                provider,
+                "等长 config.toml 连写不得返回旧缓存（第 {i} 轮）"
+            );
+        }
+
+        for i in 0..50 {
+            let slug = if i % 2 == 0 { "model-a1" } else { "model-b2" };
+            let other = if i % 2 == 0 { "model-b2" } else { "model-a1" };
+            std::fs::write(
+                home.join("models.json"),
+                format!(r#"{{"models":[{{"slug":"{slug}"}}]}}"#),
+            )
+            .unwrap();
+            let info = cache.get().unwrap();
+            assert!(
+                info.available_models.contains(slug),
+                "目录等长连写后必须立即可见 {slug}（第 {i} 轮）"
+            );
+            assert!(
+                !info.available_models.contains(other),
+                "目录等长连写后不得残留上一轮的 {other}（第 {i} 轮）"
+            );
+        }
+
+        std::fs::remove_file(&cfg).unwrap();
+        assert!(
+            cache.get().is_none(),
+            "config.toml 删除后必须 fail closed，不得返回旧缓存"
+        );
+        std::fs::write(&cfg, "model='m'\nmodel_provider='alpha'\n").unwrap();
+        assert_eq!(cache.get().unwrap().default_provider, "alpha");
+        std::fs::write(&cfg, "model='m'\nmodel_provider='").unwrap();
+        assert!(cache.get().is_none(), "非法 TOML 不得命中旧缓存");
+    }
+
+    #[test]
+    fn model_info_cache_fingerprint_tracks_openai_models_cache_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::write(
+            home.join("config.toml"),
+            "model='gpt-base'\nmodel_provider='openai'\n",
+        )
+        .unwrap();
+        let cache = ModelInfoCache::new(home.to_path_buf());
+        for i in 0..32 {
+            let slug = if i % 2 == 0 { "cache-m1" } else { "cache-m2" };
+            let other = if i % 2 == 0 { "cache-m2" } else { "cache-m1" };
+            std::fs::write(
+                home.join("models_cache.json"),
+                format!(r#"{{"models":[{{"slug":"{slug}"}}]}}"#),
+            )
+            .unwrap();
+            let info = cache.get().unwrap();
+            assert!(
+                info.available_models.contains(slug) && !info.available_models.contains(other),
+                "models_cache.json 等长连写必须反映到可用模型（第 {i} 轮）"
+            );
+        }
     }
     #[test]
     fn empty_text_message_is_dropped() {

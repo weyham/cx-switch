@@ -543,9 +543,14 @@ fn resolve_effective_model_target(
     }
 }
 
-fn config_file_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.modified().ok()?, meta.len()))
+/// 显式迁移 guard 配置一致性：起始指纹必须存在（进入时已可读）且当前内容哈希完全一致。
+fn config_content_unchanged(path: &Path, initial: Option<[u8; 32]>) -> bool {
+    initial
+        .zip(crate::config::bounded_file_sha256(
+            path,
+            crate::config::MAX_CONFIG_FILE_BYTES,
+        ))
+        .is_some_and(|(before, now)| before == now)
 }
 
 struct CwdRepairRunner<'a> {
@@ -1835,19 +1840,22 @@ impl AutoRepair {
                         default_model: tm.clone(),
                         available_models: [tm.clone()].into_iter().collect(),
                     };
-                    // 进入事务前一次性确认目标已登记并记录 config.toml stamp；guard 内只做轻量 stamp
-                    // 校验（配置变更即 fail-closed 中止），避免每次 guard 重读解析 TOML。
+                    // 进入事务前一次性确认目标已登记并记录 config.toml 内容指纹；guard 内只做轻量内容哈希
+                    // 校验（配置变更或不可读即 fail-closed 中止），避免每次 guard 重解析 TOML。
                     let (_, _, reg_list) = crate::migration::list_registered_providers(codex_home);
                     let explicit_registered = reg_list.iter().any(|p| p.id == tp);
                     let cfg_path = codex_home.join("config.toml");
-                    let cfg_stamp = config_file_stamp(&cfg_path);
+                    let cfg_hash = crate::config::bounded_file_sha256(
+                        &cfg_path,
+                        crate::config::MAX_CONFIG_FILE_BYTES,
+                    );
                     let guard = || {
                         if is_external_codex_running(&active_child_pid, &running)
                             || !crate::config::is_provider_model_compatible(&tp, &tm)
                         {
                             return false;
                         }
-                        explicit_registered && config_file_stamp(&cfg_path) == cfg_stamp
+                        explicit_registered && config_content_unchanged(&cfg_path, cfg_hash)
                     };
                     match crate::migration::migrate_with_snapshot(
                         codex_home,
@@ -4808,6 +4816,41 @@ mod tests {
         assert!(
             calls <= 3,
             "显式迁移 guard 不得每次重读解析 config.toml（实测 list_registered_providers 调用 {calls} 次）"
+        );
+    }
+
+    #[test]
+    fn explicit_guard_config_fingerprint_rejects_equal_length_change_and_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(&cfg, b"model_provider='first'\n").unwrap();
+        let initial =
+            crate::config::bounded_file_sha256(&cfg, crate::config::MAX_CONFIG_FILE_BYTES);
+        assert!(initial.is_some());
+        assert!(config_content_unchanged(&cfg, initial));
+
+        std::fs::write(&cfg, b"model_provider='other'\n").unwrap();
+        assert!(
+            !config_content_unchanged(&cfg, initial),
+            "等长内容变更必须使显式迁移 guard fail closed"
+        );
+
+        std::fs::write(&cfg, b"model_provider='first'\n").unwrap();
+        assert!(
+            config_content_unchanged(&cfg, initial),
+            "恢复原始内容后指纹应再次匹配"
+        );
+
+        std::fs::remove_file(&cfg).unwrap();
+        assert!(
+            !config_content_unchanged(&cfg, initial),
+            "配置文件不可读时 guard 必须 fail closed"
+        );
+
+        std::fs::write(&cfg, b"model_provider='first'\n").unwrap();
+        assert!(
+            !config_content_unchanged(&cfg, None),
+            "进入 guard 前配置不可读（初始指纹 None）也必须 fail closed"
         );
     }
 

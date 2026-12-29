@@ -21,6 +21,30 @@ pub const PROXY_MANAGED_TOKEN: &str = "PROXY_MANAGED";
 /// Codex 桌面版中 Halcyon 聚合提供商的固定标识。
 pub const HALCYON_PROVIDER_ID: &str = "halcyon";
 
+/// 配置文件内容指纹允许读取的最大字节数（防止异常超大文件撑爆内存）。
+pub(crate) const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// 有界读取文件全部字节；读取失败或超过 `max_bytes` 返回 `None`（fail closed，不返回截断内容）。
+pub(crate) fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// 有界读取并计算 SHA-256 内容指纹；读取失败或超限返回 `None`。
+pub(crate) fn bounded_file_sha256(path: &Path, max_bytes: u64) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let bytes = read_bounded_bytes(path, max_bytes)?;
+    Some(Sha256::digest(&bytes).into())
+}
+
 /// 校验 `(provider, model)` 是否符合 Halcyon 聚合前缀约束：
 /// - `provider == "halcyon"` 时，`model` 必须以 `hcy-` 开头；
 /// - `provider != "halcyon"` 时，`model` 不得为 `hcy-*`；
@@ -1171,5 +1195,39 @@ mod tests {
             })
             .is_err());
         }
+    }
+
+    #[test]
+    fn bounded_file_sha256_handles_equal_length_writes_missing_and_oversize() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut prev = None;
+        for i in 0..64 {
+            let content = if i % 2 == 0 {
+                b"model_provider='alpha'\n".as_slice()
+            } else {
+                b"model_provider='bravo'\n".as_slice()
+            };
+            std::fs::write(&path, content).unwrap();
+            let hash = bounded_file_sha256(&path, MAX_CONFIG_FILE_BYTES).unwrap();
+            if let Some(p) = prev.take() {
+                assert_ne!(hash, p, "等长快速交替写入必须产生不同内容指纹");
+            }
+            assert_eq!(
+                read_bounded_bytes(&path, MAX_CONFIG_FILE_BYTES).unwrap(),
+                content
+            );
+            prev = Some(hash);
+        }
+
+        assert!(
+            bounded_file_sha256(&dir.path().join("missing.toml"), MAX_CONFIG_FILE_BYTES).is_none()
+        );
+        std::fs::write(&path, b"123456789").unwrap();
+        assert!(
+            bounded_file_sha256(&path, 8).is_none(),
+            "超限文件必须 fail closed 而非返回截断哈希"
+        );
+        assert!(read_bounded_bytes(&path, 8).is_none());
     }
 }
