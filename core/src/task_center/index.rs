@@ -207,6 +207,28 @@ pub(super) fn scan_shard_metadata(path: &Path, in_archived_dir: bool) -> Option<
     scan_shard_metadata_inner(path, in_archived_dir, true)
 }
 
+// 三个标记互为非重叠字面量（无前缀/后缀交叉），一次正则预筛选即可给出与三次独立子串扫描完全一致的结果。
+static SHARD_MARKER_RE: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(|| {
+    regex::bytes::Regex::new("compacted|thread_settings_applied|turn_context")
+        .expect("static shard marker regex")
+});
+
+pub(super) fn shard_line_markers(line: &[u8]) -> (bool, bool, bool) {
+    let (mut has_compacted, mut has_settings, mut has_turn_ctx) = (false, false, false);
+    for m in SHARD_MARKER_RE.find_iter(line) {
+        match m.as_bytes() {
+            b"compacted" => has_compacted = true,
+            b"thread_settings_applied" => has_settings = true,
+            b"turn_context" => has_turn_ctx = true,
+            _ => {}
+        }
+        if has_compacted && has_settings && has_turn_ctx {
+            break;
+        }
+    }
+    (has_compacted, has_settings, has_turn_ctx)
+}
+
 pub(super) fn scan_shard_metadata_inner(
     path: &Path,
     in_archived_dir: bool,
@@ -289,13 +311,7 @@ pub(super) fn scan_shard_metadata_inner(
             continue;
         }
         // 只对含关键标记的行做 JSON 解析（compacted / 权威设置 / turn_context），兼顾大文件性能。
-        let has_compacted = line.windows(b"compacted".len()).any(|w| w == b"compacted");
-        let has_settings = line
-            .windows(b"thread_settings_applied".len())
-            .any(|w| w == b"thread_settings_applied");
-        let has_turn_ctx = line
-            .windows(b"turn_context".len())
-            .any(|w| w == b"turn_context");
+        let (has_compacted, has_settings, has_turn_ctx) = shard_line_markers(&line);
         if has_compacted || has_settings || has_turn_ctx {
             if let Ok(record) = serde_json::from_slice::<Value>(&line) {
                 let record_type = record.get("type").and_then(Value::as_str).unwrap_or("");

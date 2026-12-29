@@ -3,7 +3,7 @@
 use super::export::{export_tasks_report_csv, export_tasks_report_json};
 use super::index::{
     reset_test_shard_meta_scans, resolve_latest_checkpoint_complex, scan_shard_metadata,
-    test_shard_meta_scans,
+    shard_line_markers, test_shard_meta_scans,
 };
 use super::query::{
     collect_thread_shard_paths, index_shard_paths_by_owner, list_tasks, matches_filter,
@@ -1309,4 +1309,90 @@ fn s3_perf_collect_thread_shards_skips_heavy_shard_metadata() {
         0,
         "collect_thread_shard_paths 不得对每个分片跑 scan_shard_metadata（含 compacted/图片扫描）"
     );
+}
+
+#[test]
+fn p1j_shard_line_markers_match_naive_windows_on_all_combinations() {
+    let parts = [
+        b"compacted".as_slice(),
+        b"thread_settings_applied".as_slice(),
+        b"turn_context".as_slice(),
+        b"co",
+        b"x",
+        b"\xff\xfe",
+        b"\"thread_settings_applied\"",
+    ];
+    fn naive(line: &[u8], needle: &[u8]) -> bool {
+        line.windows(needle.len()).any(|w| w == needle)
+    }
+    fn check(corpus: &[Vec<u8>]) {
+        for line in corpus {
+            let expected = (
+                naive(line, b"compacted"),
+                naive(line, b"thread_settings_applied"),
+                naive(line, b"turn_context"),
+            );
+            assert_eq!(
+                shard_line_markers(line),
+                expected,
+                "标记判定必须与三次独立子串扫描完全一致"
+            );
+        }
+    }
+    let mut corpus: Vec<Vec<u8>> = vec![
+        Vec::new(),
+        vec![b'a'; 256 * 1024],
+        [
+            vec![b'x'; 128 * 1024],
+            b"turn_context thread_settings_applied".to_vec(),
+        ]
+        .concat(),
+    ];
+    let mut stack = vec![(Vec::new(), 0usize)];
+    while let Some((cur, depth)) = stack.pop() {
+        corpus.push(cur.clone());
+        if depth == 4 {
+            continue;
+        }
+        for p in &parts {
+            let mut next = cur.clone();
+            next.extend_from_slice(p);
+            stack.push((next, depth + 1));
+        }
+    }
+    check(&corpus);
+}
+
+#[test]
+fn p1j_scan_shard_metadata_preserves_settings_gate_and_record_type_checks() {
+    let dir = TempWorkDir::new("p1j-meta");
+    fs::create_dir_all(&*dir).unwrap();
+    let tid = uuid::Uuid::new_v4().to_string();
+    let shard = dir.join(format!("rollout-2026-01-01T00-00-00-{tid}.jsonl"));
+    let settings = json!({
+        "model": "gpt-5.1", "model_provider_id": "openai", "cwd": dir.to_string_lossy(),
+        "reasoning_effort": "low"
+    });
+    let lines = [
+        json!({"type":"session_meta","ordinal":1,"timestamp":"2026-01-01T00:00:01Z","payload":{"id":tid,"model_provider":"openai","cwd":dir.to_string_lossy()}}),
+        json!({"type":"compacted","ordinal":2,"timestamp":"2026-01-01T00:00:02Z","payload":{"replacement_history":[]}}),
+        json!({"type":"turn_context","ordinal":3,"timestamp":"2026-01-01T00:00:03Z","payload":{"model":"gpt-5-tc"}}),
+        // 非 settings 行正文提到 thread_settings_applied：不得当成权威设置更新模型。
+        json!({"type":"response_item","ordinal":4,"timestamp":"2026-01-01T00:00:04Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"mention thread_settings_applied in prose"}]}}),
+        json!({"type":"event_msg","ordinal":5,"timestamp":"2026-01-01T00:00:05Z","payload":{"type":"thread_settings_applied","thread_id":tid,"thread_settings":settings}}),
+        // 非首行 session_meta 含 compacted 但不含 thread_settings_applied：observe 仍由 has_settings 门禁拦截。
+        json!({"type":"session_meta","ordinal":6,"timestamp":"2026-01-01T00:00:06Z","payload":{"id":tid,"model_provider":"compact-meta-provider","note":"compacted"}}),
+    ];
+    let body: String = lines
+        .iter()
+        .map(|l| format!("{}\n", serde_json::to_string(l).unwrap()))
+        .collect();
+    fs::write(&shard, body).unwrap();
+
+    let s = scan_shard_metadata(&shard, false).unwrap();
+    assert_eq!(s.owner_id.as_deref(), Some(tid.as_str()));
+    assert_eq!(s.authority_provider.as_deref(), Some("openai"));
+    assert_eq!(s.authority_model.as_deref(), Some("gpt-5.1"));
+    assert_eq!(s.turn_context_model.as_deref(), Some("gpt-5-tc"));
+    assert!(s.latest_checkpoint_complex.is_some());
 }
