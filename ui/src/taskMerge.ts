@@ -110,20 +110,41 @@ export function mergeInventoryAndDiag(
   return rows;
 }
 
+type DoneKindsUnion = Required<NonNullable<BatchRepairEntry["kinds"]>>;
+
+const KIND_KEYS: readonly (keyof DoneKindsUnion)[] = [
+  "model", "migration", "cwd", "roots", "lineage", "images",
+];
+
 /**
  * 按批次事件直接下发的实际结算结果与 item.kinds 更新深扫快照（唯一事实源，不读队列 Map）：
  * - 仅 outcome === "done" 且非入队跳过的项视为执行成功；
- * - 按 item.kinds 只清理对应已成功修复门类；图片门类 done 时标记回退当前 inventory 计数而非武断清零；
- * - 失败、跳过、未执行、item.kinds 缺失的旧事件保守保留原诊断（不回退猜测队列快照），也不删除深扫条目。
+ * - 同 threadId 多条 done 的 kinds 做六字段布尔并集（与顺序无关，不依赖后端先归并旧队列）；
+ * - 按并集只清理对应已成功修复门类；图片门类 done 时标记回退当前 inventory 计数而非武断清零；
+ * - failed/skipped 不并入；item.kinds 缺失项不贡献字段（全缺则并集全 false 保守不清），也不删除深扫条目。
  */
 export function applyBatchOutcomesToTasks(
   tasks: UnifiedTask[] | null,
   items: readonly BatchRepairEntry[],
 ): UnifiedTask[] | null {
   if (!tasks || tasks.length === 0 || items.length === 0) return tasks;
-  const doneKinds = new Map<string, BatchRepairEntry["kinds"]>();
+  const doneKinds = new Map<string, DoneKindsUnion>();
   for (const item of items) {
-    if (item.phase !== "enqueue" && item.outcome === "done") doneKinds.set(item.threadId, item.kinds);
+    if (item.phase === "enqueue" || item.outcome !== "done") continue;
+    const merged = doneKinds.get(item.threadId) ?? {
+      model: false,
+      migration: false,
+      cwd: false,
+      roots: false,
+      lineage: false,
+      images: false,
+    };
+    if (item.kinds) {
+      for (const key of KIND_KEYS) {
+        if (item.kinds[key]) merged[key] = true;
+      }
+    }
+    doneKinds.set(item.threadId, merged);
   }
   if (doneKinds.size === 0) return tasks;
 
@@ -132,11 +153,11 @@ export function applyBatchOutcomesToTasks(
     if (!doneKinds.has(t.threadId)) return t;
     const kinds = doneKinds.get(t.threadId);
     if (!kinds) return t;
-    const clearModel = Boolean(kinds.model || kinds.migration);
-    const clearProvider = Boolean(kinds.migration);
-    const clearRoots = Boolean(kinds.roots);
-    const clearLineage = Boolean(kinds.lineage);
-    const imagesFallbackToInventory = Boolean(kinds.images);
+    const clearModel = kinds.model || kinds.migration;
+    const clearProvider = kinds.migration;
+    const clearRoots = kinds.roots;
+    const clearLineage = kinds.lineage;
+    const imagesFallbackToInventory = kinds.images;
     if (!clearModel && !clearProvider && !clearRoots && !clearLineage && !imagesFallbackToInventory) return t;
     changed = true;
     return {

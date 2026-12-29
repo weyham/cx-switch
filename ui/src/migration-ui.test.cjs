@@ -3892,3 +3892,70 @@ test('P1-I 行级图片预览入口在普通修复已排队时禁用并说明原
     assert.ok(callArgs('list_thread_images').some(c => c.threadId === 'n-zst'), '.zst 只读预览正常加载');
     assert.match(html, /\.zst 压缩分片为只读预览/);
 });
+test('H/I 补口 同 tid 多条 done 按六字段并集且与顺序无关，done+skipped/failed 只用 done kinds，缺 kinds 保守', () => {
+    const merge = loadTsModule(path.join(__dirname, 'taskMerge.ts'));
+    const entry = (outcome, kinds, extra = {}) => ({
+        threadId: 'same-tid', title: null, project: null, outcome, details: [], ...extra,
+        ...(kinds !== undefined ? { kinds } : {}),
+    });
+    const input = [task('same-tid', { modelMismatch: 'm-old', oversizedImages: 4, staleRoots: [{ path: 'x', action: 'Remove' }] })];
+
+    const modelDone = entry('done', { model: true });
+    const imgDone = entry('done', { images: true });
+    const fwd = merge.applyBatchOutcomesToTasks(input, [modelDone, imgDone]);
+    const rev = merge.applyBatchOutcomesToTasks(input, [imgDone, modelDone]);
+    assert.deepEqual(fwd, rev, '并集合并必须与同 tid done 项顺序无关');
+    assert.equal(fwd[0].modelMismatch, undefined, 'model done 不得被后一条 images done 覆盖');
+    assert.equal(fwd[0].oversizedImagesFromInventory, true, 'images done 也不得被遗漏');
+    const merged1 = merge.mergeInventoryAndDiag([p11Inv('same-tid', 'same-tid', { oversizedImages: 1 })], fwd)[0];
+    assert.equal(merged1.modelMismatch, null);
+    assert.equal(merged1.oversizedImages, 1);
+
+    // done(model) + skipped(images)：只用 done 的 model，skipped 的 images 不并入
+    const doneSkip = merge.applyBatchOutcomesToTasks(input, [modelDone, entry('skipped', { images: true })])[0];
+    assert.equal(doneSkip.modelMismatch, undefined);
+    assert.equal(doneSkip.oversizedImagesFromInventory, undefined, 'skipped 的 images kinds 不得并入');
+    const mergedSkip = merge.mergeInventoryAndDiag([p11Inv('same-tid', 'same-tid', { oversizedImages: 1 })], [doneSkip])[0];
+    assert.equal(mergedSkip.oversizedImages, 4, 'images 仅 skipped 时仍显示原诊断计数，不回退新 inv');
+
+    // done(images) + failed(model)：failed 的 model kinds 不并入
+    const imgDoneFailModel = merge.applyBatchOutcomesToTasks(input, [imgDone, entry('failed', { model: true })])[0];
+    assert.equal(imgDoneFailModel.oversizedImagesFromInventory, true);
+    assert.equal(imgDoneFailModel.modelMismatch, 'm-old', 'failed 的 model kinds 不得并入清理');
+
+    // 一条 done 缺 kinds + 一条 done 有 roots：只并入已知 roots，缺 kinds 项不贡献猜测字段
+    const partial = merge.applyBatchOutcomesToTasks(input, [entry('done', undefined), entry('done', { roots: true })])[0];
+    assert.deepEqual(partial.staleRoots, []);
+    assert.equal(partial.modelMismatch, 'm-old');
+});
+
+test('H/I 补口集成 同一批次事件含同 tid 两条 done（model+images）时模型 chip 消除且图片显示新 inv 剩余', async () => {
+    resetAppHarness();
+    queue = { ...queue, codex_running: true, executing: false };
+    inventoryTasks = [p11Inv('t-dual', '双项任务', { modelMismatch: 'old-m', oversizedImages: 4 })];
+    tasks = [p11Diag('t-dual', '双项任务', { modelMismatch: 'old-m', oversizedImages: 4 })];
+    render();
+    await tick();
+    navigate('任务');
+    await tick();
+    await scan();
+    assert.match(p11RowByTitle('双项任务'), /模型失效/);
+    assert.match(p11RowByTitle('双项任务'), /图片瘦身 ×4/);
+
+    inventoryTasks = [p11Inv('t-dual', '双项任务', { modelMismatch: 'old-m', oversizedImages: 1 })];
+    events['auto-repair-batch-finished']?.({
+        payload: {
+            done: 2, failed: 0, skipped: 0, remaining: 0, elapsedMs: 90, paused: false,
+            items: [
+                { threadId: 't-dual', title: '双项任务', project: 'demo', outcome: 'done', details: ['模型已修复'], kinds: { model: true } },
+                { threadId: 't-dual', title: '双项任务', project: 'demo', outcome: 'done', details: ['图片部分瘦身'], kinds: { images: true } },
+            ],
+        },
+    });
+    await tick();
+    await tick();
+    await tick();
+
+    assert.doesNotMatch(p11RowByTitle('双项任务'), /模型失效/, '同 tid 两条 done 时 model done 不能被 images done 覆盖');
+    assert.match(p11RowByTitle('双项任务'), /chip warn-chip">图片瘦身 ×1/, '同 tid 两条 done 时图片回退新 inv 剩余 1');
+});
