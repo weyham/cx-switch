@@ -3748,4 +3748,3 @@ test('B 任务列表与详情在 provider/model 附近显示最近 Key 备注，
     assert.doesNotMatch(drawerB, /recent-key-value/);
     assert.doesNotMatch(visibleText(drawerB), /最近使用 Key|未知 Key/);
 });
-
