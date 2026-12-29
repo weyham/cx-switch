@@ -890,7 +890,7 @@ export type ImageSlimAction = "slim" | "keep";
 export interface ThreadImageItem {
   imageId: string;
   shardRef: string;
-  timestamp: string;
+  timestamp: string | null;
   mime: string;
   byteSize: number;
   width?: number | null;

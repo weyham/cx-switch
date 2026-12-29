@@ -2018,7 +2018,7 @@ test('图片分页 12 张、跨页保留选择、稀疏 overrides 与缩略图�
     }));
     const p2 = [imgItem('img-12', { defaultAction: 'slim' }), imgItem('img-13', { defaultAction: 'keep' })];
     imageListMock = (args) => args.cursor === 'cursor-2'
-        ? { threadId: args.threadId, items: p2, nextCursor: null, sourceFingerprint: 'fp-2', writable: true }
+        ? { threadId: args.threadId, items: p2, nextCursor: null, sourceFingerprint: 'fp-1', writable: true }
         : { threadId: args.threadId, items: p1, nextCursor: 'cursor-2', sourceFingerprint: 'fp-1', writable: true };
     const ctx = await mountImageDialog();
     assert.deepEqual(callArgs('list_thread_images')[0], { threadId: 'task-img', cursor: null, pageSize: 12 });
@@ -2074,7 +2074,7 @@ test('图片分页 12 张、跨页保留选择、稀疏 overrides 与缩略图�
     const enq = callArgs('enqueue_image_slim_selection');
     assert.equal(enq.length, 1);
     assert.equal(enq[0].threadId, 'task-img');
-    assert.equal(enq[0].sourceFingerprint, 'fp-2');
+    assert.equal(enq[0].sourceFingerprint, 'fp-1');
     assert.deepEqual(enq[0].overrides, [
         { imageId: 'img-1', action: 'keep' },
         { imageId: 'img-12', action: 'keep' },
@@ -2086,7 +2086,7 @@ test('图片分页 12 张、跨页保留选择、稀疏 overrides 与缩略图�
 test('页面级全部保留/恢复默认/全部瘦身与仅写 slim 才可提交', async () => {
     imageListMock = (args) => args.cursor === 'c2'
         ? { threadId: 'task-img', items: [imgItem('b1', { defaultAction: 'slim' })],
-            nextCursor: null, sourceFingerprint: 'fp-b', writable: true }
+            nextCursor: null, sourceFingerprint: 'fp-a', writable: true }
         : { threadId: 'task-img', items: [
             imgItem('a1', { defaultAction: 'slim' }), imgItem('a2', { defaultAction: 'slim' }),
             imgItem('a3', { defaultAction: 'keep' }), imgItem('ro', { defaultAction: 'keep', writable: false }),
@@ -2214,7 +2214,7 @@ test('指纹变化提示重新预览且不自动重试，成功后入队不执�
     await tick();
     assert.equal(submitAttempts, 1, '指纹报错后不得自动重试写队列');
     assert.ok(dialog());
-    assert.match(html, /任务内容或图片指纹已变化/);
+    assert.match(html, /预览期间任务分片已变化，请重新加载预览/);
     assert.match(html, /重新预览/);
     assert.equal(submitImageBtn().disabled, true);
 
@@ -3546,4 +3546,71 @@ test('P2-6 harness 自检：mocks.react 原地覆盖恢复保持引用不变且�
     assert.equal(mocks.react, beforeRef, '恢复后引用仍不变');
     assert.equal(mocks.react.useState, origUseState, '恢复后原 useState 精确还原');
     resetAppHarness();
+});
+test('P2-3 翻页指纹漂移不覆盖基准且禁提交，重新预览后更新基准清空选择可正常入队', async () => {
+    resetAppHarness();
+    let phase = 'base';
+    const p1 = () => [imgItem('img-a', { defaultAction: 'slim' }), imgItem('img-b', { defaultAction: 'slim' })];
+    const p2 = () => [imgItem('img-c', { defaultAction: 'slim' })];
+    imageListMock = (args) => {
+        const isSecond = args.cursor === 'c2';
+        const fp = phase === 'reloaded' ? 'fp-new' : (phase === 'drift' ? 'fp-drift' : 'fp-base');
+        return {
+            threadId: args.threadId,
+            items: isSecond ? p2() : p1(),
+            nextCursor: isSecond ? null : 'c2',
+            sourceFingerprint: fp,
+            writable: true,
+        };
+    };
+    const ctx = await mountImageDialog();
+    assert.match(html, /第 1 页/);
+    assert.match(html, /共选择瘦身 2 \/ 保留 0/);
+
+    // 第 1 页做一项选择修改（产生稀疏 override）
+    byAria('保留图片 img-a', 'button').onClick();
+    render();
+    assert.match(html, /共选择瘦身 1 \/ 保留 1/);
+    assert.equal(submitImageBtn().disabled, false);
+
+    phase = 'drift';
+    buttonExact('下一步').onClick();
+    await tick();
+    await tick();
+    assert.match(html, /第 2 页/);
+    assert.match(html, /预览期间任务分片已变化，请重新加载预览/);
+    assert.equal(submitImageBtn().disabled, true, '翻页指纹变化必须禁用提交');
+
+    // 强制触发提交回调也不发入队 IPC、不关闭弹窗
+    await submitImageBtn().onClick();
+    await tick();
+    assert.equal(callArgs('enqueue_image_slim_selection').length, 0);
+    assert.equal(ctx.done.length, 0);
+
+    // 翻回第 1 页仍保持拦截，直到显式重新预览（旧页 override 不重新武装）
+    buttonExact('上一步').onClick();
+    await tick();
+    await tick();
+    assert.match(html, /第 1 页/);
+    assert.equal(submitImageBtn().disabled, true);
+
+    phase = 'reloaded';
+    buttonExact('重新预览').onClick();
+    await tick();
+    await tick();
+
+    assert.match(html, /第 1 页/);
+    assert.equal(callArgs('list_thread_images').at(-1).cursor, null);
+    assert.doesNotMatch(html, /预览期间任务分片已变化，请重新加载预览/);
+    assert.match(html, /共选择瘦身 2 \/ 保留 0/, '重新预览后 choices 已清空恢复后端默认');
+    assert.match(html, /data-image-id="img-a" data-action="slim"/);
+    assert.equal(submitImageBtn().disabled, false);
+
+    await submitImageBtn().onClick();
+    await tick();
+    await tick();
+    const enq = callArgs('enqueue_image_slim_selection');
+    assert.equal(enq.length, 1);
+    assert.deepEqual(enq[0], { threadId: 'task-img', sourceFingerprint: 'fp-new', overrides: [] });
+    assert.equal(ctx.done.length, 1);
 });

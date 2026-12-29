@@ -34,6 +34,7 @@ export default function ImageSlimSelectionDialog({
   const dialog = useRef<HTMLDialogElement>(null);
   const [knownItems, setKnownItems] = useState<Record<string, ThreadImageItem>>({});
   const loadSeqRef = useRef(0);
+  const baselineFpRef = useRef<string | null>(null);
   const submittingRef = useRef(false);
 
   const [cursor, setCursor] = useState<string | null>(null);
@@ -72,7 +73,13 @@ export default function ImageSlimSelectionDialog({
         });
         setItems(page.items ?? []);
         setNextCursor(page.nextCursor ?? null);
-        setFingerprint(page.sourceFingerprint ?? "");
+        const pageFp = page.sourceFingerprint ?? "";
+        if (baselineFpRef.current === null) {
+          baselineFpRef.current = pageFp;
+          setFingerprint(pageFp);
+        } else if (pageFp !== baselineFpRef.current) {
+          setNeedsPreviewRefresh(true);
+        }
         setPageWritable(page.writable !== false);
         setPageLoaded(true);
         setLoadError(null);
@@ -141,8 +148,12 @@ export default function ImageSlimSelectionDialog({
 
   const reloadPreview = () => {
     if (submitting) return;
+    baselineFpRef.current = null;
+    setFingerprint("");
     setKnownItems({});
     setChoices({});
+    setItems([]);
+    setNextCursor(null);
     setNeedsPreviewRefresh(false);
     setSubmitError(null);
     setPrevCursors([]);
@@ -305,7 +316,7 @@ export default function ImageSlimSelectionDialog({
                 />
                 <div className="image-preview-meta">
                   <div title={`字节数 ${item.byteSize}`}>大小：{formatBytes(item.byteSize)}</div>
-                  <div className="image-time" title={item.timestamp}>时间：{item.timestamp}</div>
+                  <div className="image-time" title={item.timestamp ?? undefined}>时间：{item.timestamp}</div>
                   <div>
                     {item.mime}
                     {item.width && item.height ? ` · ${item.width}×${item.height}` : ""}
@@ -343,7 +354,7 @@ export default function ImageSlimSelectionDialog({
 
       {needsPreviewRefresh && (
         <div className="msg err" role="alert">
-          任务内容或图片指纹已变化，当前预览不可直接提交，请点击「重新预览」重新加载（系统不会自动重试写队列）。
+          预览期间任务分片已变化，请重新加载预览。当前预览不可直接提交，系统不会自动重试写队列。
           <button className="link-btn" onClick={reloadPreview}>重新预览</button>
         </div>
       )}
