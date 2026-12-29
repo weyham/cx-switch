@@ -1311,3 +1311,167 @@ fn p1pr_tcp_proxy_explicit_none_and_auto_unknown_not_provisional() {
         .mapping_is_provisional("pool", &b2, "m"));
     h_auto.shutdown();
 }
+#[test]
+fn p12_tcp_same_session_5h_exhausted_key2_switches_direct_to_key1_no_extra_hit() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mock = start_mock(|req| match req.authorization.as_deref() {
+        Some(a) if a == format!("Bearer {KEY_A}").as_str() => {
+            MockReply::json(200, r#"{"servedBy":"key1"}"#)
+        }
+        Some(a) if a == format!("Bearer {KEY_B}").as_str() => {
+            MockReply::json(200, r#"{"servedBy":"key2"}"#)
+        }
+        _ => MockReply::json(401, r#"{"error":"unexpected key"}"#),
+    });
+    let keys = vec![
+        EntryKeyMeta {
+            id: "default".to_string(),
+            label: "一号 Key".to_string(),
+            enabled: true,
+            priority: 0,
+        },
+        EntryKeyMeta {
+            id: "k2".to_string(),
+            label: "二号 Key".to_string(),
+            enabled: true,
+            priority: 1,
+        },
+    ];
+    let cfg = build_cfg(mock.addr, keys, Preset::Glm);
+    assert!(halcyon_core::balance::resolve_query(&cfg.routes[0]).is_some());
+    let mut initial = HashMap::new();
+    initial.insert("pool".to_string(), KEY_A.to_string());
+    let handle = server::start_with_secrets(cfg, None, initial).unwrap();
+    let pool = KeyPoolState::shared();
+    let mut ps = HashMap::new();
+    ps.insert(
+        ("pool".to_string(), "default".to_string()),
+        KEY_A.to_string(),
+    );
+    ps.insert(("pool".to_string(), "k2".to_string()), KEY_B.to_string());
+    handle.configure_pool(pool.clone(), ps);
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(
+        halcyon_core::recent_key_usage::RecentKeyUsageStore::for_data_dir(dir.path()),
+    );
+    handle.configure_recent_key_usage(store.clone());
+
+    let month_row = |pct: i64, reset_ms: i64| halcyon_core::balance::QuotaRow {
+        label: "月总额度".to_string(),
+        pct: Some(pct),
+        reset: None,
+        reset_at_ms: Some(reset_ms),
+        window_secs: Some(2_592_000),
+        detail: None,
+    };
+    let h5_row = |pct: i64, reset_ms: i64| halcyon_core::balance::QuotaRow {
+        label: "5h 额度".to_string(),
+        pct: Some(pct),
+        reset: None,
+        reset_at_ms: Some(reset_ms),
+        window_secs: Some(18_000),
+        detail: None,
+    };
+
+    // 初始快照使 k2 月 reset 更近：同一会话第一次走 Key2（KEY_B），建立正常普通粘性。
+    let now = now_ms();
+    {
+        let mut p = pool.lock().unwrap();
+        p.put_snapshot(
+            "pool",
+            "default",
+            vec![month_row(20, now + 900_000), h5_row(10, now + 3_600_000)],
+            "ok".to_string(),
+            Some(now),
+            halcyon_core::balance::Provider::Glm,
+            now,
+        );
+        p.put_snapshot(
+            "pool",
+            "k2",
+            vec![month_row(20, now + 200_000), h5_row(10, now + 3_600_000)],
+            "ok".to_string(),
+            Some(now),
+            halcyon_core::balance::Provider::Glm,
+            now,
+        );
+    }
+
+    let tid = uuid::Uuid::new_v4().to_string();
+    let body = serde_json::json!({"model":"hcy-pool/m","prompt_cache_key":tid,"input":"ping-1"});
+    let (s1, _, b1) = http_post_proxy(handle.addr(), &body, &[]);
+    assert_eq!(s1, 200, "body={}", String::from_utf8_lossy(&b1));
+    assert!(String::from_utf8_lossy(&b1).contains("key2"));
+    assert_eq!(
+        mock.responses()
+            .last()
+            .and_then(|r| r.authorization.as_deref()),
+        Some(format!("Bearer {KEY_B}").as_str()),
+        "第一次请求应走 Key2"
+    );
+    assert_eq!(store.label_for(&tid, "pool").as_deref(), Some("二号 Key"));
+
+    // 发布 Key2 5h=100% 且 reset 未来的快照（月窗口仍有余），Key1 保持健康。
+    let now2 = now_ms();
+    {
+        let mut p = pool.lock().unwrap();
+        p.put_snapshot(
+            "pool",
+            "k2",
+            vec![month_row(20, now2 + 200_000), h5_row(100, now2 + 3_600_000)],
+            "ok".to_string(),
+            Some(now2),
+            halcyon_core::balance::Provider::Glm,
+            now2,
+        );
+        p.put_snapshot(
+            "pool",
+            "default",
+            vec![month_row(20, now2 + 500_000), h5_row(10, now2 + 3_600_000)],
+            "ok".to_string(),
+            Some(now2),
+            halcyon_core::balance::Provider::Glm,
+            now2,
+        );
+    }
+
+    // 同一会话第二次请求：直接选 Key1（KEY_A），Key2 不再被命中（不先打一次 Key2 再等 429）。
+    let (s2, _, b2) = http_post_proxy(handle.addr(), &body, &[]);
+    assert_eq!(s2, 200, "body={}", String::from_utf8_lossy(&b2));
+    assert!(String::from_utf8_lossy(&b2).contains("key1"));
+    assert_eq!(
+        mock.responses()
+            .last()
+            .and_then(|r| r.authorization.as_deref()),
+        Some(format!("Bearer {KEY_A}").as_str()),
+        "Key2 5h 已知耗尽后同会话下一次实际 Authorization 必须为 Key1"
+    );
+    assert_eq!(
+        store.label_for(&tid, "pool").as_deref(),
+        Some("一号 Key"),
+        "recent label 须与实际使用的 Key1 一致"
+    );
+
+    // 第三次同会话请求仍走 Key1；Key2 全程只被命中第一次那 1 次。
+    let (s3, _, _) = http_post_proxy(handle.addr(), &body, &[]);
+    assert_eq!(s3, 200);
+    let auths: Vec<String> = mock
+        .responses()
+        .iter()
+        .filter_map(|r| r.authorization.clone())
+        .collect();
+    assert_eq!(
+        auths,
+        vec![
+            format!("Bearer {KEY_B}"),
+            format!("Bearer {KEY_A}"),
+            format!("Bearer {KEY_A}")
+        ],
+        "三次上游 Authorization 必须依次为 Key2 → Key1 → Key1，Key2 仅命中 1 次"
+    );
+    assert_eq!(store.label_for(&tid, "pool").as_deref(), Some("一号 Key"));
+
+    handle.shutdown();
+    drop(store);
+}

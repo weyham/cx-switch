@@ -612,7 +612,7 @@ impl KeyPoolState {
         cands.into_iter().map(|c| c.meta.id).collect()
     }
 
-    /// 仅在新会话、空闲超时重选、临时映射首次有效额度确认或显式重选时计算；其余活跃映射不受后台快照变化影响。
+    /// 仅在新会话、空闲超时重选、映射 Key 离开合格候选集（已知耗尽/冷却/停用/未配置）、临时映射首次有效额度确认或显式重选时计算；健康映射在集合内保持粘性。
     pub fn select_key(&mut self, params: &SelectParams) -> Option<String> {
         let scope = scope_key_for(params.body, params.real_model);
         let map_key = format!("{}\u{1f}{}", params.entry_key, scope);
@@ -626,21 +626,10 @@ impl KeyPoolState {
 
         if let Some(existing) = self.mappings.get(&map_key).cloned() {
             let idle = params.now_ms.saturating_sub(existing.last_used_at) >= IDLE_RESELECT_MS;
-            let mapped_usable = if existing.provisional {
-                // 临时映射若已冷却或已知耗尽即失效（cands 已排除），绝不回退不可用 Key。
-                cands.iter().any(|c| c.meta.id == existing.key_id)
-            } else {
-                params
-                    .keys_meta
-                    .iter()
-                    .any(|km| km.id == existing.key_id && km.enabled)
-                    && params.configured_key_ids.contains(&existing.key_id)
-                    && !self.key_has_active_cooldown(
-                        params.entry_key,
-                        &existing.key_id,
-                        params.now_ms,
-                    )
-            };
+            // 普通映射与临时映射统一资格口径：必须仍在当前合格候选 `cands` 中才可用
+            // （`cands` 已排除停用/未配置/冷却中及未复位月/周/5h 已知耗尽窗口）。
+            // 健康映射在集合内保持粘性（普通映射不因他 Key 排名更优切换）；离开集合才走下方 ranked_ids。
+            let mapped_usable = cands.iter().any(|c| c.meta.id == existing.key_id);
             // 仅 provisional 映射在入口有查询预期且已有候选出现有效额度证据时重选一次并转正常；
             // 未返回/失败/空结果/pct 未知/已过期窗口均无有效证据，保持 provisional 与原选择。
             let provisional_reselect =
@@ -1403,11 +1392,11 @@ mod tests {
         );
         assert_eq!(p.mapping_count(), 1);
 
-        // 后台用量快照变化（甚至显示 k1 耗尽）在活跃期不改映射。
+        // 后台用量快照排名变化（非耗尽、k1 仍健康在候选集内）在活跃期不改映射。
         put(
             &mut p,
             "k1",
-            vec![m_code(Some(100), Some(T0 + 100_000_000))],
+            vec![m_code(Some(20), Some(T0 + 100_000_000))],
             Provider::Kimi,
             T0 + 10_000,
         );
@@ -2054,5 +2043,380 @@ mod tests {
         r.record_quota_cooldown("e", "r1", WindowKind::FiveHour, now + 1);
         assert!(r.cooldown_active("e", "r1", WindowKind::FiveHour, now + 100));
         assert!(!r.cooldown_active("e", "r1", WindowKind::FiveHour, now + 50_001));
+    }
+    fn p12_glm_rows(
+        m_pct: i64,
+        m_reset: Option<i64>,
+        h_pct: i64,
+        h_reset: Option<i64>,
+    ) -> Vec<QuotaRow> {
+        vec![m_total(Some(m_pct), m_reset), h5(Some(h_pct), h_reset)]
+    }
+
+    #[test]
+    fn p12_normal_key2_5h_exhausted_switches_directly_to_key1_no_oscillation() {
+        let keys = [km("k1", 0, true), km("k2", 1, true)];
+        let cfg = cfg_all(&["k1", "k2"]);
+        let body = json!({"prompt_cache_key": "p12-sess-a"});
+        let mut p = KeyPoolState::new();
+        // 初始 k2 月 reset 更近，普通（非 provisional）映射建立在 k2 上。
+        put(
+            &mut p,
+            "k1",
+            p12_glm_rows(20, Some(T0 + 900_000), 10, Some(T0 + 3_600_000)),
+            Provider::Glm,
+            T0,
+        );
+        put(
+            &mut p,
+            "k2",
+            p12_glm_rows(20, Some(T0 + 200_000), 10, Some(T0 + 3_600_000)),
+            Provider::Glm,
+            T0,
+        );
+        assert_eq!(
+            p.select_key(&sp(Provider::Glm, &keys, &cfg, &body, T0))
+                .as_deref(),
+            Some("k2")
+        );
+        assert!(
+            !p.mapping_is_provisional("e", &body, "m"),
+            "已有证据映射应为普通映射"
+        );
+
+        // k2 5h 已知耗尽且 reset 未到（月窗口仍有余），k1 健康且月 reset 合格。
+        put(
+            &mut p,
+            "k2",
+            p12_glm_rows(20, Some(T0 + 200_000), 100, Some(T0 + 1_800_000)),
+            Provider::Glm,
+            T0 + 5_000,
+        );
+        put(
+            &mut p,
+            "k1",
+            p12_glm_rows(20, Some(T0 + 500_000), 10, Some(T0 + 3_600_000)),
+            Provider::Glm,
+            T0 + 5_000,
+        );
+        assert_eq!(
+            p.select_key(&sp(Provider::Glm, &keys, &cfg, &body, T0 + 10_000))
+                .as_deref(),
+            Some("k1"),
+            "普通 Key2 映射在 Key2 5h 已知耗尽时必须下一次直接切到 Key1"
+        );
+        assert!(!p.mapping_is_provisional("e", &body, "m"));
+
+        // 第三次及后续普通快照波动（即使 k2 恢复且排名更优）保持 k1，不反复切换。
+        put(
+            &mut p,
+            "k2",
+            p12_glm_rows(10, Some(T0 + 100_000), 5, Some(T0 + 3_600_000)),
+            Provider::Glm,
+            T0 + 20_000,
+        );
+        assert_eq!(
+            p.select_key(&sp(Provider::Glm, &keys, &cfg, &body, T0 + 30_000))
+                .as_deref(),
+            Some("k1"),
+            "切到健康 k1 后形成新普通粘性，不因他 Key 恢复更优而振荡"
+        );
+    }
+
+    #[test]
+    fn p12_healthy_normal_sticky_keeps_key_while_new_session_picks_best() {
+        let keys = [km("k1", 0, true), km("k2", 1, true)];
+        let cfg = cfg_all(&["k1", "k2"]);
+        let b1 = json!({"prompt_cache_key": "p12-h-s1"});
+        let b2 = json!({"prompt_cache_key": "p12-h-s2"});
+        let mut p = KeyPoolState::new();
+        put(
+            &mut p,
+            "k1",
+            p12_glm_rows(30, Some(T0 + 200_000), 10, Some(T0 + 3_600_000)),
+            Provider::Glm,
+            T0,
+        );
+        put(
+            &mut p,
+            "k2",
+            p12_glm_rows(30, Some(T0 + 900_000), 10, Some(T0 + 3_600_000)),
+            Provider::Glm,
+            T0,
+        );
+        assert_eq!(
+            p.select_key(&sp(Provider::Glm, &keys, &cfg, &b1, T0))
+                .as_deref(),
+            Some("k1")
+        );
+        // k2 月 reset 变得更近、比例更高：健康 k1 仍保持。
+        put(
+            &mut p,
+            "k2",
+            p12_glm_rows(10, Some(T0 + 100_000), 5, Some(T0 + 3_600_000)),
+            Provider::Glm,
+            T0 + 1_000,
+        );
+        assert_eq!(
+            p.select_key(&sp(Provider::Glm, &keys, &cfg, &b1, T0 + 2_000))
+                .as_deref(),
+            Some("k1"),
+            "健康普通映射在 k1 仍合格时保持粘性"
+        );
+        // 新会话与 30min 空闲正常重选仍按策略选当时最优 k2。
+        assert_eq!(
+            p.select_key(&sp(Provider::Glm, &keys, &cfg, &b2, T0 + 3_000))
+                .as_deref(),
+            Some("k2"),
+            "新会话按策略选当前最优 k2"
+        );
+        assert_eq!(
+            p.select_key(&sp(
+                Provider::Glm,
+                &keys,
+                &cfg,
+                &b1,
+                T0 + 2_000 + IDLE_RESELECT_MS
+            ))
+            .as_deref(),
+            Some("k2"),
+            "30min 空闲重选仍按策略选最优 k2"
+        );
+    }
+
+    #[test]
+    fn p12_each_exhaust_window_and_cooldown_invalidates_but_reset_passed_unknown_do_not() {
+        // 月耗尽（Glm month）使 k1 旧普通映射失效。
+        let keys = [km("k1", 0, true), km("k2", 1, true)];
+        let cfg = cfg_all(&["k1", "k2"]);
+        let mut p = KeyPoolState::new();
+        let body_m = json!({"prompt_cache_key": "p12-m-exh"});
+        put(
+            &mut p,
+            "k1",
+            p12_glm_rows(10, Some(T0 + 5_000_000), 10, Some(T0 + 3_600_000)),
+            Provider::Glm,
+            T0,
+        );
+        put(
+            &mut p,
+            "k2",
+            p12_glm_rows(50, Some(T0 + 9_000_000), 10, Some(T0 + 3_600_000)),
+            Provider::Glm,
+            T0,
+        );
+        assert_eq!(
+            p.select_key(&sp(Provider::Glm, &keys, &cfg, &body_m, T0))
+                .as_deref(),
+            Some("k1")
+        );
+        put(
+            &mut p,
+            "k1",
+            vec![m_total(Some(100), Some(T0 + 2_000_000))],
+            Provider::Glm,
+            T0 + 1_000,
+        );
+        assert_eq!(
+            p.select_key(&sp(Provider::Glm, &keys, &cfg, &body_m, T0 + 2_000))
+                .as_deref(),
+            Some("k2"),
+            "月已知耗尽应使 k1 旧映射失效"
+        );
+
+        // 周耗尽（非 Kimi Glm week）。
+        let mut p = KeyPoolState::new();
+        let body_w = json!({"prompt_cache_key": "p12-w-exh"});
+        put(
+            &mut p,
+            "k1",
+            vec![wk(Some(20), Some(T0 + 5_000_000))],
+            Provider::Glm,
+            T0,
+        );
+        put(
+            &mut p,
+            "k2",
+            vec![wk(Some(50), Some(T0 + 9_000_000))],
+            Provider::Glm,
+            T0,
+        );
+        assert_eq!(
+            p.select_key(&sp(Provider::Glm, &keys, &cfg, &body_w, T0))
+                .as_deref(),
+            Some("k1")
+        );
+        put(
+            &mut p,
+            "k1",
+            vec![wk(Some(100), Some(T0 + 2_000_000))],
+            Provider::Glm,
+            T0 + 1_000,
+        );
+        assert_eq!(
+            p.select_key(&sp(Provider::Glm, &keys, &cfg, &body_w, T0 + 2_000))
+                .as_deref(),
+            Some("k2"),
+            "周已知耗尽应使非 Kimi 的 k1 旧映射失效"
+        );
+
+        // 5h 耗尽。
+        let mut p = KeyPoolState::new();
+        let body_h = json!({"prompt_cache_key": "p12-h-exh"});
+        put(
+            &mut p,
+            "k1",
+            vec![h5(Some(10), Some(T0 + 3_600_000))],
+            Provider::Glm,
+            T0,
+        );
+        put(
+            &mut p,
+            "k2",
+            vec![h5(Some(50), Some(T0 + 3_600_000))],
+            Provider::Glm,
+            T0,
+        );
+        assert_eq!(
+            p.select_key(&sp(Provider::Glm, &keys, &cfg, &body_h, T0))
+                .as_deref(),
+            Some("k1")
+        );
+        put(
+            &mut p,
+            "k1",
+            vec![h5(Some(100), Some(T0 + 3_600_000))],
+            Provider::Glm,
+            T0 + 1_000,
+        );
+        assert_eq!(
+            p.select_key(&sp(Provider::Glm, &keys, &cfg, &body_h, T0 + 2_000))
+                .as_deref(),
+            Some("k2"),
+            "5h 已知耗尽应使 k1 旧映射失效"
+        );
+
+        // 冷却使 k1 旧映射失效（k2 健康未知可选）。
+        let mut pc = KeyPoolState::new();
+        let body_c = json!({"prompt_cache_key": "p12-cool"});
+        put(
+            &mut pc,
+            "k1",
+            vec![h5(Some(10), Some(T0 + 3_600_000))],
+            Provider::Glm,
+            T0,
+        );
+        assert_eq!(
+            pc.select_key(&sp(Provider::Glm, &keys, &cfg, &body_c, T0))
+                .as_deref(),
+            Some("k1")
+        );
+        pc.record_quota_cooldown("e", "k1", WindowKind::FiveHour, T0 + 1_000);
+        assert_eq!(
+            pc.select_key(&sp(Provider::Glm, &keys, &cfg, &body_c, T0 + 2_000))
+                .as_deref(),
+            Some("k2"),
+            "冷却应使 k1 旧映射失效并选剩余 k2"
+        );
+
+        // reset 已过与未知快照不得误判耗尽（k1 普通映射继续保持）。
+        let mut pr = KeyPoolState::new();
+        let body_r = json!({"prompt_cache_key": "p12-reset-passed"});
+        put(
+            &mut pr,
+            "k1",
+            vec![
+                m_total(Some(20), Some(T0 + 5_000_000)),
+                h5(Some(20), Some(T0 + 3_600_000)),
+            ],
+            Provider::Glm,
+            T0,
+        );
+        assert_eq!(
+            pr.select_key(&sp(Provider::Glm, &keys, &cfg, &body_r, T0))
+                .as_deref(),
+            Some("k1")
+        );
+        put(
+            &mut pr,
+            "k1",
+            vec![m_total(Some(100), Some(T0 - 1_000))],
+            Provider::Glm,
+            T0 + 1_000,
+        );
+        assert_eq!(
+            pr.select_key(&sp(Provider::Glm, &keys, &cfg, &body_r, T0 + 2_000))
+                .as_deref(),
+            Some("k1"),
+            "月 pct=100 但 reset 已过不得误判耗尽"
+        );
+        put(
+            &mut pr,
+            "k1",
+            vec![h5(Some(100), Some(T0 - 1_000))],
+            Provider::Glm,
+            T0 + 3_000,
+        );
+        assert_eq!(
+            pr.select_key(&sp(Provider::Glm, &keys, &cfg, &body_r, T0 + 4_000))
+                .as_deref(),
+            Some("k1"),
+            "5h pct=100 但 reset 已过不得误判耗尽"
+        );
+        let mut pu = KeyPoolState::new();
+        let body_u = json!({"prompt_cache_key": "p12-unknown"});
+        put(
+            &mut pu,
+            "k1",
+            vec![h5(Some(20), Some(T0 + 3_600_000))],
+            Provider::Glm,
+            T0,
+        );
+        assert_eq!(
+            pu.select_key(&sp(Provider::Glm, &keys, &cfg, &body_u, T0))
+                .as_deref(),
+            Some("k1")
+        );
+        put(
+            &mut pu,
+            "k1",
+            vec![h5(None, Some(T0 + 3_600_000))],
+            Provider::Glm,
+            T0 + 1_000,
+        );
+        assert_eq!(
+            pu.select_key(&sp(Provider::Glm, &keys, &cfg, &body_u, T0 + 2_000))
+                .as_deref(),
+            Some("k1"),
+            "未知快照（pct=None）不得误判耗尽"
+        );
+
+        // 全部候选不合格返回 None（fail closed）。
+        let mut pa = KeyPoolState::new();
+        let body_a = json!({"prompt_cache_key": "p12-all-unavail"});
+        assert_eq!(
+            pa.select_key(&sp(Provider::Glm, &keys, &cfg, &body_a, T0))
+                .as_deref(),
+            Some("k1")
+        );
+        put(
+            &mut pa,
+            "k1",
+            vec![h5(Some(100), Some(T0 + 3_600_000))],
+            Provider::Glm,
+            T0 + 1_000,
+        );
+        put(
+            &mut pa,
+            "k2",
+            vec![h5(Some(100), Some(T0 + 3_600_000))],
+            Provider::Glm,
+            T0 + 1_000,
+        );
+        assert_eq!(
+            pa.select_key(&sp(Provider::Glm, &keys, &cfg, &body_a, T0 + 2_000)),
+            None,
+            "全部已知耗尽时 select_key 必须返回 None"
+        );
     }
 }
