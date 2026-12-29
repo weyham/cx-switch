@@ -364,6 +364,11 @@ pub(crate) fn models_cache_candidates_from_bytes(
     bytes: &[u8],
     target_provider: &str,
 ) -> Vec<String> {
+    // `models_cache.json` 条目无 provider 归属标识，仅作为 Codex OpenAI 缓存候选；
+    // 不得给自定义/其它 provider 充当目录证据。
+    if target_provider.trim() != "openai" {
+        return Vec::new();
+    }
     let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
         return Vec::new();
     };

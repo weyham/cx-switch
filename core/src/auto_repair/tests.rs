@@ -3578,3 +3578,120 @@ fn p1b_live_halcyon_callback_none_or_panic_fail_closed_and_static_only_distinct(
         ("halcyon".to_string(), "hcy-live/a".to_string())
     );
 }
+#[test]
+fn p1c_models_cache_only_openai_and_registry_openai_not_mixed_with_custom_catalog() {
+    let raw = br#"{"models":[{"slug":"gpt-5"},{"slug":"gpt-5-mini"}]}"#;
+    assert_eq!(
+        crate::migration::models_cache_candidates_from_bytes(raw, "openai"),
+        vec!["gpt-5".to_string(), "gpt-5-mini".to_string()]
+    );
+    assert!(
+        crate::migration::models_cache_candidates_from_bytes(raw, "relay").is_empty(),
+        "无 provider 归属标识的 models_cache 不得给自定义 relay 当正证据"
+    );
+    let raw_data = br#"{"data":[{"id":"gpt-5"}]}"#;
+    assert!(crate::migration::models_cache_candidates_from_bytes(raw_data, "relay").is_empty());
+
+    // 活跃 provider 为 relay 时，relay 目录中的非 hcy 模型不得混入扫描侧 openai 的可用集合。
+    let f = setup_model_provider_fixture(
+        "relay",
+        "relay-only",
+        &["relay-only"],
+        "openai",
+        "relay-only",
+    );
+    let mut cfg = std::fs::read_to_string(f.home.join("config.toml")).unwrap();
+    cfg.push_str(
+        "\n[model_providers.relay]\nname = \"Relay\"\nbase_url = \"https://relay.invalid/v1\"\n",
+    );
+    std::fs::write(f.home.join("config.toml"), cfg).unwrap();
+    std::fs::write(
+        f.home.join("models_cache.json"),
+        r#"{"models":[{"slug":"gpt-5"}]}"#,
+    )
+    .unwrap();
+
+    let info = ModelInfo::load(&f.home).unwrap();
+    assert_eq!(info.default_provider, "relay");
+    let reg = crate::model_repair::load_provider_registry_status(&f.home, Some(&info), None);
+    assert!(
+        crate::model_repair::is_model_available_for_task_provider("gpt-5", "openai", &reg),
+        "models_cache 对 openai 自身仍是可用证据"
+    );
+    assert!(
+        !crate::model_repair::is_model_available_for_task_provider("relay-only", "openai", &reg),
+        "relay 目录独有模型 relay-only 不得被算进 openai 可用集合"
+    );
+}
+
+#[test]
+fn p1c_scan_enqueue_execute_custom_relay_not_written_with_unattributed_gpt5() {
+    let _serial = crate::MIGRATION_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let f = setup_model_provider_fixture("openai", "gpt-5", &["gpt-5"], "relay", "hcy-removed/old");
+    let mut cfg = std::fs::read_to_string(f.home.join("config.toml")).unwrap();
+    cfg.push_str(
+        "\n[model_providers.relay]\nname = \"Relay\"\nbase_url = \"https://relay.invalid/v1\"\n",
+    );
+    std::fs::write(f.home.join("config.toml"), cfg).unwrap();
+    std::fs::write(
+        f.home.join("models_cache.json"),
+        r#"{"models":[{"slug":"gpt-5"}]}"#,
+    )
+    .unwrap();
+
+    let info = ModelInfo::load(&f.home).unwrap();
+    let scanned =
+        crate::unified_scan::scan_all_with_options(&f.home, &f.home.join("sessions"), &info, false);
+    let task = scanned
+        .into_iter()
+        .find(|t| t.thread_id == f.tid)
+        .expect("扫描应包含 relay 合成任务");
+    assert_eq!(
+        task.provider_mismatch, None,
+        "已注册 relay 不应报提供商失效"
+    );
+    assert_eq!(task.model_mismatch.as_deref(), Some("hcy-removed/old"));
+
+    let before_shard = std::fs::read(&f.shard).unwrap();
+    let mut ar = AutoRepair::load(&f.data_dir);
+    ar.queue.target_provider = "openai".to_string();
+    ar.queue.target_model = "gpt-5".to_string();
+    assert_eq!(ar.enqueue_unified(&info, std::slice::from_ref(&task)), 1);
+    let summary =
+        ar.execute_with_probe_summary(None, &f.work, &f.home, &mut |_, _, _, _, _| {}, |_| false);
+    assert_eq!(
+        summary.done, 0,
+        "不得把全局/models_cache 的 gpt-5 写给无目录归属的 relay: {summary:?}"
+    );
+    assert_eq!(summary.failed, 0);
+    assert_eq!(summary.skipped, 1);
+    assert_eq!(
+        fixture_db_model(&f),
+        ("relay".to_string(), "hcy-removed/old".to_string())
+    );
+    assert_eq!(std::fs::read(&f.shard).unwrap(), before_shard);
+
+    // 正向对照：relay 自身作为 active profile provider 且有明确目录证据时，非显式同源模型修复可用。
+    let f2 = setup_model_provider_fixture(
+        "relay",
+        "relay-next",
+        &["relay-next", "relay-good"],
+        "relay",
+        "relay-old",
+    );
+    let mut ar2 = AutoRepair::load(&f2.data_dir);
+    ar2.queue.target_provider = "relay".to_string();
+    ar2.queue.target_model = "relay-next".to_string();
+    queue_model_item(&mut ar2, &f2.tid, None);
+    let s2 =
+        ar2.execute_with_probe_summary(None, &f2.work, &f2.home, &mut |_, _, _, _, _| {}, |_| {
+            false
+        });
+    assert_eq!(s2.done, 1, "relay 明确归属目录内目标可正常执行: {s2:?}");
+    assert_eq!(
+        fixture_db_model(&f2),
+        ("relay".to_string(), "relay-next".to_string())
+    );
+}

@@ -545,12 +545,15 @@ pub(crate) fn load_provider_registry_status(
         models_by_provider.insert(crate::config::HALCYON_PROVIDER_ID.to_string(), hcy_set);
     }
     if let Some(info) = info {
-        let mut openai_set: HashSet<String> = info
-            .available_models
-            .iter()
-            .filter(|m| crate::config::is_provider_model_compatible("openai", m))
-            .cloned()
-            .collect();
+        let mut openai_set: HashSet<String> = if info.default_provider == "openai" {
+            info.available_models
+                .iter()
+                .filter(|m| crate::config::is_provider_model_compatible("openai", m))
+                .cloned()
+                .collect()
+        } else {
+            HashSet::new()
+        };
         openai_set.extend(crate::migration::read_models_cache_candidates(
             codex_home, "openai",
         ));
