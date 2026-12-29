@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use halcyon_core::auto_repair::AutoRepair;
 use halcyon_core::config::{EffectiveCompat, EntryModel, Preset, Route};
 use halcyon_core::model_repair::scan_model_mismatches;
 use halcyon_core::rewrite::ModelInfo;
@@ -466,4 +467,99 @@ fn s2fix_authority_model_drives_summary_display_and_unified_agree() {
     let sm = scanned.iter().find(|t| t.thread_id == tid).unwrap();
     assert_eq!(sm.model_mismatch, s.model_mismatch);
     assert_eq!(sm.current_model, s.model.clone().unwrap_or_default());
+}
+
+#[test]
+fn s2review_raw_target_authority_other_not_noop_skipped() {
+    let dir = setup_home("");
+    let home = dir.path();
+    // A：raw DB model == target，但分片权威 model == other -> 不得伪装成无需更改。
+    let (t_a, shard_a) = add_task(home, "halcyon", "hcy-kimi/target-m");
+    std::fs::write(
+        &shard_a,
+        std::fs::read_to_string(&shard_a)
+            .unwrap()
+            .replace("hcy-kimi/target-m", "hcy-kimi/other-m"),
+    )
+    .unwrap();
+    // B：分片权威 == target，但 raw DB model != target -> 同样不满足双证据一致，不得 no-op。
+    let (t_b, shard_b) = add_task(home, "halcyon", "hcy-kimi/other2-m");
+    std::fs::write(
+        &shard_b,
+        std::fs::read_to_string(&shard_b)
+            .unwrap()
+            .replace("hcy-kimi/other2-m", "hcy-kimi/target-m"),
+    )
+    .unwrap();
+    // C：两者都已等于 target -> 真正的双确认 no-op。
+    let (t_c, _) = add_task(home, "halcyon", "hcy-kimi/target-m");
+
+    let mut ar = AutoRepair::load(&home.join("data"));
+    for tid in [&t_a, &t_b] {
+        let report = ar
+            .enqueue_provider_change(
+                home,
+                std::slice::from_ref(tid),
+                "halcyon",
+                "hcy-kimi/target-m",
+            )
+            .unwrap();
+        assert_eq!(
+            report.enqueued, 1,
+            "有效值与 DB 证据不一致时不得 no-op 跳过（可入队后由执行复核）: {report:?}"
+        );
+        assert!(
+            report
+                .skipped
+                .iter()
+                .all(|s| !s.reason.contains("已是目标")),
+            "{report:?}"
+        );
+        ar.queue.items.clear();
+    }
+
+    let report_c = ar
+        .enqueue_provider_change(
+            home,
+            std::slice::from_ref(&t_c),
+            "halcyon",
+            "hcy-kimi/target-m",
+        )
+        .unwrap();
+    assert_eq!(report_c.enqueued, 0);
+    assert_eq!(report_c.skipped.len(), 1);
+    assert!(
+        report_c.skipped[0].reason.contains("已是目标"),
+        "{report_c:?}"
+    );
+}
+
+#[test]
+fn s2review_null_db_provider_authority_valid_not_rejected_as_unknown() {
+    let dir = setup_home("");
+    let home = dir.path();
+    let (tid, _) = add_task(home, "halcyon", "hcy-kimi/old-m");
+    let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+    db.execute(
+        "UPDATE threads SET model_provider = NULL WHERE id = ?1",
+        [&tid],
+    )
+    .unwrap();
+    drop(db);
+
+    let mut ar = AutoRepair::load(&home.join("data"));
+    let report = ar
+        .enqueue_provider_change(home, &[tid], "halcyon", "hcy-kimi/target-m")
+        .unwrap();
+    assert!(
+        report
+            .skipped
+            .iter()
+            .all(|s| !s.reason.contains("无法识别任务当前提供商")),
+        "DB provider=NULL 但分片权威 provider 有效时不得报无法识别: {report:?}"
+    );
+    assert_eq!(
+        report.enqueued, 1,
+        "源 provider 应用已解析当前有效值: {report:?}"
+    );
 }

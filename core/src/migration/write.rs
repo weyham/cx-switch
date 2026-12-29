@@ -2565,7 +2565,9 @@ mod tests {
             .join(format!("rollout-{same_id}.jsonl"));
         let same_text = String::from_utf8(sample.original.clone())
             .unwrap()
-            .replace(&sample.id, &same_id);
+            .replace(&sample.id, &same_id)
+            .replace("source-model", "gpt-5")
+            .replace("custom", "openai");
         fs::write(&same_path, same_text.as_bytes()).unwrap();
         sample
             .db()

@@ -936,7 +936,12 @@ impl AutoRepair {
             let raw_pair = raw_db_models.get(tid);
             let raw_provider = raw_pair.and_then(|p| p.0.clone());
             let raw_model = raw_pair.and_then(|p| p.1.clone());
-            let Some(src) = raw_provider.as_deref().filter(|s| !s.trim().is_empty()) else {
+            // 源 provider 当前语义用已解析的 TaskSummary.model_provider（DB 缺失已回退权威）。
+            let Some(src) = task
+                .model_provider
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            else {
                 skipped.push(ProviderChangeSkip {
                     thread_id: tid.to_string(),
                     title: task.title.clone(),
@@ -945,7 +950,11 @@ impl AutoRepair {
                 continue;
             };
             if src == tp {
-                if raw_model.as_deref() == Some(tm) {
+                // 仅当有效值与原始 DB 证据都已是目标提供商/模型时才允许 no-op；不一致交执行复核。
+                let both_already_target = task.model.as_deref() == Some(tm)
+                    && raw_provider.as_deref() == Some(tp)
+                    && raw_model.as_deref() == Some(tm);
+                if both_already_target {
                     skipped.push(ProviderChangeSkip {
                         thread_id: tid.to_string(),
                         title: task.title.clone(),

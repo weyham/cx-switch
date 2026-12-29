@@ -256,7 +256,7 @@ content 各文本 part 原样映射为 `output_text`（正文逐字保留；协�
 - **提供商不存在**（`providerIssueKind = "missing"`）：任务 provider 不在合法集合中（OpenAI 官方、Halcyon 及 `config.toml` 的 `[model_providers.*]` 已登记项之外，如遗留未登记的 `custom`）；`providerMismatch` 携带该 provider 标识，不叠加 `modelMismatch`。
 - **提供商失效**（`providerIssueKind = "unavailable"`）：provider 已知/已登记但配置不可用（如 `halcyon` 缺少代理 `base_url`）；`providerMismatch` 携带该 provider 标识，不叠加 `modelMismatch`。
 - **模型失效**（`providerMismatch` 与 `providerIssueKind` 均为空，`modelMismatch` 携带模型名）：模型与任务 provider 前缀不兼容，或在任务 provider 下不可用。任务当前 provider 取 `state_5.model_provider`（非空优先）回退活动分片权威 provider；判模型取活动分片最后一条有效 `thread_settings_applied.model` → 最后一条 `turn_context.model` → `state_5.model` 回退，`info` 缺失时只判提供商问题不报模型问题。任务中心、统一扫描与非显式同提供商模型修复执行共用同一可用性函数：Halcyon 以当前启用入口路由模型集合为准（剔除目录文件与全局默认模型中的陈旧 `hcy-*` 残留，执行侧由代理注入当前启用路由集合），`openai` 用非 `hcy-` 目录与 `models_cache` 候选（空集合时只校验前缀），其它已登记非默认自定义源未提供独立目录时只校验前缀兼容；同一任务结论不随全局默认 provider 改变而翻转。执行前的目标一致性复核（`thread_provider_mismatch`）保持独立。
-- 跨提供商迁移资格使用独立的源 provider（`source_provider`）与目标默认 provider 配对判断，不依赖扫描的 `provider_mismatch` 标记；任务中心的源 provider 与公开 `TaskSummary` 当前 `modelProvider`/`model` 展示、provider 筛选同用上述解析后的当前有效值（原始 DB 缓存列仅作内部回退输入）。纯提供商问题本身不是离线修复项，不会单独进入「修复所选」入队。
+- 跨提供商迁移资格使用独立的源 provider（`source_provider`）与目标默认 provider 配对判断，不依赖扫描的 `provider_mismatch` 标记；任务中心的源 provider、公开 `TaskSummary` 当前 `modelProvider`/`model` 展示、provider 筛选与「更改提供商」入队的源判定同用上述解析后的当前有效值。「更改提供商」的“已是目标”跳过仅在有效值与原始 DB 缓存证据均等于目标提供商/模型时生效；任一不一致则正常入队交执行前复核如实处理，不以 DB 空值拒绝已可识别的源 provider。纯提供商问题本身不是离线修复项，不会单独进入「修复所选」入队。
 
 扫描范围由修复页手动触发（按项目筛选或全量扫描），仅读取所选任务的详细问题。
 `config.toml` 中选定的配置档优先于顶层设置，合法模型集合来自显式指定的目录和默认模型。

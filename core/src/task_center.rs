@@ -1220,8 +1220,8 @@ pub(crate) fn list_tasks_meta(
         .collect()
 }
 
-/// 内部消费者专用的原始 DB 缓存列 `(model_provider, model)`：与公开展示 `TaskSummary` 的当前解析值区分。
-/// 例如「更改提供商」的“已是目标”去重按 DB 索引原值判定，保持原有入队结果逐字不变。
+/// 原始 DB 缓存列 `(model_provider, model)` 只读对照：仅用于“已是目标”no-op 的双证据核对，
+/// 不作为当前源 provider/model 事实源（当前值统一取已解析的 `TaskSummary`）。
 pub(crate) fn db_provider_model_map(
     codex_home: &Path,
 ) -> HashMap<String, (Option<String>, Option<String>)> {
