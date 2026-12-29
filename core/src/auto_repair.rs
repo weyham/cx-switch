@@ -58,7 +58,7 @@ pub enum QueueStatus {
     Failed(String),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueItem {
     pub thread_id: String,
@@ -725,9 +725,10 @@ impl AutoRepair {
         let mut snapshot = self.queue.clone();
         prune_image_selections(&mut snapshot);
         if let Ok(text) = serde_json::to_string_pretty(&snapshot) {
-            let tmp = path.with_extension("tmp");
-            if std::fs::write(&tmp, text).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
+            // 批次 worker 与外部调用方可能并发落盘：唯一临时名避免共享 .tmp 相互覆盖或 rename 失败。
+            let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
+            if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
             }
         }
     }
@@ -1597,6 +1598,52 @@ impl AutoRepair {
 
     /// 落盘前维持队列不变量：只留待执行项，已结算的（Done/Failed）移除。
     /// 结果在结算时已逐条写入修复历史（append_history），移除不丢信息。
+    /// 批次结算回调：仅从共享队列移除与批次开始时快照一致的原项。
+    /// 同 tid 新入队或已被用户修改的项与快照不相等，不会被误删。
+    pub fn remove_batch_item(&mut self, original_items: &[QueueItem], thread_id: &str) -> bool {
+        let Some(orig) = original_items.iter().find(|o| o.thread_id == thread_id) else {
+            return false;
+        };
+        let before = self.queue.items.len();
+        self.queue.items.retain(|item| item != orig);
+        self.queue.items.len() != before
+    }
+
+    /// 批次结束：以共享队列当前状态为基底做身份感知的增量合并（不全量替换）。
+    /// - 与快照完全相等的原批次项：worker 仍保留 Pending 的采用 worker 结果（如 retry_after_ms），已结算的移除；
+    /// - 用户新增、修改、取消后缺失或同 tid 重入队的项，以及队列级 target 元数据：保留当前共享队列的值。
+    pub fn merge_batch_result(
+        &mut self,
+        original_items: &[QueueItem],
+        worker_queue: &AutoRepairQueue,
+    ) {
+        let mut merged_items = Vec::with_capacity(self.queue.items.len());
+        for cur in &self.queue.items {
+            let unchanged_orig = original_items
+                .iter()
+                .find(|orig| orig.thread_id == cur.thread_id && *orig == cur);
+            match unchanged_orig {
+                Some(orig) => {
+                    if let Some(rem) = worker_queue
+                        .items
+                        .iter()
+                        .find(|w| w.status == QueueStatus::Pending && w.thread_id == orig.thread_id)
+                    {
+                        merged_items.push(rem.clone());
+                    }
+                }
+                None => merged_items.push(cur.clone()),
+            }
+        }
+        self.queue.items = merged_items;
+        let mut merged_selections = worker_queue.image_slim_selections.clone();
+        for (tid, sel) in &self.queue.image_slim_selections {
+            merged_selections.insert(tid.clone(), sel.clone());
+        }
+        self.queue.image_slim_selections = merged_selections;
+        prune_image_selections(&mut self.queue);
+    }
+
     fn prune_and_save(&mut self) {
         self.queue
             .items
@@ -3950,5 +3997,293 @@ mod tests {
             "模型修复 resume 不得向模型上游发送推理请求: {reqs:?}"
         );
         drop(ar);
+    }
+
+    fn merge_test_item(tid: &str, tm: &str, requires_validation: bool) -> QueueItem {
+        QueueItem {
+            thread_id: tid.to_string(),
+            title: None,
+            project: None,
+            status: QueueStatus::Pending,
+            migration_from: None,
+            target_provider: Some("halcyon".to_string()),
+            target_model: Some(tm.to_string()),
+            target_cwd: None,
+            requires_validation,
+            automatic: false,
+            retry_after_ms: 0,
+            kinds: RepairKinds::model_only(),
+        }
+    }
+
+    #[test]
+    fn batch_remove_only_deletes_matching_snapshot_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ar = AutoRepair::load(dir.path());
+        let orig_a = merge_test_item("t-a", "m-old", false);
+        let orig_b = merge_test_item("t-b", "m-b", false);
+        ar.queue.items = vec![orig_a.clone(), orig_b.clone()];
+        let original_items = ar.queue.items.clone();
+
+        // 用户在回调获得锁之前取消原项并为同 tid 重新入队新目标。
+        let re_a = merge_test_item("t-a", "m-new", false);
+        ar.queue.items.retain(|i| i.thread_id != "t-a");
+        ar.queue.items.push(re_a.clone());
+
+        assert!(
+            !ar.remove_batch_item(&original_items, "t-a"),
+            "同 tid 的新入队项不能被原批次结算回调删除"
+        );
+        assert_eq!(ar.queue.items, vec![orig_b.clone(), re_a]);
+
+        assert!(ar.remove_batch_item(&original_items, "t-b"));
+        assert_eq!(ar.queue.items.len(), 1);
+        assert_eq!(ar.queue.items[0].thread_id, "t-a");
+    }
+
+    #[test]
+    fn batch_merge_preserves_concurrent_mutations_and_updates_untouched_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ar = AutoRepair::load(dir.path());
+        let orig_b = merge_test_item("t-b", "m-b", false);
+        let orig_cancel = merge_test_item("t-cancel", "m-c", false);
+        let mut orig_mod = merge_test_item("t-mod", "m-mod-old", false);
+        orig_mod.kinds.images = true;
+        let orig_val = merge_test_item("t-val", "m-val", true);
+        ar.queue.items = vec![
+            orig_b.clone(),
+            orig_cancel.clone(),
+            orig_mod.clone(),
+            orig_val.clone(),
+        ];
+        ar.queue.image_slim_selections.insert(
+            "t-mod".to_string(),
+            crate::image_slim::ImageSlimSelection {
+                source_fingerprint: "fp-old".to_string(),
+                slim_image_ids: vec!["i1".to_string()],
+            },
+        );
+        let original_items = ar.queue.items.clone();
+
+        // worker 剩余状态：只保留未完成的 Pending 项；t-b 未被用户改动但 retry_after_ms 被 worker 推迟。
+        let mut worker_queue = ar.queue.clone();
+        worker_queue.target_model = "stale-worker-target".to_string();
+        let mut w_b = orig_b.clone();
+        w_b.retry_after_ms = 7777;
+        worker_queue.items = vec![w_b, orig_cancel.clone(), orig_mod.clone(), orig_val.clone()];
+        worker_queue.image_slim_selections.insert(
+            "t-gone".to_string(),
+            crate::image_slim::ImageSlimSelection {
+                source_fingerprint: "fp-stale".to_string(),
+                slim_image_ids: vec!["i9".to_string()],
+            },
+        );
+
+        // 执行期间用户在共享队列上的并发改动：
+        ar.queue.items.retain(|i| i.thread_id != "t-cancel");
+        let mut modified_mod = merge_test_item("t-mod", "m-mod-user", false);
+        modified_mod.kinds.images = true;
+        for item in &mut ar.queue.items {
+            if item.thread_id == "t-mod" {
+                *item = modified_mod.clone();
+            }
+        }
+        let added = merge_test_item("t-new", "m-new", false);
+        ar.queue.items.push(added.clone());
+        ar.queue.target_model = "user-target".to_string();
+        ar.queue.retry_after_ms = 4444;
+        ar.queue.image_slim_selections.insert(
+            "t-mod".to_string(),
+            crate::image_slim::ImageSlimSelection {
+                source_fingerprint: "fp-user".to_string(),
+                slim_image_ids: vec!["i2".to_string(), "i3".to_string()],
+            },
+        );
+
+        ar.merge_batch_result(&original_items, &worker_queue);
+
+        let by_tid = |tid: &str| ar.queue.items.iter().find(|i| i.thread_id == tid);
+        assert_eq!(by_tid("t-b").map(|i| i.retry_after_ms), Some(7777));
+        assert!(
+            by_tid("t-cancel").is_none(),
+            "用户已取消项不得被 worker 复活"
+        );
+        assert_eq!(
+            by_tid("t-mod"),
+            Some(&modified_mod),
+            "用户改过的目标不被 worker 覆盖"
+        );
+        assert_eq!(by_tid("t-new"), Some(&added), "并发新增项不得丢失");
+        assert_eq!(by_tid("t-val").map(|i| i.requires_validation), Some(true));
+        assert_eq!(ar.queue.target_model, "user-target");
+        assert_eq!(ar.queue.retry_after_ms, 4444);
+        assert_eq!(
+            ar.queue.image_slim_selections["t-mod"].source_fingerprint, "fp-user",
+            "执行期间的图片选择修改不得被覆盖"
+        );
+        assert!(
+            !ar.queue.image_slim_selections.contains_key("t-gone"),
+            "已不存在的 pending 图片项的残留选择必须被清理"
+        );
+    }
+
+    #[test]
+    fn batch_merge_persists_consistent_queue_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ar = AutoRepair::load(dir.path());
+        ar.queue.target_model = "m0".to_string();
+        ar.queue.items = vec![merge_test_item("t-1", "m1", false)];
+        ar.save();
+        let original_items = ar.queue.items.clone();
+        let worker_queue = ar.queue.clone();
+
+        ar.queue.items.push(merge_test_item("t-2", "m2", false));
+        ar.queue.target_model = "m-user".to_string();
+        ar.merge_batch_result(&original_items, &worker_queue);
+        ar.save();
+
+        let loaded = AutoRepair::load(dir.path());
+        assert_eq!(loaded.queue.items, ar.queue.items);
+        assert_eq!(loaded.queue.target_model, ar.queue.target_model);
+        assert_eq!(loaded.queue.target_provider, ar.queue.target_provider);
+        assert_eq!(loaded.queue.items.len(), 2);
+        assert_eq!(loaded.queue.target_model, "m-user");
+    }
+
+    #[test]
+    fn batch_execution_concurrent_changes_not_lost_resurrected_or_overwritten_on_disk() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let _serial = crate::MIGRATION_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let f = setup_model_provider_fixture(
+            "openai",
+            "gpt-5",
+            &["hcy-kimi/k3.2-flash", "gpt-5"],
+            "halcyon",
+            "hcy-kimi2/k3.2-flash",
+        );
+        let b_tid = uuid::Uuid::new_v4().to_string();
+        let b_shard = f
+            .home
+            .join("sessions")
+            .join(format!("rollout-2026-01-01T00-00-00-{b_tid}.jsonl"));
+        let settings = serde_json::json!({
+            "model": "hcy-kimi2/k3.2-flash", "model_provider_id": "halcyon", "cwd": f.work,
+            "reasoning_effort": "low",
+            "approval_policy": "never", "approvals_reviewer": "user",
+            "permission_profile": {"type": "disabled"},
+            "collaboration_mode": {"mode": "default", "settings": {"model": "hcy-kimi2/k3.2-flash", "reasoning_effort": "low"}}
+        });
+        let b_lines = [
+            serde_json::json!({
+                "timestamp": "2026-01-01T00:00:00Z", "ordinal": 1, "type": "session_meta",
+                "payload": {"id": b_tid, "session_id": b_tid, "model_provider": "halcyon", "cwd": f.work, "timestamp": "2026-01-01T00:00:00Z", "source": "vscode", "thread_source": "user"}
+            }),
+            serde_json::json!({
+                "timestamp": "2026-01-01T00:00:02Z", "ordinal": 2, "type": "event_msg",
+                "payload": {"type": "thread_settings_applied", "thread_id": b_tid, "thread_settings": settings}
+            }),
+        ];
+        let b_body: String = b_lines
+            .iter()
+            .map(|l| format!("{}\n", serde_json::to_string(l).unwrap()))
+            .collect();
+        std::fs::write(&b_shard, b_body).unwrap();
+        let db = rusqlite::Connection::open(f.home.join("state_5.sqlite")).unwrap();
+        db.execute(
+            "INSERT INTO threads (id, title, cwd, model_provider, model, reasoning_effort, thread_source, archived, created_at, updated_at, rollout_path, source) VALUES (?1, 'b', ?2, 'halcyon', 'hcy-kimi2/k3.2-flash', 'low', 'user', 0, 1, 2, ?3, 'vscode')",
+            rusqlite::params![b_tid, f.work.to_string_lossy(), b_shard.to_string_lossy()],
+        )
+        .unwrap();
+        drop(db);
+
+        let mut worker = AutoRepair::load(&f.data_dir);
+        queue_model_item(
+            &mut worker,
+            &f.tid,
+            Some(("halcyon", "hcy-kimi/k3.2-flash")),
+        );
+        queue_model_item(
+            &mut worker,
+            &b_tid,
+            Some(("halcyon", "hcy-kimi/k3.2-flash")),
+        );
+        worker.save();
+        let mut live = AutoRepair::load(&f.data_dir);
+        let original_items = worker.queue.items.clone();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_in_cb = stop.clone();
+        let a_tid = f.tid.clone();
+        let b_tid_cb = b_tid.clone();
+        let re_a = merge_test_item(&a_tid, "hcy-kimi/re-enqueued", false);
+        let re_a_cb = re_a.clone();
+        let c_tid = uuid::Uuid::new_v4().to_string();
+        let c_item = merge_test_item(&c_tid, "hcy-kimi/concurrent-new", true);
+        let c_cb = c_item.clone();
+        let mut remove_tid_seen = None;
+
+        let summary = worker.execute_with_probe_summary(
+            None,
+            &f.work,
+            &f.home,
+            &mut |_, _, tid, _, _| {
+                if tid == a_tid {
+                    // 用户并发操作先于回调获取锁发生：取消旧 A 与 B、同 tid 重新入队 A、新增 C、改队列目标。
+                    live.queue
+                        .items
+                        .retain(|i| i.thread_id != a_tid && i.thread_id != b_tid_cb);
+                    live.queue.items.push(re_a_cb.clone());
+                    live.queue.items.push(c_cb.clone());
+                    live.queue.target_model = "user-queue-target".to_string();
+                    stop_in_cb.store(true, Ordering::SeqCst);
+                    live.remove_batch_item(&original_items, tid);
+                    remove_tid_seen = Some(tid.to_string());
+                }
+            },
+            move |_| stop.load(Ordering::SeqCst),
+        );
+
+        assert_eq!(summary.done, 1, "第一项 A 必须真实完成: {summary:?}");
+        assert!(summary.paused, "stop 后 B 不得继续执行: {summary:?}");
+        assert_eq!(remove_tid_seen.as_deref(), Some(a_tid.as_str()));
+        assert_eq!(
+            fixture_db_model(&f),
+            ("halcyon".to_string(), "hcy-kimi/k3.2-flash".to_string())
+        );
+
+        live.merge_batch_result(&original_items, &worker.queue);
+        live.save();
+        let persisted = AutoRepair::load(&f.data_dir);
+
+        for q in [&live.queue, &persisted.queue] {
+            assert!(
+                q.items.iter().any(|i| i.thread_id == a_tid && i == &re_a),
+                "结算后同 tid 新入队项不得被删除或覆盖: {:?}",
+                q.items
+            );
+            assert!(q.items.iter().any(|i| i == &c_item), "并发新增项不得丢失");
+            assert!(
+                q.items.iter().all(|i| i.thread_id != b_tid),
+                "执行期间被取消且未处理的 B 不得被复活"
+            );
+            assert_eq!(q.target_model, "user-queue-target");
+        }
+        assert_eq!(persisted.queue.items, live.queue.items);
+
+        let db = rusqlite::Connection::open(f.home.join("state_5.sqlite")).unwrap();
+        let b_model: String = db
+            .query_row("SELECT model FROM threads WHERE id = ?1", [&b_tid], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            b_model, "hcy-kimi2/k3.2-flash",
+            "B 的原始任务模型不应被改动"
+        );
+        drop(db);
     }
 }

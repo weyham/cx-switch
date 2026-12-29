@@ -126,6 +126,8 @@ pub fn try_execute(app: &AppHandle) -> Option<(auto_repair::RepairCounts, crate:
         return None;
     }
     let (mut worker, gate) = {
+        // 与所有队列 IPC 共用约定锁序：auto_repair_mutation → auto_repair → auto_repair_executing。
+        let _mutation = state.auto_repair_mutation.lock().unwrap();
         let guard = state.auto_repair.lock().unwrap();
         let ar = guard.as_ref()?;
         if ar.queue.ready_count(now_ms()) == 0 {
@@ -143,6 +145,7 @@ pub fn try_execute(app: &AppHandle) -> Option<(auto_repair::RepairCounts, crate:
         });
     }
     let started = std::time::Instant::now();
+    let original_items = worker.queue.items.clone();
     let summary = worker.execute_pending_summary(
         exe.as_deref(),
         &work_cwd,
@@ -163,7 +166,7 @@ pub fn try_execute(app: &AppHandle) -> Option<(auto_repair::RepairCounts, crate:
             });
             // 仅在结算时更新面板快照，磁盘 I/O 和 app-server 往返均在锁外。
             if let Some(ar) = state.auto_repair.lock().unwrap().as_mut() {
-                ar.queue.items.retain(|item| item.thread_id != tid);
+                ar.remove_batch_item(&original_items, tid);
             }
             let _ = app.emit(
                 "auto-repair-progress",
@@ -180,11 +183,16 @@ pub fn try_execute(app: &AppHandle) -> Option<(auto_repair::RepairCounts, crate:
     );
     let remaining = summary.remaining;
     let counts = summary.counts();
-    {
+    let persist = {
         let mut guard = state.auto_repair.lock().unwrap();
-        if let Some(ar) = guard.as_mut() {
-            ar.queue = worker.queue;
-        }
+        guard.as_mut().map(|ar| {
+            ar.merge_batch_result(&original_items, &worker.queue);
+            ar.clone()
+        })
+    };
+    // 在释放 ExecutionGate 前落盘最终合并结果：锁外 IO、不与后续 gate 内 IPC 写入交错。
+    if let Some(p) = persist {
+        p.save();
     }
     drop(gate);
     *state.auto_repair_progress.lock().unwrap() = None;
