@@ -88,6 +88,10 @@ pub struct TaskSummary {
     pub lineage_breaks_count: usize,
     pub oversized_images: usize,
     pub is_parent_of_others: bool,
+    /// 该任务最近一次实际用于上游响应的 Key 备注名（仅 label，无使用记录时为 None）。
+    /// core 纯盘点填 None，由应用壳 list/detail 从共享记录补充；不进入 UnifiedTask。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_key_label: Option<String>,
 }
 
 /// 单个分片的只读元信息。
@@ -1047,6 +1051,7 @@ fn build_one_task(
             lineage_breaks_count: lineage_breaks.len(),
             oversized_images,
             is_parent_of_others,
+            recent_key_label: None,
         },
         shard_files,
         active_shard_path: active_shard.map(|s| s.path.clone()),
@@ -2220,7 +2225,19 @@ mod tests {
             lineage_breaks_count: 0,
             oversized_images: 2,
             is_parent_of_others: false,
+            recent_key_label: None,
         };
+        let json_none = serde_json::to_value(&pure_img).unwrap();
+        assert!(json_none.get("recentKeyLabel").is_none());
+        let back: TaskSummary = serde_json::from_value(json_none).unwrap();
+        assert_eq!(back.recent_key_label, None);
+        pure_img.recent_key_label = Some("备用 Key".to_string());
+        let json_some = serde_json::to_value(&pure_img).unwrap();
+        assert_eq!(json_some["recentKeyLabel"], "备用 Key");
+        assert!(json_some.get("recent_key_label").is_none());
+        let back_some: TaskSummary = serde_json::from_value(json_some).unwrap();
+        assert_eq!(back_some.recent_key_label.as_deref(), Some("备用 Key"));
+        pure_img.recent_key_label = None;
         assert!(matches_filter(
             &pure_img,
             &TaskFilter {

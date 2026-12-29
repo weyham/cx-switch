@@ -1304,6 +1304,16 @@ pub async fn cleanup_repair_backups(
     .map_err(|e| format!("清理历史备份失败：{e}"))?
 }
 
+/// 从共享使用记录补充任务摘要的 `recentKeyLabel`（list/detail 共用同一映射，不修改 core 盘点）。
+pub(crate) fn fill_recent_key_labels(
+    tasks: &mut [halcyon_core::task_center::TaskSummary],
+    store: &halcyon_core::recent_key_usage::RecentKeyUsageStore,
+) {
+    for task in tasks.iter_mut() {
+        task.recent_key_label = store.label_for_task(&task.thread_id);
+    }
+}
+
 /// 列出 Codex 任务中心的任务摘要（纯只读），并下发已登记提供商清单与当前活跃提供商/模型。
 #[tauri::command]
 pub async fn list_codex_tasks(
@@ -1314,15 +1324,17 @@ pub async fn list_codex_tasks(
         .ok_or_else(|| "找不到用户主目录，无法读取任务列表".to_string())?;
     let f = filter.unwrap_or_default();
     let data_dir = crate::auto_repair_loop::data_dir();
+    let recent_keys = app.state::<ShimState>().recent_key_usage.clone();
     let (tasks, default_provider, default_model, registered_providers) =
         tauri::async_runtime::spawn_blocking(move || {
             let info = load_model_info_opt(&app, &home);
-            let tasks = halcyon_core::task_center::list_tasks_with_data_dir(
+            let mut tasks = halcyon_core::task_center::list_tasks_with_data_dir(
                 &home,
                 &data_dir,
                 info.as_ref(),
                 &f,
             );
+            fill_recent_key_labels(&mut tasks, &recent_keys);
             let (dp, dm, reg) = halcyon_core::migration::list_registered_providers(&home);
             (tasks, dp, dm, reg)
         })
@@ -1344,14 +1356,17 @@ pub async fn get_codex_task_detail(app: AppHandle, thread_id: String) -> Result<
     let home = crate::auto_repair_loop::codex_home()
         .ok_or_else(|| "找不到用户主目录，无法读取任务详情".to_string())?;
     let data_dir = crate::auto_repair_loop::data_dir();
+    let recent_keys = app.state::<ShimState>().recent_key_usage.clone();
     let detail = tauri::async_runtime::spawn_blocking(move || {
         let info = load_model_info_opt(&app, &home);
-        halcyon_core::task_center::get_task_detail_with_data_dir(
+        let mut detail = halcyon_core::task_center::get_task_detail_with_data_dir(
             &home,
             &data_dir,
             info.as_ref(),
             &thread_id,
-        )
+        )?;
+        fill_recent_key_labels(std::slice::from_mut(&mut detail.summary), &recent_keys);
+        Ok::<_, String>(detail)
     })
     .await
     .map_err(|e| format!("读取任务详情失败：{e}"))??;
@@ -2040,5 +2055,60 @@ mod key_pool_ipc_tests {
         assert_eq!(k1["windows"][0]["resetAtMs"], reset);
         assert_eq!(k1["windows"][0]["fetchedAtMs"], now);
         assert!(!serde_json::to_string(&val).unwrap().contains(secret));
+    }
+
+    #[test]
+    fn recent_key_label_fill_attaches_per_task_and_leaves_unused_none() {
+        let home_dir = TmpDir::new();
+        let home = home_dir.path();
+        std::fs::create_dir_all(home.join("sessions")).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            "model_provider = \"openai\"\nmodel = \"gpt-5\"\n",
+        )
+        .unwrap();
+        let tid_a = "11111111-1111-4111-8111-111111111111";
+        let tid_b = "22222222-2222-4222-8222-222222222222";
+        for (tid, name) in [(tid_a, "a"), (tid_b, "b")] {
+            std::fs::write(
+                home.join(format!("sessions/rollout-{name}.jsonl")),
+                serde_json::json!({
+                    "type": "session_meta",
+                    "payload": {"id": tid, "model_provider": "openai", "cwd": "C:\\work"}
+                })
+                .to_string()
+                    + "\n",
+            )
+            .unwrap();
+        }
+        let mut summaries = halcyon_core::task_center::list_tasks(
+            home,
+            None,
+            &halcyon_core::task_center::TaskFilter::default(),
+        );
+        assert_eq!(summaries.len(), 2);
+        assert!(summaries.iter().all(|s| s.recent_key_label.is_none()));
+
+        let store_dir = TmpDir::new();
+        let store =
+            halcyon_core::recent_key_usage::RecentKeyUsageStore::for_data_dir(store_dir.path());
+        store.record(tid_a, "kimi", "最近使用的备注", 100);
+        fill_recent_key_labels(&mut summaries, &store);
+
+        let a = summaries.iter().find(|s| s.thread_id == tid_a).unwrap();
+        assert_eq!(a.recent_key_label.as_deref(), Some("最近使用的备注"));
+        assert_eq!(
+            serde_json::to_value(a).unwrap()["recentKeyLabel"],
+            "最近使用的备注"
+        );
+        let b = summaries.iter().find(|s| s.thread_id == tid_b).unwrap();
+        assert_eq!(
+            b.recent_key_label, None,
+            "未使用上游的任务不得伪造 recentKeyLabel"
+        );
+        assert!(serde_json::to_value(b)
+            .unwrap()
+            .get("recentKeyLabel")
+            .is_none());
     }
 }

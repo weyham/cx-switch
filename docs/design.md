@@ -823,3 +823,15 @@ apply 三个入口都是 async，不阻塞 UI 线程。
 - **安全与兼容**：每次转发（含重试）都剥离入站 `authorization` / `chatgpt-account-id` / `x-api-key` / `api-key`
   与 hop-by-hop 头，以当前选中的池化 Key 替换 `Authorization: Bearer ...`，绝不透传官方 token 或 `PROXY_MANAGED`。
   无 `keys` 的旧单 Key 路由走原代码路径，行为、模型目录、`/health` 与 `kimi2` 独立入口均不变。
+- **任务最近使用 Key 备注名的归属与记录时机**：仅当请求体 `prompt_cache_key` 或 `conversation_id` 完整解析为非 nil
+  UUID 时归属该任务（规范化为小写连字符 UUID），其他稳定 ID 一律不猜测归属，也不读取 `previous_response_id` 或哈希正文。
+  仅在实际拿到上游响应并确定最终回传给客户端的 Key 后记录其备注名 `label`（含配额切换后的最终成功 Key、无备用可用时实际应答的
+  Key、单 default Key 的 `默认 Key`；label 为空时与配置层规则一致回退）；上游连接失败或中途被切换替换的 Key 不记录。绝不记录
+  API Key 明文、掩码或请求正文。
+- **任务最近使用 Key 备注名的持久化与展示契约**：独立存于 CXS `data_dir` 的 `recent-key-usage.json`
+  （`{ threadId: { entryKey: { label, usedAtMs } } }`，label ≤64 字符，单任务最多 64 个入口记录、全表最多 4096 条并按最旧
+  `usedAtMs` 淘汰，文件读取上限 4 MiB）。内存更新与写盘解耦：请求路径只更新内存小表并用容量为 1 的有界通道 `try_send` 非阻塞通知
+  单后台 worker；worker 按 250 ms 固定窗口去抖合并，克隆快照释放表锁后再序列化与原子替换写盘，提供同步 `flush()` 屏障并在存储释放前
+  自动收尾 flush；文件缺失、损坏或超限时按空表容错，写盘失败只记脱敏告警不影响转发。`TaskSummary` 增加可选 `recentKeyLabel`
+  （camelCase，`None` 时省略），由应用壳在 `list_codex_tasks` / `get_codex_task_detail` 补充（core 纯盘点保持 `None`）；
+  `UnifiedTask` 与任务导出报告均不携带该字段。删除或停用 Key 不抹除历史 label（直到该任务下一次记录覆盖），从未记录的任务保持 `None`。

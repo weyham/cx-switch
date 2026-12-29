@@ -594,6 +594,7 @@ pub type EntrySecrets = Arc<Mutex<HashMap<String, String>>>;
 
 /// 池化密钥内存表：entry_key → (key_id → 明文)。`default` 与旧 `entry_secrets` 同步维护。
 type EntryKeySecrets = Arc<Mutex<HashMap<String, HashMap<String, String>>>>;
+type RecentKeyUsageSlot = Arc<Mutex<Option<Arc<crate::recent_key_usage::RecentKeyUsageStore>>>>;
 
 struct Ctx {
     config: ResolvedConfig,
@@ -603,6 +604,7 @@ struct Ctx {
     entry_key_secrets: EntryKeySecrets,
     key_pool: Arc<Mutex<crate::key_pool::SharedKeyPool>>,
     log_health: Option<Arc<LogHealth>>,
+    recent_key_usage: RecentKeyUsageSlot,
 }
 
 fn now_epoch_ms() -> i64 {
@@ -664,6 +666,37 @@ fn send_upstream_connect_error(stream: &mut TcpStream, detail: &str) -> io::Resu
         true,
     )?;
     Ok(false)
+}
+
+/// 与配置层一致的 label 规则：label 为空时 `default` 用“默认 Key”，其余用 `keyId`。
+fn key_label_for(keys_meta: &[crate::config::EntryKeyMeta], key_id: &str) -> String {
+    keys_meta
+        .iter()
+        .find(|k| k.id == key_id)
+        .map(|k| {
+            let label = k.label.trim();
+            if label.is_empty() {
+                if k.id == "default" {
+                    "默认 Key".to_string()
+                } else {
+                    k.id.clone()
+                }
+            } else {
+                label.chars().take(64).collect()
+            }
+        })
+        .unwrap_or_else(|| key_id.to_string())
+}
+
+/// 仅在确认拿到上游响应（非连接失败、非中途切换）后调用：记录最终使用的 Key label。
+fn record_recent_key_label(ctx: &Ctx, body: &Value, entry_key: &str, label: &str) {
+    let Some(thread_id) = crate::recent_key_usage::task_uuid_from_body(body) else {
+        return;
+    };
+    let store = ctx.recent_key_usage.lock().unwrap().clone();
+    if let Some(store) = store {
+        store.record(&thread_id, entry_key, label, now_epoch_ms());
+    }
 }
 
 /// 原样转发上游响应（头部/流式/小错误摘要规则与原单 Key 路径完全一致）。
@@ -947,9 +980,21 @@ fn forward_pool_request(
                     route.name,
                     chosen
                 );
+                record_recent_key_label(
+                    ctx,
+                    parsed_body,
+                    &route.name,
+                    &key_label_for(&keys_meta, &chosen),
+                );
                 return send_buffered_body(stream, req, ctx, route, status, resp_hdrs, body_bytes);
             }
             // 非配额 429（如 RPM 限流）：绝不切换，原样回传。
+            record_recent_key_label(
+                ctx,
+                parsed_body,
+                &route.name,
+                &key_label_for(&keys_meta, &chosen),
+            );
             return send_buffered_body(stream, req, ctx, route, status, resp_hdrs, body_bytes);
         }
         if switched && status < 400 {
@@ -962,6 +1007,12 @@ fn forward_pool_request(
                 now_epoch_ms(),
             );
         }
+        record_recent_key_label(
+            ctx,
+            parsed_body,
+            &route.name,
+            &key_label_for(&keys_meta, &chosen),
+        );
         return forward_response_to_client(
             stream,
             req,
@@ -1172,6 +1223,9 @@ fn handle_request(stream: &mut TcpStream, req: &Request, ctx: &Ctx) -> io::Resul
             Ok(r) => r,
             Err(detail) => return send_upstream_connect_error(stream, &detail),
         };
+        let default_label =
+            key_label_for(&crate::key_pool::effective_keys_for_route(route), "default");
+        record_recent_key_label(ctx, &parsed_body, &route.name, &default_label);
         return forward_response_to_client(
             stream,
             req,
@@ -1273,6 +1327,7 @@ pub struct ServerHandle {
     entry_secrets: EntrySecrets,
     entry_key_secrets: EntryKeySecrets,
     key_pool: Arc<Mutex<crate::key_pool::SharedKeyPool>>,
+    recent_key_usage: RecentKeyUsageSlot,
 }
 
 impl ServerHandle {
@@ -1342,6 +1397,14 @@ impl ServerHandle {
                 map.entry(entry).or_default().insert(kid, plain);
             }
         }
+    }
+
+    /// 绑定与 Tauri 共享的任务最近使用 Key 备注名存储（未绑定时记录为空操作，便于纯 core 测试隔离）。
+    pub fn configure_recent_key_usage(
+        &self,
+        store: Arc<crate::recent_key_usage::RecentKeyUsageStore>,
+    ) {
+        *self.recent_key_usage.lock().unwrap() = Some(store);
     }
 
     /// 停止接受新连接并等待 accept 线程退出（在途请求由各自连接线程收尾）。
@@ -1417,6 +1480,7 @@ pub fn start_with_secrets(
     let entry_secrets: EntrySecrets = Arc::new(Mutex::new(initial_secrets));
     let entry_key_secrets: EntryKeySecrets = Arc::new(Mutex::new(initial_pool));
     let key_pool = Arc::new(Mutex::new(crate::key_pool::KeyPoolState::shared()));
+    let recent_key_usage: RecentKeyUsageSlot = Arc::new(Mutex::new(None));
     let ctx = Arc::new(Ctx {
         config,
         stats: stats.clone(),
@@ -1425,6 +1489,7 @@ pub fn start_with_secrets(
         entry_key_secrets: entry_key_secrets.clone(),
         key_pool: key_pool.clone(),
         log_health,
+        recent_key_usage: recent_key_usage.clone(),
     });
     let active_conns = Arc::new(AtomicUsize::new(0));
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -1473,6 +1538,7 @@ pub fn start_with_secrets(
         entry_secrets,
         entry_key_secrets,
         key_pool,
+        recent_key_usage,
     })
 }
 

@@ -17,6 +17,7 @@ pub mod migration_history;
 pub mod model_fetch;
 pub mod model_repair;
 pub mod reasoning;
+pub mod recent_key_usage;
 pub mod repair;
 pub mod rewrite;
 pub mod roots_repair;
