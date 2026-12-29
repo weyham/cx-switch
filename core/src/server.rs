@@ -1365,17 +1365,26 @@ impl ServerHandle {
                 }
             }
         }
-        {
+        let changed = {
             let mut pool_guard = self.entry_key_secrets.lock().unwrap();
             let entry_map = pool_guard.entry(entry_key.to_string()).or_default();
-            match clean {
+            let prev = entry_map.get(key_id).cloned();
+            match &clean {
                 Some(k) => {
-                    entry_map.insert(key_id.to_string(), k);
+                    entry_map.insert(key_id.to_string(), k.clone());
                 }
                 None => {
                     entry_map.remove(key_id);
                 }
             }
+            prev != clean
+        };
+        // 同一凭据重复设置保留快照/冷却；凭据实际变化（含清除）按槽位代次失效。
+        if changed {
+            let pool = self.key_pool.lock().unwrap().clone();
+            pool.lock()
+                .unwrap()
+                .invalidate_credential(entry_key, key_id);
         }
     }
 
@@ -1385,16 +1394,45 @@ impl ServerHandle {
         pool: crate::key_pool::SharedKeyPool,
         secrets: HashMap<(String, String), String>,
     ) {
-        *self.key_pool.lock().unwrap() = pool;
-        {
+        *self.key_pool.lock().unwrap() = pool.clone();
+        let changed_slots: Vec<(String, String)> = {
             let mut legacy = self.entry_secrets.lock().unwrap();
             let mut map = self.entry_key_secrets.lock().unwrap();
+            let old_map = map.clone();
             map.clear();
-            for ((entry, kid), plain) in secrets {
+            for ((entry, kid), plain) in &secrets {
                 if kid == "default" {
                     legacy.insert(entry.clone(), plain.clone());
                 }
-                map.entry(entry).or_default().insert(kid, plain);
+                map.entry(entry.clone())
+                    .or_default()
+                    .insert(kid.clone(), plain.clone());
+            }
+            let mut slots: Vec<(String, String)> = Vec::new();
+            for (entry, m) in &old_map {
+                for (kid, old_plain) in m {
+                    let new_plain = map.get(entry).and_then(|mm| mm.get(kid));
+                    if new_plain != Some(old_plain) {
+                        slots.push((entry.clone(), kid.clone()));
+                    }
+                }
+            }
+            for (entry, m) in map.iter() {
+                for (kid, new_plain) in m {
+                    let old_plain = old_map.get(entry).and_then(|mm| mm.get(kid));
+                    if old_plain != Some(new_plain)
+                        && !slots.iter().any(|(e, k)| e == entry && k == kid)
+                    {
+                        slots.push((entry.clone(), kid.clone()));
+                    }
+                }
+            }
+            slots
+        };
+        if !changed_slots.is_empty() {
+            let mut pool_state = pool.lock().unwrap();
+            for (entry, kid) in changed_slots {
+                pool_state.invalidate_credential(&entry, &kid);
             }
         }
     }

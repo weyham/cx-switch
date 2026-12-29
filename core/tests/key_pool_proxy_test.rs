@@ -734,3 +734,142 @@ fn backup_also_quota_fails_no_second_switch_and_keeps_old_mapping() {
     assert!(p.key_has_active_cooldown("pool", "k1", now_ms()));
     handle.shutdown();
 }
+
+#[test]
+fn p1k_replacing_key_clears_old_cooldown_snapshot_and_preserves_other_slots() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const KEY_C: &str = "sk-key-c-cccccccccccc";
+    const KEY_K2: &str = "sk-k2-ffffffffffff";
+    let mock = start_mock(|req| match req.authorization.as_deref() {
+        Some(a) if a == format!("Bearer {KEY_A}") => {
+            MockReply::json(429, &quota_429_body("key A quota exhausted"))
+        }
+        Some(a) if a == format!("Bearer {KEY_B}") => MockReply::json(200, r#"{"servedBy":"B"}"#),
+        Some(a) if a == format!("Bearer {KEY_C}") => MockReply::json(200, r#"{"servedBy":"C"}"#),
+        _ => MockReply::json(401, r#"{"error":"unexpected key"}"#),
+    });
+    let cfg = build_cfg(mock.addr, vec![kmeta("default", 0)], Preset::Generic);
+    let mut initial = HashMap::new();
+    initial.insert("pool".to_string(), KEY_A.to_string());
+    let handle = server::start_with_secrets(cfg, None, initial).unwrap();
+    let pool = KeyPoolState::shared();
+    let mut pool_secrets = HashMap::new();
+    pool_secrets.insert(
+        ("pool".to_string(), "default".to_string()),
+        KEY_A.to_string(),
+    );
+    handle.configure_pool(pool.clone(), pool_secrets);
+
+    let body1 =
+        serde_json::json!({"model": "hcy-pool/m", "prompt_cache_key": "p1k-s1", "input": "ping"});
+    let (s1, _, b1) = http_post_proxy(handle.addr(), &body1, &[]);
+    assert_eq!(
+        s1,
+        429,
+        "expected upstream 429, got body={} reqs={:?}",
+        String::from_utf8_lossy(&b1),
+        mock.responses()
+    );
+    assert_eq!(mock.responses().len(), 1, "首次请求应到达上游");
+    assert!(pool
+        .lock()
+        .unwrap()
+        .key_has_active_cooldown("pool", "default", now_ms()));
+    let hits_before = mock.responses().len();
+    let body_blocked =
+        serde_json::json!({"model": "hcy-pool/m", "prompt_cache_key": "p1k-s2", "input": "ping"});
+    let (s_blocked, _, _) = http_post_proxy(handle.addr(), &body_blocked, &[]);
+    assert_eq!(s_blocked, 429, "旧 Key 冷却中同槽不可选");
+    assert_eq!(mock.responses().len(), hits_before, "冷却拦截不得打上游");
+
+    handle.set_entry_key_secret("pool", "default", Some(KEY_B.to_string()));
+    let body_b =
+        serde_json::json!({"model": "hcy-pool/m", "prompt_cache_key": "p1k-s3", "input": "ping"});
+    let (s_b, _, b_b) = http_post_proxy(handle.addr(), &body_b, &[]);
+    assert_eq!(
+        s_b,
+        200,
+        "换 Key 后旧冷却不得继续封锁同槽新 Key: {}",
+        String::from_utf8_lossy(&b_b)
+    );
+    assert!(String::from_utf8_lossy(&b_b).contains("\"servedBy\":\"B\""));
+    assert_eq!(
+        mock.responses()
+            .last()
+            .and_then(|r| r.authorization.as_deref()),
+        Some(format!("Bearer {KEY_B}").as_str())
+    );
+
+    let seed_exhausted = |p: &mut KeyPoolState, kid: &str| {
+        let row = halcyon_core::balance::QuotaRow {
+            label: "5h 额度".to_string(),
+            pct: Some(100),
+            reset: None,
+            reset_at_ms: Some(now_ms() + 3_600_000),
+            window_secs: Some(18_000),
+            detail: None,
+        };
+        p.put_snapshot(
+            "pool",
+            kid,
+            vec![row],
+            "ok".to_string(),
+            Some(now_ms()),
+            halcyon_core::balance::Provider::Glm,
+            now_ms(),
+        );
+    };
+    seed_exhausted(&mut pool.lock().unwrap(), "default");
+    handle.set_entry_key_secret("pool", "default", Some(KEY_B.to_string()));
+    assert!(
+        pool.lock().unwrap().snapshot("pool", "default").is_some(),
+        "同一凭据重复设置不应清空已知额度快照"
+    );
+    let body_b2 =
+        serde_json::json!({"model": "hcy-pool/m", "prompt_cache_key": "p1k-s4", "input": "ping"});
+    let (s_exh, _, _) = http_post_proxy(handle.addr(), &body_b2, &[]);
+    assert_eq!(s_exh, 429, "同凭据已知耗尽窗口仍应避开");
+
+    handle.set_entry_key_secret("pool", "default", Some(KEY_C.to_string()));
+    assert!(
+        pool.lock().unwrap().snapshot("pool", "default").is_none(),
+        "换 Key 后旧额度快照必须失效"
+    );
+    let body_c =
+        serde_json::json!({"model": "hcy-pool/m", "prompt_cache_key": "p1k-s5", "input": "ping"});
+    let (s_c, _, _) = http_post_proxy(handle.addr(), &body_c, &[]);
+    assert_eq!(s_c, 200, "换 Key 后旧耗尽窗口不得继续封锁新 Key");
+
+    {
+        let mut p = pool.lock().unwrap();
+        seed_exhausted(&mut p, "default");
+        p.record_quota_cooldown(
+            "pool",
+            "default",
+            halcyon_core::key_pool::WindowKind::FiveHour,
+            now_ms(),
+        );
+    }
+    handle.set_entry_key_secret("pool", "k2", Some(KEY_K2.to_string()));
+    seed_exhausted(&mut pool.lock().unwrap(), "k2");
+    let mut ps2 = HashMap::new();
+    ps2.insert(
+        ("pool".to_string(), "default".to_string()),
+        KEY_B.to_string(),
+    );
+    ps2.insert(("pool".to_string(), "k2".to_string()), KEY_K2.to_string());
+    handle.configure_pool(pool.clone(), ps2);
+    {
+        let p = pool.lock().unwrap();
+        assert!(p.snapshot("pool", "default").is_none());
+        assert!(!p.key_has_active_cooldown("pool", "default", now_ms()));
+        assert!(
+            p.snapshot("pool", "k2").is_some(),
+            "未变化的 k2 快照必须保留"
+        );
+    }
+
+    handle.set_entry_secret("pool", None);
+    assert!(pool.lock().unwrap().snapshot("pool", "default").is_none());
+    handle.shutdown();
+}

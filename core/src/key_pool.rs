@@ -51,6 +51,8 @@ pub struct KeyUsageSnapshot {
     pub status: String,
     pub fetched_at_ms: Option<i64>,
     pub seq: u64,
+    /// 内部查询上下文标签（仅进程内比较，不序列化、不进日志/IPC）。
+    pub query_tag: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -72,6 +74,7 @@ pub struct KeyPoolState {
     cooldowns: HashMap<(String, String, WindowKind), WindowCooldown>,
     mappings: HashMap<String, StickyMapping>,
     seq_counter: u64,
+    generations: HashMap<(String, String), u64>,
 }
 
 pub type SharedKeyPool = Arc<Mutex<KeyPoolState>>;
@@ -162,6 +165,16 @@ pub fn effective_windows(snap: &KeyUsageSnapshot, now_ms: i64) -> Vec<QuotaWindo
         .collect()
 }
 
+/// 生成查询上下文标签（URL + 解析规则 + 提供商哈希），用于区分同凭据不同查询；不含可展示敏感内容。
+pub fn query_descriptor_tag(query: &crate::balance::ResolvedQuery, provider: Provider) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(query.url.as_bytes());
+    h.update(format!("{:?}", query.spec).as_bytes());
+    h.update(format!("{provider:?}").as_bytes());
+    hex::encode(h.finalize())
+}
+
 impl Default for KeyPoolState {
     fn default() -> Self {
         Self::new()
@@ -175,11 +188,35 @@ impl KeyPoolState {
             cooldowns: HashMap::new(),
             mappings: HashMap::new(),
             seq_counter: 0,
+            generations: HashMap::new(),
         }
     }
 
     pub fn shared() -> SharedKeyPool {
         Arc::new(Mutex::new(Self::new()))
+    }
+
+    /// 凭据/槽位当前代次（初始 0；每次凭据实际变化递增，用于拒绝在途过期轮询写回）。
+    pub fn key_generation(&self, entry_key: &str, key_id: &str) -> u64 {
+        self.generations
+            .get(&(entry_key.to_string(), key_id.to_string()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// 凭据变更（替换/新增/清除）时按 `(entry, key)` 代次失效旧快照与冷却；
+    /// 不影响其它 Key 的快照/冷却，也不清空粘性映射与历史 Key 备注。
+    pub fn invalidate_credential(&mut self, entry_key: &str, key_id: &str) {
+        let gen = self
+            .generations
+            .entry((entry_key.to_string(), key_id.to_string()))
+            .or_insert(0);
+        *gen = gen.wrapping_add(1).max(1);
+        if let Some(m) = self.snapshots.get_mut(entry_key) {
+            m.remove(key_id);
+        }
+        self.cooldowns
+            .retain(|(e, k, _), _| !(e == entry_key && k == key_id));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -193,31 +230,72 @@ impl KeyPoolState {
         provider: Provider,
         observed_at_ms: i64,
     ) {
-        // 失败快照（无成功 fetched_at_ms）：只更新失败状态，保留上次成功的 rows/windows/fetched_at_ms/seq，
-        // 不推进冷却代次 seq（避免提前解除“冷却到下一有效快照”的无 reset 冷却）；成功空结果走下方正常替换。
+        let gen = self.key_generation(entry_key, key_id);
+        self.put_snapshot_if_generation(
+            entry_key,
+            key_id,
+            gen,
+            rows,
+            status,
+            fetched_at_ms,
+            provider,
+            observed_at_ms,
+            None,
+        );
+    }
+
+    /// 仅当槽位当前代次等于轮询发起时捕获的 `expected_generation` 时写入快照；
+    /// 过期在途写回直接丢弃并返回 `false`。
+    /// 暂时失败（`fetched_at_ms=None`）仅在同一查询上下文时保留上次成功窗口/rows/seq；
+    /// 查询目标变化后失败不沿用旧查询窗口。
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_snapshot_if_generation(
+        &mut self,
+        entry_key: &str,
+        key_id: &str,
+        expected_generation: u64,
+        rows: Vec<QuotaRow>,
+        status: String,
+        fetched_at_ms: Option<i64>,
+        provider: Provider,
+        observed_at_ms: i64,
+        query_tag: Option<&str>,
+    ) -> bool {
+        if self.key_generation(entry_key, key_id) != expected_generation {
+            return false;
+        }
+        // 失败快照（无成功 fetched_at_ms）：同一查询下只更新失败状态，保留上次成功的 rows/windows/fetched_at_ms/seq，
+        // 不推进冷却代次 seq；成功空结果走下方正常替换。
         if fetched_at_ms.is_none() {
             if let Some(prev) = self
                 .snapshots
                 .get_mut(entry_key)
                 .and_then(|m| m.get_mut(key_id))
             {
-                prev.status = status;
-            } else {
-                self.snapshots
-                    .entry(entry_key.to_string())
-                    .or_default()
-                    .insert(
-                        key_id.to_string(),
-                        KeyUsageSnapshot {
-                            rows: Vec::new(),
-                            windows: Vec::new(),
-                            status,
-                            fetched_at_ms: None,
-                            seq: 0,
-                        },
-                    );
+                let same_query = match (prev.query_tag.as_deref(), query_tag) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                };
+                if same_query {
+                    prev.status = status;
+                    return true;
+                }
             }
-            return;
+            self.snapshots
+                .entry(entry_key.to_string())
+                .or_default()
+                .insert(
+                    key_id.to_string(),
+                    KeyUsageSnapshot {
+                        rows: Vec::new(),
+                        windows: Vec::new(),
+                        status,
+                        fetched_at_ms: None,
+                        seq: 0,
+                        query_tag: query_tag.map(str::to_string),
+                    },
+                );
+            return true;
         }
         let windows = windows_from_rows(&rows, observed_at_ms, provider);
         self.seq_counter = self.seq_counter.wrapping_add(1).max(1);
@@ -233,8 +311,10 @@ impl KeyPoolState {
                     status,
                     fetched_at_ms,
                     seq,
+                    query_tag: query_tag.map(str::to_string),
                 },
             );
+        true
     }
 
     pub fn snapshot(&self, entry_key: &str, key_id: &str) -> Option<&KeyUsageSnapshot> {

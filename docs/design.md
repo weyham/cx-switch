@@ -800,10 +800,13 @@ apply 三个入口都是 async，不阻塞 UI 线程。
   - `get_entry_key_statuses({ entryKey })`：返回裸数组 `[{ keyId, configured, masked }]`（`default` 排首位，
     合并配置元数据与已存储密钥的 keyId）；旧 `get_entry_api_key_statuses` 返回结构保持不变。
 - **共享额度快照**：`balance_poll` 启动立即、之后每 5 分钟以及收到手动刷新信号时，轮询每个启用入口下**全部启用的 Key**
-  （停用 Key 不轮询；未配置 Key 记状态不发请求），把每个 Key 的 `QuotaRow`、结构化窗口、状态、时间与递增序号写入
+  （停用 Key 不轮询；未配置 Key 或关闭用量查询不发请求且不写失败快照），把每个 Key 的 `QuotaRow`、结构化窗口、状态、时间与递增序号写入
   进程内共享快照池。`get_balances` 在每个路由原有字段（含旧 `rows`）之外新增 `keys` 数组：
   `[{ keyId, label, enabled, priority, configured, masked, rows, status, fetchedAtMs, cooldownUntilMs, windows }]`。
   旧无 `keys` 单 Key 路由的顶层 `rows` / `status` 与原先完全一致；代理路由只读同一共享快照做选择，绝不自行发起额度请求。
+  凭据实际增改删（`ServerHandle::set_entry_key_secret` / `configure_pool` 收敛，重复设置同一凭据不失效）按 `(entry, keyId)`
+  代次失效该槽位旧快照与冷却（其它 Key 的快照/冷却、粘性映射与历史 Key 备注不受影响）；轮询发起前捕获代次并在写回时条件校验，
+  在途旧轮询结果在代次不符时丢弃。暂时失败仅在同一凭据同一查询上下文下保留已知窗口/rows/seq。
 - **结构化窗口状态**：只从结构化 `QuotaRow` 的 `pct`（已用百分比）、`window_secs` / 标签映射与 `reset_at_ms` 生成
   `{ kind:"5h"|"week"|"month"|"month-code", remainingRatio, resetAtMs, exhausted, fetchedAtMs }`，绝不反推格式化 `reset` 文本。
   `remainingRatio` 为 `(100 - pct)/100`（未知 `pct` 为 null，不当 0）；`pct >= 100` 或剩余比例为 0 记 `exhausted=true`。

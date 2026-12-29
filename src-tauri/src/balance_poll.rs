@@ -117,25 +117,52 @@ pub(crate) fn poll_route_snapshot(
     let keys_meta = halcyon_core::key_pool::effective_keys_for_route(route);
     let mut per_key: Vec<(halcyon_core::config::EntryKeyMeta, RouteBalance)> = Vec::new();
     for km in keys_meta.iter().filter(|km| km.enabled) {
+        // 发起轮询前捕获该槽位凭据代次：在途期间换 Key 后写回将被代次校验拒绝。
+        let gen_at_start = key_pool.lock().unwrap().key_generation(&route.name, &km.id);
         let secret = secrets
             .lock()
             .unwrap()
             .get_plaintext_for_key(&route.name, &km.id)
             .ok()
             .flatten();
+        let secret_configured = secret.as_deref().is_some_and(|s| !s.trim().is_empty());
+        // 未配置 API Key 或关闭用量查询：不发请求，也不写失败快照/覆盖已有快照状态。
+        if query.is_none() || !secret_configured {
+            let res = query_one_key_with_fetch(query.as_ref(), secret, fetch);
+            per_key.push((km.clone(), res));
+            continue;
+        }
+        let query_tag = query
+            .as_ref()
+            .map(|q| halcyon_core::key_pool::query_descriptor_tag(q, provider));
         let res = query_one_key_with_fetch(query.as_ref(), secret, fetch);
         let observed = res.fetched_at_ms.unwrap_or_else(now_ms);
-        key_pool.lock().unwrap().put_snapshot(
+        let wrote = key_pool.lock().unwrap().put_snapshot_if_generation(
             &route.name,
             &km.id,
+            gen_at_start,
             res.rows.clone(),
             res.status.clone(),
             res.fetched_at_ms,
             provider,
             observed,
+            query_tag.as_deref(),
         );
+        if !wrote {
+            // 在途期间凭据已变更：过期轮询结果不得写入池快照或旧 balance_rows。
+            per_key.push((
+                km.clone(),
+                RouteBalance {
+                    rows: Vec::new(),
+                    status: "凭据已更新，等待重新查询".to_string(),
+                    raw: None,
+                    fetched_at_ms: None,
+                },
+            ));
+            continue;
+        }
         let entry = if res.fetched_at_ms.is_none() {
-            // 失败时沿用上次成功缓存的额度数据（若有），但保留失败 status 供 UI 区分。
+            // 同一凭据同一查询失败时沿用上次成功缓存的额度数据（若有），但保留失败 status 供 UI 区分。
             let last = key_pool
                 .lock()
                 .unwrap()
@@ -421,6 +448,172 @@ mod tests {
             assert_eq!(s.status, "ok");
             assert!(s.seq > s1.seq);
             assert!(!s.windows.iter().any(|w| w.exhausted));
+        }
+    }
+    #[test]
+    fn p1k_unconfigured_or_disabled_query_writes_no_failure_snapshot() {
+        let tmp = TmpDir::new();
+        let store = halcyon_core::secrets::SecretsStore::empty(tmp.path().join("secrets.json"));
+        let secrets = Mutex::new(store);
+        let route = make_route(Vec::new());
+        let pool = halcyon_core::key_pool::KeyPoolState::shared();
+        let panic_fetch = |_: &str, _: &str| -> Result<serde_json::Value, String> {
+            panic!("未配置 Key 或关闭查询时不得发起额度 HTTP 请求")
+        };
+
+        let top = poll_route_snapshot(&route, &secrets, &pool, &panic_fetch);
+        assert!(top.status.contains("未配置 API Key"));
+        assert!(pool.lock().unwrap().snapshot("k1", "default").is_none());
+
+        pool.lock().unwrap().put_snapshot(
+            "k1",
+            "default",
+            vec![halcyon_core::balance::QuotaRow {
+                label: "5h 额度".to_string(),
+                pct: Some(20),
+                reset: None,
+                reset_at_ms: Some(4_000_000_000_000i64),
+                window_secs: Some(18_000),
+                detail: None,
+            }],
+            "ok".to_string(),
+            Some(1_000),
+            halcyon_core::balance::Provider::Glm,
+            1_000,
+        );
+        let _ = poll_route_snapshot(&route, &secrets, &pool, &panic_fetch);
+        assert_eq!(
+            pool.lock()
+                .unwrap()
+                .snapshot("k1", "default")
+                .unwrap()
+                .status,
+            "ok"
+        );
+
+        let mut store2 =
+            halcyon_core::secrets::SecretsStore::empty(tmp.path().join("secrets2.json"));
+        store2
+            .set_for_key("k1", "default", "sk-configured-1234")
+            .unwrap();
+        let secrets2 = Mutex::new(store2);
+        let mut route_off = route.clone();
+        route_off.balance = Some(BalanceCfg {
+            template: Some("none".to_string()),
+            ..Default::default()
+        });
+        let pool2 = halcyon_core::key_pool::KeyPoolState::shared();
+        let top_off = poll_route_snapshot(&route_off, &secrets2, &pool2, &panic_fetch);
+        assert!(top_off.status.contains("未配置用量查询"));
+        assert!(pool2.lock().unwrap().snapshot("k1", "default").is_none());
+    }
+
+    #[test]
+    fn p1k_inflight_credential_change_and_query_change_invalidate_old_snapshot() {
+        let tmp = TmpDir::new();
+        let mut store = halcyon_core::secrets::SecretsStore::empty(tmp.path().join("secrets.json"));
+        store
+            .set_for_key("k1", "default", "sk-old-cred-1111")
+            .unwrap();
+        let secrets = Mutex::new(store);
+        let route = make_route(Vec::new());
+        let pool = halcyon_core::key_pool::KeyPoolState::shared();
+        let good_ok = || {
+            Ok(serde_json::json!({
+                "data": { "limits": [
+                    { "unit": 3, "type": "TOKENS_LIMIT", "percentage": 20, "nextResetTime": 4_000_000_000_000i64 }
+                ] }
+            }))
+        };
+
+        {
+            let mut entries = std::collections::BTreeMap::new();
+            entries.insert(
+                "k1".to_string(),
+                UpstreamEntry {
+                    upstream: "https://open.bigmodel.cn/api/paas/v4".to_string(),
+                    preset: Some(Preset::Glm),
+                    models: vec![EntryModel {
+                        id: "glm-x".to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            );
+            let cfg = halcyon_core::config::ResolvedConfig::try_from(Config {
+                listen: "127.0.0.1:0".to_string(),
+                entries,
+                ..Default::default()
+            })
+            .unwrap();
+            let handle = halcyon_core::server::start_with_secrets(
+                cfg,
+                None,
+                std::collections::HashMap::new(),
+            )
+            .unwrap();
+            let mut ps = std::collections::HashMap::new();
+            ps.insert(
+                ("k1".to_string(), "default".to_string()),
+                "sk-old-cred-1111".to_string(),
+            );
+            handle.configure_pool(pool.clone(), ps);
+
+            let fetch_inflight = |_: &str, _: &str| -> Result<serde_json::Value, String> {
+                handle.set_entry_key_secret("k1", "default", Some("sk-new-cred-2222".to_string()));
+                good_ok()
+            };
+            let _ = poll_route_snapshot(&route, &secrets, &pool, &fetch_inflight);
+            assert!(
+                pool.lock().unwrap().snapshot("k1", "default").is_none(),
+                "在途旧轮询在凭据变更后返回时不得写入过期快照"
+            );
+            handle.shutdown();
+        }
+
+        let pool_q = halcyon_core::key_pool::KeyPoolState::shared();
+        let exhausted_fetch = |_: &str, _: &str| -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({
+                "data": { "limits": [
+                    { "unit": 3, "type": "TOKENS_LIMIT", "percentage": 100, "nextResetTime": 4_000_000_000_000i64 }
+                ] }
+            }))
+        };
+        poll_route_snapshot(&route, &secrets, &pool_q, &exhausted_fetch);
+        assert!(pool_q
+            .lock()
+            .unwrap()
+            .snapshot("k1", "default")
+            .unwrap()
+            .windows
+            .iter()
+            .any(|w| w.exhausted));
+
+        let fail_fetch = |_: &str, _: &str| -> Result<serde_json::Value, String> {
+            Err("simulated timeout".to_string())
+        };
+        poll_route_snapshot(&route, &secrets, &pool_q, &fail_fetch);
+        assert!(pool_q
+            .lock()
+            .unwrap()
+            .snapshot("k1", "default")
+            .unwrap()
+            .windows
+            .iter()
+            .any(|w| w.exhausted));
+
+        let mut route2 = route.clone();
+        route2.balance.as_mut().unwrap().url =
+            Some("https://open.bigmodel.cn/other/quota".to_string());
+        poll_route_snapshot(&route2, &secrets, &pool_q, &fail_fetch);
+        {
+            let p = pool_q.lock().unwrap();
+            let s = p.snapshot("k1", "default").unwrap();
+            assert!(
+                s.windows.iter().all(|w| !w.exhausted),
+                "不同查询目标的失败结果不得沿用旧查询的耗尽窗口: {:?}",
+                s.windows
+            );
         }
     }
 }
