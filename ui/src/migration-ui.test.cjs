@@ -12,6 +12,8 @@ const fiberSlots = new Map();
 let activeSlots = slots;
 const effects = [];
 const events = {};
+const eventHandlers = new Map();
+const fiberStateMeta = new WeakMap();
 const calls = [];
 let hookIndex = 0;
 let nodes = [];
@@ -47,6 +49,7 @@ const mocks = {
             const index = hookIndex++;
             if (!(index in cur)) cur[index] = typeof initial === 'function' ? initial() : initial;
             const setState = (value) => {
+                if (!getSlotMeta(cur).alive) return;
                 cur[index] = typeof value === 'function' ? value(cur[index]) : value;
             };
             return [cur[index], setState];
@@ -73,8 +76,13 @@ const mocks = {
         useEffect(fn, deps) {
             const cur = activeSlots;
             const index = hookIndex++;
-            if (!cur[index] || deps.some((value, i) => value !== cur[index][i])) effects.push(fn);
-            cur[index] = deps;
+            const meta = getSlotMeta(cur);
+            meta.effectIndices.add(index);
+            const nextDeps = deps ?? null;
+            const prev = cur[index];
+            const changed = !prev || !nextDeps || !prev.deps || prev.deps.length !== nextDeps.length ||
+                nextDeps.some((value, i) => value !== prev.deps[i]);
+            if (changed) effects.push(() => runEffectSlot(cur, index, fn, nextDeps));
         },
     },
     '@tauri-apps/api/core': { invoke: async (cmd, args) => {
@@ -167,8 +175,23 @@ const mocks = {
         } },
     '@tauri-apps/api/event': {
         listen: async (key, fn) => {
-            events[key] = fn;
-            return () => { delete events[key]; };
+            let set = eventHandlers.get(key);
+            if (!set) {
+                set = new Set();
+                eventHandlers.set(key, set);
+            }
+            set.add(fn);
+            const bucket = set;
+            if (!events[key]) {
+                events[key] = (arg) => { for (const h of [...bucket]) h(arg); };
+            }
+            return () => {
+                bucket.delete(fn);
+                if (bucket.size === 0 && eventHandlers.get(key) === bucket) {
+                    eventHandlers.delete(key);
+                    if (events[key]) delete events[key];
+                }
+            };
         },
     },
     'react/jsx-runtime': jsx,
@@ -176,6 +199,57 @@ const mocks = {
     './UsageDialog': {},
 };
 // 展开组件以触发 React 回调并检查渲染文本。模拟层不会打开原生窗口。
+function getSlotMeta(cur) {
+    let meta = fiberStateMeta.get(cur);
+    if (!meta) {
+        meta = { alive: true, effectIndices: new Set() };
+        fiberStateMeta.set(cur, meta);
+    }
+    return meta;
+}
+function cleanupFiberSlots(cur) {
+    const meta = getSlotMeta(cur);
+    if (!meta.alive) return;
+    meta.alive = false;
+    for (const idx of meta.effectIndices) {
+        const rec = cur[idx];
+        if (rec && typeof rec.cleanup === 'function') {
+            const clean = rec.cleanup;
+            rec.cleanup = undefined;
+            clean();
+        }
+    }
+}
+function runEffectSlot(cur, index, fn, nextDeps) {
+    const meta = getSlotMeta(cur);
+    if (!meta.alive) return;
+    const prev = cur[index];
+    if (prev && typeof prev.cleanup === 'function') {
+        const clean = prev.cleanup;
+        prev.cleanup = undefined;
+        clean();
+    }
+    if (!getSlotMeta(cur).alive) return;
+    cur[index] = { deps: nextDeps, cleanup: undefined };
+    const cleanup = fn();
+    if (getSlotMeta(cur).alive && cur[index]) {
+        cur[index].cleanup = typeof cleanup === 'function' ? cleanup : undefined;
+    }
+}
+function patchReactHooks(overrides) {
+    const prev = {};
+    for (const key of Object.keys(overrides)) {
+        prev[key] = mocks.react[key];
+        mocks.react[key] = overrides[key];
+    }
+    let restored = false;
+    return () => {
+        if (restored) return;
+        restored = true;
+        for (const key of Object.keys(prev)) mocks.react[key] = prev[key];
+    };
+}
+
 const moduleCache = new Map();
 function loadTsModule(filePath) {
     const resolved = path.resolve(filePath);
@@ -205,7 +279,10 @@ function loadTsModule(filePath) {
 const out = loadTsModule(path.join(__dirname, 'App.tsx'));
 let rootOverride = null;
 function resetAppHarness() {
+    for (const compSlots of [...fiberSlots.values()]) cleanupFiberSlots(compSlots);
+    cleanupFiberSlots(slots);
     for (const key of Object.keys(events)) delete events[key];
+    eventHandlers.clear();
     fiberSlots.clear();
     slots.length = 0;
     effects.length = 0;
@@ -234,9 +311,12 @@ function resetAppHarness() {
     calls.length = 0;
 }
 async function renderElement(factory) {
-    rootOverride = factory;
+    for (const compSlots of [...fiberSlots.values()]) cleanupFiberSlots(compSlots);
     fiberSlots.clear();
+    cleanupFiberSlots(slots);
+    slots.length = 0;
     effects.length = 0;
+    rootOverride = factory;
     render();
     await tick();
 }
@@ -244,14 +324,17 @@ function render() {
     activeSlots = slots;
     hookIndex = 0;
     nodes = [];
+    if (!rootOverride) {
+        getSlotMeta(slots).alive = true;
+    }
     const visitedFibers = new Set();
-    const traverse = (e, pathKey = 'root') => {
-        if (Array.isArray(e))
-            return react.Children.map(e, (child, i) => traverse(child, `${pathKey}.${i}`));
-        if (!react.isValidElement(e))
-            return e;
+    const traverse = (e, pathKey) => {
+        if (e == null || typeof e === 'boolean') return e;
+        if (Array.isArray(e)) return traverseChildren(e, pathKey);
+        if (!react.isValidElement(e)) return e;
         if (typeof e.type === 'function') {
-            const key = `${pathKey}:${e.type.name || 'anon'}:${e.key ?? ''}`;
+            const typeName = e.type.name || 'anon';
+            const key = `${pathKey}#${typeName}`;
             visitedFibers.add(key);
             const prevSlots = activeSlots;
             const prevIndex = hookIndex;
@@ -260,18 +343,40 @@ function render() {
                 compSlots = [];
                 fiberSlots.set(key, compSlots);
             }
+            getSlotMeta(compSlots).alive = true;
             activeSlots = compSlots;
             hookIndex = 0;
-            const rendered = e.type(e.props);
-            activeSlots = prevSlots;
-            hookIndex = prevIndex;
+            let rendered;
+            try {
+                rendered = e.type(e.props);
+            } finally {
+                activeSlots = prevSlots;
+                hookIndex = prevIndex;
+            }
             return traverse(rendered, key);
         }
         nodes.push(e);
-        return react.cloneElement(e, {}, traverse(e.props.children, pathKey));
+        return react.cloneElement(e, {}, traverseChildren(e.props.children, `${pathKey}/${String(e.type)}`));
     };
-    html = ssr(traverse(rootOverride ? rootOverride() : out.default()));
-    for (const cached of fiberSlots.keys()) if (!visitedFibers.has(cached)) fiberSlots.delete(cached);
+    const traverseChildren = (children, basePath) => {
+        const counts = new Map();
+        return react.Children.map(children, (child) => {
+            if (child == null || typeof child === 'boolean') return child;
+            const isFnOrHost = typeof child.type === 'function' || typeof child.type === 'string';
+            const identity = child.key != null ? 'k:' + child.key : (isFnOrHost ? child.type : String(child.type));
+            const n = counts.get(identity) ?? 0;
+            counts.set(identity, n + 1);
+            const tag = typeof child.type === 'string' ? child.type : (child.type && child.type.name) || 'frag';
+            return traverse(child, `${basePath}/${tag}${child.key != null ? '[' + child.key + ']' : ''}.${n}`);
+        });
+    };
+    html = ssr(traverse(rootOverride ? rootOverride() : out.default(), 'root'));
+    for (const [key, compSlots] of [...fiberSlots]) {
+        if (!visitedFibers.has(key)) {
+            cleanupFiberSlots(compSlots);
+            fiberSlots.delete(key);
+        }
+    }
     effects.splice(0).forEach(fn => fn());
 }
 function button(label) {
@@ -611,7 +716,6 @@ test('toEntryRows 与 toConfig 严格保留 entry_order 并去重容错', () => 
 
 test('更改提供商弹窗按提供商分组并显示用户命名（不含 hcy- 前缀）', () => {
     const modalPath = path.resolve(path.join(__dirname, 'components/ChangeProviderModal.tsx'));
-    const savedReact = mocks.react;
     const states = ['halcyon', {
         targetProvider: 'halcyon',
         defaultModel: 'hcy-k1/m1',
@@ -625,12 +729,11 @@ test('更改提供商弹窗按提供商分组并显示用户命名（不含 hcy-
         sourceNote: '',
     }, 'hcy-k1/m1', false, false, null];
     let idx = 0;
-    mocks.react = {
-        ...savedReact,
+    const restoreReact = patchReactHooks({
         useState: (init) => [idx < states.length ? states[idx++] : (typeof init === 'function' ? init() : init), () => {}],
         useRef: (init) => ({ current: init }),
         useEffect: () => {},
-    };
+    });
     moduleCache.delete(modalPath);
     try {
         const modal = loadTsModule(modalPath);
@@ -651,20 +754,20 @@ test('更改提供商弹窗按提供商分组并显示用户命名（不含 hcy-
         assert.doesNotMatch(rendered, /<option[^>]*>hcy-/);
         assert.match(rendered, /也支持在同一提供商下切换模型/);
     } finally {
-        mocks.react = savedReact;
+        restoreReact();
         moduleCache.delete(modalPath);
     }
 });
 
 test('修复与更改结果弹窗展示完整原因、默认筛选失败并支持切换与关闭', () => {
     const modalPath = path.resolve(path.join(__dirname, 'components/RepairResultModal.tsx'));
-    const savedReact = mocks.react;
+    let restoreReact = null;
     const renderModal = (summary, overrideFilter, handlers = {}) => {
         const captured = { buttons: [] };
         let usedFilter = null;
         let stateIdx = 0;
-        mocks.react = {
-            ...savedReact,
+        if (restoreReact) restoreReact();
+        restoreReact = patchReactHooks({
             useState: (init) => {
                 const val = typeof init === 'function' ? init() : init;
                 if (stateIdx === 0) {
@@ -677,7 +780,7 @@ test('修复与更改结果弹窗展示完整原因、默认筛选失败并支�
             },
             useRef: (init) => ({ current: init }),
             useEffect: () => {},
-        };
+        });
         moduleCache.delete(modalPath);
         const modal = loadTsModule(modalPath);
         const tree = modal.default({
@@ -755,19 +858,18 @@ test('修复与更改结果弹窗展示完整原因、默认筛选失败并支�
             assert.match(r2.html, new RegExp(reason));
         }
     } finally {
-        mocks.react = savedReact;
+        if (restoreReact) restoreReact();
+        restoreReact = null;
         moduleCache.delete(modalPath);
     }
 });
 
 test('独立设置弹窗展示 4 项左栏标签与更新红点', () => {
     const modalPath = path.resolve(path.join(__dirname, 'components/SettingsModal.tsx'));
-    const savedReact = mocks.react;
-    mocks.react = {
-        ...savedReact,
+    const restoreReact = patchReactHooks({
         useRef: (init) => ({ current: init }),
         useEffect: () => {},
-    };
+    });
     moduleCache.delete(modalPath);
     try {
         const modal = loadTsModule(modalPath);
@@ -809,7 +911,7 @@ test('独立设置弹窗展示 4 项左栏标签与更新红点', () => {
         assert.match(rendered, /nav-dot/);
         assert.match(rendered, /<h3>关于与更新<\/h3>/);
     } finally {
-        mocks.react = savedReact;
+        restoreReact();
         moduleCache.delete(modalPath);
     }
 });
@@ -2953,6 +3055,7 @@ test('S5 非 default 单 Key 与空 Key 池按池结构展示，用量页与浮�
         assert.doesNotMatch(popDefault, /pop-key-block/);
         assert.match(popDefault, /33%/);
     } finally {
+        resetAppHarness();
         if (prevWindow === undefined) delete globalThis.window;
         else globalThis.window = prevWindow;
     }
@@ -3336,4 +3439,111 @@ test('P1-1 图片补口集成：图片批次 done 后行 chip 与严重级别随
     await tick();
     assert.doesNotMatch(p11RowByTitle('图片瘦身任务'), /chip warn-chip">图片瘦身/, '新 inventory 剩余 0 时不再显示图片 chip');
     assert.doesNotMatch(p11RowByTitle('图片瘦身任务'), /tc-row-warning/);
+});
+
+test('P2-6 harness 自检：effect deps 变化先清理旧 effect、卸载时清理、reset 卸载清理且卸载后 setState 无效', async () => {
+    resetAppHarness();
+    const m = mocks.react;
+    const log = [];
+    let setter;
+    function Probe({ v }) {
+        const [val, setVal] = m.useState('init');
+        setter = setVal;
+        m.useEffect(() => {
+            log.push('run:' + v);
+            return () => log.push('clean:' + v);
+        }, [v]);
+        return react.createElement('span', null, val + '|' + v);
+    }
+    function Host({ show, v }) {
+        return react.createElement('div', null, show ? react.createElement(Probe, { v }) : react.createElement('i', null, 'empty'));
+    }
+    let hp = { show: true, v: 1 };
+    await renderElement(() => react.createElement(Host, hp));
+    assert.deepEqual(log, ['run:1']);
+
+    hp = { show: true, v: 2 };
+    render();
+    assert.deepEqual(log, ['run:1', 'clean:1', 'run:2'], 'deps 变化必须先执行上一次 cleanup');
+
+    hp = { show: false, v: 2 };
+    render();
+    assert.deepEqual(log, ['run:1', 'clean:1', 'run:2', 'clean:2'], '组件从树中移除时必须执行卸载 cleanup');
+    setter('late-after-unmount');
+    render();
+    assert.doesNotMatch(html, /late-after-unmount/, '卸载后 setState 不应污染已卸载 fiber');
+
+    hp = { show: true, v: 3 };
+    render();
+    log.length = 0;
+    resetAppHarness();
+    assert.deepEqual(log, ['clean:3'], 'resetAppHarness 清空树前必须执行在挂载 effect 的清理');
+});
+
+test('P2-6 harness 自检：fiber 身份不跨宿主类型碰撞且前置条件兄弟插拔不丢无 key 兄弟状态', async () => {
+    resetAppHarness();
+    const m = mocks.react;
+    let cellSetter;
+    function Cell({ init }) {
+        const [val, setVal] = m.useState(init);
+        cellSetter = setVal;
+        return react.createElement('b', null, val);
+    }
+    function Hint() {
+        return react.createElement('u', null, 'hint');
+    }
+    function Host({ mode, showHint }) {
+        if (mode === 'div') return react.createElement('div', null, react.createElement(Cell, { init: 'A' }));
+        if (mode === 'span') return react.createElement('span', null, react.createElement(Cell, { init: 'B' }));
+        return react.createElement('div', null, showHint ? [react.createElement(Hint, { key: 'h' })] : [], react.createElement(Cell, { init: 'C' }));
+    }
+
+    let hp = { mode: 'div' };
+    await renderElement(() => react.createElement(Host, hp));
+    cellSetter('edited-A');
+    render();
+    assert.match(html, /edited-A/);
+
+    hp = { mode: 'span' };
+    render();
+    assert.match(html, /<span><b>B<\/b><\/span>/, '宿主容器类型从 div 变 span 时子组件应重新挂载为初始 B，不串用 div 下状态');
+    assert.doesNotMatch(html, /edited-A/);
+
+    hp = { mode: 'third', showHint: false };
+    await renderElement(() => react.createElement(Host, hp));
+    cellSetter('keep-me');
+    render();
+    hp = { mode: 'third', showHint: true };
+    render();
+    assert.match(html, /keep-me/, '不同组件类型的前置条件兄弟插拔不应导致无 key 组件丢状态');
+});
+
+test('P2-6 harness 自检：mocks.react 原地覆盖恢复保持引用不变且缓存子模块同步生效', async () => {
+    assert.equal(typeof patchReactHooks, 'function', 'harness 应提供原地覆盖/恢复 hooks 的 patchReactHooks');
+    resetAppHarness();
+    const beforeRef = mocks.react;
+    const origUseState = mocks.react.useState;
+    // 触发一个子模块提前进缓存（模拟已缓存组件闭包持有 react 引用）
+    const editorPath = path.join(__dirname, 'components/ReasoningLevelsEditor.tsx');
+    loadTsModule(editorPath);
+    const editorMod = loadTsModule(editorPath);
+
+    let restore;
+    try {
+        let calls = 0;
+        restore = patchReactHooks({
+            useState: (init) => { calls += 1; return [typeof init === 'function' ? init() : init, () => {}]; },
+        });
+        assert.equal(mocks.react, beforeRef, '覆盖期间 mocks.react 对象引用必须保持不变');
+        assert.equal(mocks.react.useState('x')[0], 'x');
+        // 已缓存模块在渲染时读取同一 react 引用，应同步看到覆盖后的 useState
+        const rendered = editorMod.default({ levels: ['low'], defaultLevel: 'low', onChange: () => {} });
+        assert.ok(rendered);
+        assert.ok(calls > 0, '已缓存子模块应使用同一 mocks.react 上的新 useState');
+    } finally {
+        if (restore) restore();
+    }
+    assert.equal(mocks.react, beforeRef, '恢复后引用仍不变');
+    assert.equal(mocks.react.useState, origUseState, '恢复后原 useState 精确还原');
+    resetAppHarness();
 });
