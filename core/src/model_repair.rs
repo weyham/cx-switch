@@ -238,29 +238,38 @@ impl ThreadBinding {
     }
 
     fn preferred_path(&self, sessions_root: &Path) -> Option<PathBuf> {
-        let path = self.rollout_path.as_ref()?;
-        let base = if path.is_absolute() {
-            path.clone()
-        } else if path.starts_with("sessions") {
-            sessions_root.parent()?.join(path)
-        } else {
-            sessions_root.join(path)
-        };
-        if base.is_file() {
-            return Some(base);
-        }
-        if base.extension().is_some_and(|e| e == "jsonl") {
-            if let Some(name) = base.file_name() {
-                let mut zst_name = name.to_os_string();
-                zst_name.push(".zst");
-                let zst = base.with_file_name(zst_name);
-                if zst.is_file() {
-                    return Some(zst);
-                }
+        preferred_rollout_path(self.rollout_path.as_deref(), sessions_root)
+    }
+}
+
+/// DB `rollout_path` 统一解析：绝对路径原样；`sessions/...` 相对 `codex_home`；其余相对 `sessions`。
+/// 精确 `.jsonl` 文件存在优先，缺失时回退同名 `.jsonl.zst`；两者都不存在返回解析后的 base 供匹配回退。
+pub(crate) fn preferred_rollout_path(
+    rollout_path: Option<&Path>,
+    sessions_root: &Path,
+) -> Option<PathBuf> {
+    let path = rollout_path?;
+    let base = if path.is_absolute() {
+        path.to_path_buf()
+    } else if path.starts_with("sessions") {
+        sessions_root.parent()?.join(path)
+    } else {
+        sessions_root.join(path)
+    };
+    if base.is_file() {
+        return Some(base);
+    }
+    if base.extension().is_some_and(|e| e == "jsonl") {
+        if let Some(name) = base.file_name() {
+            let mut zst_name = name.to_os_string();
+            zst_name.push(".zst");
+            let zst = base.with_file_name(zst_name);
+            if zst.is_file() {
+                return Some(zst);
             }
         }
-        Some(base)
     }
+    Some(base)
 }
 
 /// 统一扫描使用的展示索引：thread id → 任务名 / 项目名。

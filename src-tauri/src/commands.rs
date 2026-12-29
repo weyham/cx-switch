@@ -117,6 +117,62 @@ pub async fn check_update(app: AppHandle) -> Value {
     }
 }
 
+#[cfg(test)]
+mod e_active_shard_recent_key_tests {
+    #[test]
+    fn recent_key_label_follows_unified_active_shard_entry() {
+        let dir = std::env::temp_dir().join(format!("cxs-e-active-{}", uuid::Uuid::new_v4()));
+        let home = dir.join("codex");
+        let sessions = home.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            "model_provider = \"openai\"\nmodel = \"gpt-5\"\n\n[model_providers.halcyon]\nname = \"Halcyon\"\nbase_url = \"http://127.0.0.1:8788/v1\"\n",
+        )
+        .unwrap();
+        let tid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let sa = sessions.join(format!("rollout-2026-01-01T00-00-00-{tid}.jsonl"));
+        let sb = sessions.join(format!("rollout-2026-01-02T00-00-00-{tid}_b.jsonl"));
+        for (p, m, pad) in [(&sa, "hcy-kimi/old-m", 100), (&sb, "hcy-glm/new-m", 0)] {
+            let mut body = format!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{tid}\",\"model_provider\":\"halcyon\"}}}}\n{{\"type\":\"event_msg\",\"timestamp\":\"2026-01-01T00:00:01Z\",\"payload\":{{\"type\":\"thread_settings_applied\",\"thread_id\":\"{tid}\",\"thread_settings\":{{\"model\":\"{m}\",\"model_provider_id\":\"halcyon\"}}}}}}\n"
+            );
+            for _ in 0..pad {
+                body.push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"noop\"}}\n");
+            }
+            std::fs::write(p, body).unwrap();
+        }
+        let now = std::time::SystemTime::now();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&sa)
+            .unwrap()
+            .set_modified(now - std::time::Duration::from_secs(300))
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&sb)
+            .unwrap()
+            .set_modified(now - std::time::Duration::from_secs(60))
+            .unwrap();
+        let info = halcyon_core::rewrite::ModelInfo::load_with_routes(&home, &[]).unwrap();
+        let mut tasks = halcyon_core::task_center::list_tasks(
+            &home,
+            Some(&info),
+            &halcyon_core::task_center::TaskFilter::default(),
+        );
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].model.as_deref(), Some("hcy-glm/new-m"));
+        let store =
+            halcyon_core::recent_key_usage::RecentKeyUsageStore::for_data_dir(&dir.join("data"));
+        store.record(tid, "kimi", "旧 Kimi 标签", 100);
+        store.record(tid, "glm", "当前 GLM 标签", 200);
+        crate::commands::fill_recent_key_labels(&mut tasks, &store);
+        assert_eq!(tasks[0].recent_key_label.as_deref(), Some("当前 GLM 标签"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[tauri::command]
 pub async fn update_download(app: AppHandle) -> Result<Value, String> {
     // 安装版：Velopack download。portable 走自研 staging。

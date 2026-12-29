@@ -75,6 +75,7 @@ pub(super) struct ScannedShard {
     pub(super) name: String,
     pub(super) format: String,
     pub(super) bytes: u64,
+    pub(super) modified: Option<std::time::SystemTime>,
     pub(super) in_archived_dir: bool,
     pub(super) ref_id: Option<String>,
     pub(super) owner_id: Option<String>,
@@ -341,6 +342,7 @@ pub(super) fn scan_shard_metadata_inner(
         name,
         format,
         bytes,
+        modified: meta.modified().ok(),
         in_archived_dir,
         ref_id,
         owner_id,
@@ -434,36 +436,6 @@ pub(super) fn path_matches(candidate: &Path, shard_path: &Path) -> bool {
     }
     if let (Ok(a), Ok(b)) = (candidate.canonicalize(), shard_path.canonicalize()) {
         return a == b;
-    }
-    false
-}
-
-pub(super) fn shard_matches_rollout_path(
-    sessions_root: &Path,
-    raw: &str,
-    shard_path: &Path,
-) -> bool {
-    let p = Path::new(raw);
-    let candidate = if p.is_absolute() {
-        p.to_path_buf()
-    } else if p.starts_with("sessions") {
-        sessions_root
-            .parent()
-            .map(|h| h.join(p))
-            .unwrap_or_else(|| sessions_root.join(p))
-    } else {
-        sessions_root.join(p)
-    };
-    if path_matches(&candidate, shard_path) {
-        return true;
-    }
-    // 兼容 `.jsonl` 索引指向已压缩为 `.jsonl.zst` 的活动分片。
-    if candidate.extension().is_some_and(|ext| ext == "jsonl") {
-        if let Some(name) = candidate.file_name() {
-            let mut zst_name = name.to_os_string();
-            zst_name.push(".zst");
-            return path_matches(&candidate.with_file_name(zst_name), shard_path);
-        }
     }
     false
 }
@@ -788,15 +760,24 @@ pub(super) fn build_one_task(
         raw_oversized.saturating_sub(crate::config::DEFAULT_IMAGE_SLIM_KEEP_RECENT);
 
     let rollout_path = db_row.as_ref().and_then(|r| r.rollout_path.clone());
-    let active_shard = rollout_path
+    let preferred = crate::model_repair::preferred_rollout_path(
+        rollout_path.as_deref().map(Path::new),
+        sessions_root,
+    );
+    let active_shard = preferred
         .as_deref()
-        .and_then(|rp| {
+        .and_then(|p| {
             owned_shards
                 .iter()
-                .find(|s| shard_matches_rollout_path(sessions_root, rp, &s.path))
+                .find(|s| path_matches(p, &s.path))
                 .copied()
         })
-        .or_else(|| owned_shards.iter().max_by_key(|s| s.bytes).copied());
+        .or_else(|| {
+            owned_shards
+                .iter()
+                .max_by(|a, b| (a.modified, &a.path).cmp(&(b.modified, &b.path)))
+                .copied()
+        });
     let has_complex_checkpoint = resolve_latest_checkpoint_complex(
         active_shard,
         &thread_id,

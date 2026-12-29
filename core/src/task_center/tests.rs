@@ -3,7 +3,7 @@
 use super::export::{export_tasks_report_csv, export_tasks_report_json};
 use super::index::{
     reset_test_shard_meta_scans, resolve_latest_checkpoint_complex, scan_shard_metadata,
-    shard_matches_rollout_path, test_shard_meta_scans,
+    test_shard_meta_scans,
 };
 use super::query::{
     collect_thread_shard_paths, index_shard_paths_by_owner, list_tasks, matches_filter,
@@ -682,6 +682,150 @@ fn task_filter_status_matches_healthy_needs_repair_and_complex() {
 }
 
 #[test]
+fn p1e_active_shard_selection_consistent_across_list_detail_and_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let sessions = home.join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        "model_provider = \"openai\"\nmodel = \"gpt-5\"\n\n[model_providers.halcyon]\nname = \"Halcyon\"\nbase_url = \"http://127.0.0.1:8788/v1\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("models_cache.json"),
+        r#"{"models":[{"slug":"gpt-5"}]}"#,
+    )
+    .unwrap();
+    let tid = "11111111-2222-4333-8444-555555555555";
+    let shard_a = sessions.join(format!("rollout-2026-01-01T00-00-00-{tid}.jsonl"));
+    let shard_b = sessions.join(format!("rollout-2026-01-02T00-00-00-{tid}_b.jsonl"));
+
+    let write_shard = |path: &Path, model: &str, pad_lines: usize| {
+        let mut body = String::new();
+        body.push_str(
+            &serde_json::json!({"type":"session_meta","payload":{"id":tid,"model_provider":"halcyon","cwd":home}})
+                .to_string(),
+        );
+        body.push('\n');
+        body.push_str(
+            &serde_json::json!({
+                "timestamp":"2026-01-01T00:00:01Z",
+                "type":"event_msg",
+                "payload":{"type":"thread_settings_applied","thread_id":tid,"thread_settings":{"model":model,"model_provider_id":"halcyon"}}
+            })
+            .to_string(),
+        );
+        body.push('\n');
+        for _ in 0..pad_lines {
+            body.push_str(r#"{"type":"event_msg","payload":{"type":"noop","pad":"xxxxxxxxxxxxxxxxxxxxxxxx"}}"#);
+            body.push('\n');
+        }
+        std::fs::write(path, body).unwrap();
+    };
+    let set_mtime = |path: &Path, secs_offset: i64| {
+        let d = std::time::Duration::from_secs(secs_offset.unsigned_abs());
+        let now = std::time::SystemTime::now();
+        let target = if secs_offset >= 0 { now + d } else { now - d };
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(target)
+            .unwrap();
+    };
+    // A：字节更大但更旧；B：字节更小但 mtime 更新。
+    write_shard(&shard_a, "hcy-kimi/old-m", 120);
+    write_shard(&shard_b, "hcy-glm/new-m", 0);
+    set_mtime(&shard_a, -300);
+    set_mtime(&shard_b, -60);
+    assert!(
+        std::fs::metadata(&shard_a).unwrap().len() > std::fs::metadata(&shard_b).unwrap().len() * 3
+    );
+
+    let conn = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+    conn.execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, model_provider TEXT, model TEXT, rollout_path TEXT);")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO threads (id, model_provider, model, rollout_path) VALUES (?1, 'halcyon', 'hcy-kimi/old-m', 'sessions/missing-rollout.jsonl')",
+        [tid],
+    )
+    .unwrap();
+    drop(conn);
+
+    let info = ModelInfo::load_with_routes(home, &[]).unwrap();
+    let assert_all_interfaces = |expected_model: &str, case_label: &str| {
+        let list = list_tasks(
+            home,
+            Some(&info),
+            &crate::task_center::TaskFilter::default(),
+        );
+        let s = list.iter().find(|t| t.thread_id == tid).unwrap();
+        assert_eq!(
+            s.model.as_deref(),
+            Some(expected_model),
+            "list_tasks 当前 model 不符（{case_label}）: {s:?}"
+        );
+        assert_eq!(s.model_provider.as_deref(), Some("halcyon"));
+        let detail = crate::task_center::get_task_detail(home, Some(&info), tid).unwrap();
+        assert_eq!(
+            detail.summary.model.as_deref(),
+            Some(expected_model),
+            "get_task_detail 当前 model 不符（{case_label}）"
+        );
+        let scanned = crate::model_repair::scan_model_provider_tasks(&sessions, &info, None, false);
+        let st = scanned.iter().find(|t| t.thread_id == tid).unwrap();
+        assert_eq!(
+            st.model_mismatch.as_deref(),
+            Some(expected_model),
+            "scan_model_provider_tasks 当前 model 不符（{case_label}）: {st:?}"
+        );
+        let unified = crate::unified_scan::scan_all_with_options(home, &sessions, &info, false);
+        let ut = unified.iter().find(|t| t.thread_id == tid).unwrap();
+        assert_eq!(
+            ut.model_mismatch.as_deref(),
+            Some(expected_model),
+            "scan_all_with_options 当前 model 不符（{case_label}）"
+        );
+    };
+
+    // 1) DB rollout_path 不命中 → 回退 (mtime, path)，list/detail/scan 均选更新的 new-m 而非字节大的 old-m。
+    assert_all_interfaces("hcy-glm/new-m", "mtime 回退");
+
+    // 2) DB rollout_path 明确指向 A → DB 路径优先，list/detail/scan 均选 A 的 old-m。
+    let conn = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+    conn.execute(
+        "UPDATE threads SET rollout_path = ?1 WHERE id = ?2",
+        rusqlite::params![
+            format!("sessions/rollout-2026-01-01T00-00-00-{tid}.jsonl"),
+            tid
+        ],
+    )
+    .unwrap();
+    drop(conn);
+    assert_all_interfaces("hcy-kimi/old-m", "DB rollout_path 优先");
+
+    // 3) A 的 `.jsonl` 被压缩为 `.jsonl.zst` 且另留陈旧 `.jsonl.zst` 竞争：DB 指 .jsonl 且磁盘同时有 .jsonl 时必须选精确 .jsonl。
+    let zst_a = shard_a.with_file_name(format!("rollout-2026-01-01T00-00-00-{tid}.jsonl.zst"));
+    // 先写一个内容与 .jsonl 不同（stale-zst-m）的 zst 同名压缩文件，测试精确 .jsonl 优先于 .zst
+    let raw_a = std::fs::read_to_string(&shard_a).unwrap();
+    let raw_stale_zst = raw_a.replace("hcy-kimi/old-m", "hcy-kimi/stale-zst-m");
+    std::fs::write(
+        &zst_a,
+        zstd::stream::encode_all(raw_stale_zst.as_bytes(), 3).unwrap(),
+    )
+    .unwrap();
+    assert_all_interfaces(
+        "hcy-kimi/old-m",
+        "同时存在精确 .jsonl 与同名 .zst 时精确 .jsonl 优先",
+    );
+
+    // 移除精确 .jsonl（临时合成夹具自身文件），仅留 .jsonl.zst → .jsonl→.jsonl.zst 回退命中 A。
+    std::fs::remove_file(&shard_a).unwrap();
+    assert_all_interfaces("hcy-kimi/stale-zst-m", ".jsonl 缺失时回退 .jsonl.zst");
+}
+
+#[test]
 fn shard_matches_zst_owner_isolation_and_schema_version_gate() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
@@ -702,11 +846,15 @@ fn shard_matches_zst_owner_isolation_and_schema_version_gate() {
         zstd::stream::encode_all(parent_a_text.as_bytes(), 3).unwrap(),
     )
     .unwrap();
-    assert!(shard_matches_rollout_path(
-        &sessions,
-        &format!("sessions/rollout-2026-01-01T00-00-00-{id_a}_c1.jsonl"),
-        &zst_a
-    ));
+    let raw_index = format!("sessions/rollout-2026-01-01T00-00-00-{id_a}_c1.jsonl");
+    assert_eq!(
+        crate::model_repair::preferred_rollout_path(
+            Some(std::path::Path::new(&raw_index)),
+            &sessions
+        )
+        .as_deref(),
+        Some(zst_a.as_path())
+    );
 
     // 2) 不同线程使用相同后缀 `_c1` 时按 owner 隔离，互不碰撞；且 `.zst` 子分片不计可修复血缘断链
     let child_a = sessions.join(format!("rollout-2026-01-01T00-01-00-{id_a}_child.jsonl"));
