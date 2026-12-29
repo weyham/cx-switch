@@ -28,6 +28,7 @@ let unifiedScanMock = null;
 let appInfoMock = null;
 let taskDetailMock = null;
 let balancesMock = null;
+let deleteKeyMock = null;
 let validationMock = null;
 let imageListMock = null;
 let imageSlimSubmitMock = null;
@@ -157,6 +158,7 @@ const mocks = {
                     secretPoolStore[args.entryKey + '::' + args.keyId] = '***' + args.apiKey.slice(-4);
                     return { ok: true };
                 case 'delete_entry_api_key':
+                    if (deleteKeyMock) return deleteKeyMock(args);
                     if (deleteKeyFailIds.has(args.keyId)) throw '删除密钥被拒';
                     delete secretPoolStore[args.entryKey + '::' + args.keyId];
                     return { ok: true };
@@ -223,6 +225,7 @@ function resetAppHarness() {
     appInfoMock = null;
     taskDetailMock = null;
     balancesMock = null;
+    deleteKeyMock = null;
     validationMock = null;
     imageListMock = null;
     imageSlimSubmitMock = null;
@@ -2953,4 +2956,104 @@ test('S5 非 default 单 Key 与空 Key 池按池结构展示，用量页与浮�
         if (prevWindow === undefined) delete globalThis.window;
         else globalThis.window = prevWindow;
     }
+});
+test('S4 新入口首存立即刷新池状态并通知父级刷新，不吞密钥草稿且保存档复用 S5 纯函数', async () => {
+    resetAppHarness();
+    secretPoolStore = { 's4-pool::key-2': '***7777' };
+    const initial = {
+        ...blankPoolRow('s4-pool', true),
+        keys: [
+            { id: 'default', label: '默认 Key', enabled: true, priority: 0 },
+            { id: 'key-2', label: '备用二号', enabled: true, priority: 1 },
+        ],
+        models: [{ id: 'm-low', context_window: null, supported_reasoning_levels: null, default_reasoning_level: 'low' }],
+    };
+    let savedRow = null;
+    let refreshKeysCount = 0;
+    await mountEntryEditor(initial, async (row) => { savedRow = row; return null; }, {
+        onRefreshKeys: () => { refreshKeysCount += 1; },
+    });
+
+    byAria('密钥输入 default', 'input').onChange({ target: { value: 'sk-draft-8888' } });
+    render();
+    assert.equal(byAria('密钥输入 default', 'input').value, 'sk-draft-8888');
+    const statusCallsBefore = callArgs('get_entry_key_statuses').length;
+    assert.equal(statusCallsBefore, 0);
+
+    await buttonExact('保存').onClick();
+    await tick();
+    await tick();
+
+    assert.ok(savedRow);
+    assert.equal(savedRow.models[0].default_reasoning_level, 'low', 'handleSubmit 应复用 normalizeModelReasoning 保留显式 low');
+    assert.equal(savedRow.models[0].supported_reasoning_levels, null);
+    assert.ok(callArgs('get_entry_key_statuses').some(c => c.entryKey === 's4-pool'), '首存后必须查询池状态');
+    assert.ok(refreshKeysCount >= 1, '首存后必须调用 onRefreshKeys');
+    assert.equal(byAria('密钥输入 default', 'input').value, 'sk-draft-8888', '未提交密钥草稿不应被首存清空');
+    const key2Row = nodes.find(e => e.props && e.props['data-key-id'] === 'key-2');
+    assert.ok(key2Row);
+    assert.match(ssr(key2Row), /\*\*\*7777/, '首存后池状态应从后端刷新到非 default Key');
+});
+
+test('S4 删除密钥 await 返回后基于最新 draft 过滤，不覆盖并发备注修改', async () => {
+    resetAppHarness();
+    secretPoolStore = { 's4-race::default': '***1111', 's4-race::key-2': '***2222', 's4-race::key-3': '***3333' };
+    const initial = {
+        ...blankPoolRow('s4-race', false),
+        keys: [
+            { id: 'default', label: '原默认备注', enabled: true, priority: 0 },
+            { id: 'key-2', label: '待删二号', enabled: true, priority: 1 },
+            { id: 'key-3', label: '保留三号', enabled: true, priority: 2 },
+        ],
+    };
+    let releaseDelete;
+    const gate = new Promise(r => { releaseDelete = r; });
+    deleteKeyMock = async ({ entryKey, keyId }) => {
+        await gate;
+        delete secretPoolStore[entryKey + '::' + keyId];
+        return { ok: true };
+    };
+    await mountEntryEditor(initial, async () => null);
+
+    byAria('删除 Key key-2', 'button').onClick();
+    await tick();
+    byAria('备注名 default', 'input').onChange({ target: { value: '并发新备注' } });
+    render();
+    assert.equal(byAria('备注名 default', 'input').value, '并发新备注');
+
+    releaseDelete();
+    await tick();
+    await tick();
+
+    assert.equal(nodes.find(e => e.props && e.props['data-key-id'] === 'key-2'), undefined, '目标 Key 行应删除');
+    assert.equal(byAria('备注名 default', 'input').value, '并发新备注', '并发备注编辑不得被旧 poolList 覆盖');
+    assert.ok(nodes.find(e => e.props && e.props['data-key-id'] === 'key-3'));
+    assert.equal(byAria('备注名 key-3', 'input').value, '保留三号');
+});
+
+test('S4 允许显式空 Key 池保存，最后一行可删除且不阻断保存', async () => {
+    resetAppHarness();
+    secretPoolStore = { 's4-empty::default': '***1111' };
+    const initial = {
+        ...blankPoolRow('s4-empty', false),
+        keys: [{ id: 'default', label: '默认 Key', enabled: true, priority: 0 }],
+    };
+    const saved = [];
+    let closed = 0;
+    await mountEntryEditor(initial, async (row) => { saved.push(row); return null; }, {
+        onClose: () => { closed += 1; },
+    });
+
+    const delBtn = byAria('删除 Key default', 'button');
+    assert.equal(delBtn.disabled, false);
+    await delBtn.onClick();
+    await tick();
+    await tick();
+    assert.equal(nodes.find(e => e.props && e.props['data-key-id'] === 'default'), undefined);
+
+    await buttonExact('保存').onClick();
+    await tick();
+    assert.equal(saved.length, 1);
+    assert.deepEqual(saved[0].keys, []);
+    assert.equal(closed, 1);
 });

@@ -18,7 +18,7 @@ import {
 } from "../types";
 import FetchedModelPickerModal from "./FetchedModelPickerModal";
 import ReasoningLevelsEditor from "./ReasoningLevelsEditor";
-import { canonicalReasoningLevels, fallbackReasoningLevel, normalizeModelReasoningLevels, REASONING_LEVELS, unknownReasoningLevels } from "../reasoning";
+import { normalizeModelReasoning, REASONING_LEVELS, unknownReasoningLevels } from "../reasoning";
 
 const PRESET_OPTIONS: Array<{ value: Preset | ""; label: string }> = [
   { value: "", label: "自动识别" },
@@ -53,6 +53,7 @@ export default function EntryEditorModal({
   const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
   const [poolStatuses, setPoolStatuses] = useState<Record<string, { configured: boolean; masked: string | null }>>({});
   const usedKeyIdsRef = useRef<Set<string>>(new Set(effectiveEntryKeys(initial.keys).map((k) => k.id)));
+  const poolStatusSeqRef = useRef(0);
   const [keyBusy, setKeyBusy] = useState(false);
   const [keyMsg, setKeyMsg] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [saving, setSaving] = useState(false);
@@ -94,15 +95,18 @@ export default function EntryEditorModal({
 
   const poolList = effectiveEntryKeys(draft.keys);
 
-  const refreshPoolStatuses = async (entryKey = keyTrimmed) => {
-    if (!entryKey || draft.isNew) return;
+  const refreshPoolStatuses = async (entryKey: string) => {
+    const trimmed = entryKey.trim();
+    if (!trimmed) return;
+    const seq = ++poolStatusSeqRef.current;
     try {
-      const raw = await invoke<PoolKeyStatus[] | { statuses: PoolKeyStatus[] }>("get_entry_key_statuses", { entryKey });
+      const raw = await invoke<PoolKeyStatus[] | { statuses: PoolKeyStatus[] }>("get_entry_key_statuses", { entryKey: trimmed });
       const list = Array.isArray(raw) ? raw : (raw.statuses ?? []);
       const map: Record<string, { configured: boolean; masked: string | null }> = {};
       for (const item of list) {
         map[item.keyId] = { configured: Boolean(item.configured), masked: item.masked ?? null };
       }
+      if (seq !== poolStatusSeqRef.current) return;
       setPoolStatuses(map);
     } catch {
       /* 后端命令尚未合入时保留默认 Key 旧状态展示 */
@@ -165,7 +169,7 @@ export default function EntryEditorModal({
         delete next[item.id];
         return next;
       });
-      await refreshPoolStatuses();
+      await refreshPoolStatuses(keyTrimmed);
       onRefreshKeys();
       setKeyMsg({ kind: "ok", text: `已受控保存「${item.label}」的 API Key（不回显明文）` });
     } catch (e) {
@@ -176,7 +180,8 @@ export default function EntryEditorModal({
   };
 
   const removePoolKey = async (item: EntryKeyMeta) => {
-    if (draft.isNew || !keyTrimmed) {
+    const entryKey = draft.key.trim();
+    if (draft.isNew || !entryKey) {
       patch({ keys: poolList.filter((k) => k.id !== item.id).map((k) => ({ ...k })) });
       setKeyMsg({ kind: "ok", text: "已移除未保存的本地 Key 行（未调用密钥接口）" });
       return;
@@ -185,14 +190,19 @@ export default function EntryEditorModal({
     setKeyBusy(true);
     setKeyMsg(null);
     try {
-      await invoke("delete_entry_api_key", { entryKey: keyTrimmed, keyId: item.id });
-      patch({ keys: poolList.filter((k) => k.id !== item.id).map((k) => ({ ...k })) });
+      await invoke("delete_entry_api_key", { entryKey, keyId: item.id });
+      setDraft((d) => ({
+        ...d,
+        keys: effectiveEntryKeys(d.keys)
+          .filter((k) => k.id !== item.id)
+          .map((k) => ({ ...k })),
+      }));
       setKeyDrafts((prev) => {
         const next = { ...prev };
         delete next[item.id];
         return next;
       });
-      await refreshPoolStatuses();
+      await refreshPoolStatuses(entryKey);
       onRefreshKeys();
       setKeyMsg({ kind: "ok", text: `已删除「${item.label}」的密钥，点击底部「保存」同步 Key 池元数据` });
     } catch (e) {
@@ -268,11 +278,7 @@ export default function EntryEditorModal({
         ...draft,
         models: draft.models.map((model) => ({
           ...model,
-          supported_reasoning_levels: normalizeModelReasoningLevels(model.supported_reasoning_levels),
-          default_reasoning_level: fallbackReasoningLevel(
-            canonicalReasoningLevels(model.supported_reasoning_levels),
-            model.default_reasoning_level,
-          ),
+          ...normalizeModelReasoning(model.supported_reasoning_levels, model.default_reasoning_level),
         })),
       };
       const errMsg = await onSave(payload, "");
@@ -280,12 +286,12 @@ export default function EntryEditorModal({
         setError(errMsg);
         return;
       }
-      setKeyDrafts({});
       if (draft.isNew) {
         const savedKey = keyTrimmed;
-        setDraft((d) => ({ ...d, key: savedKey, isNew: false, keys: payload.keys }));
+        setDraft((d) => ({ ...d, key: savedKey, isNew: false }));
         setKeyMsg({ kind: "ok", text: `入口「${savedKey}」已保存，现在可设置或添加池内 Key` });
-        void refreshPoolStatuses(savedKey);
+        onRefreshKeys();
+        await refreshPoolStatuses(savedKey);
       } else {
         onClose();
       }
