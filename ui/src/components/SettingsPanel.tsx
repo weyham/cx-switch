@@ -1,5 +1,6 @@
 import AboutPage from "../pages/AboutPage";
 import SettingsPage from "../pages/SettingsPage";
+import type { ComponentProps, ReactNode } from "react";
 import { SETTINGS_NAV } from "../types";
 import type {
   AggregatedModelPreview,
@@ -74,6 +75,46 @@ export default function SettingsPanel({
   onCopyCompatSummary: () => void;
 }) {
   const currentLabel = SETTINGS_NAV.find(([key]) => key === activeTab)?.[1] ?? "设置";
+  const settingsPageProps: Omit<ComponentProps<typeof SettingsPage>, "section"> = {
+    rows,
+    base,
+    addr,
+    saving,
+    message,
+    setMessage,
+    runtimeInfo,
+    runtimeError,
+    keyStatuses,
+    aggregatedModels,
+    multiAgentNote,
+    onRefreshKeys,
+    onRefreshAggregated,
+    onPersistConfig,
+    onEditUsage,
+  };
+  const aboutPageProps: Omit<ComponentProps<typeof AboutPage>, "section"> = {
+    appInfo,
+    busy: updateBusy,
+    message: updateMessage,
+    messageKind: updateMessageKind,
+    onCheck: onCheckUpdate,
+    onDownload: onDownloadUpdate,
+    onInstall: onInstallUpdate,
+    onOpenExternal,
+    compatReport,
+    compatBusy,
+    compatCopied,
+    onRunCompatCheck,
+    onCopyCompatSummary,
+  };
+
+  // 四类 pane 实例常驻挂载，非活动区 hidden + inert 隔离；草稿随设置会话保留，子弹窗仍按 editingRow 条件挂载（关闭即销毁密钥草稿）。
+  const paneContent: Record<SettingsTab, ReactNode> = {
+    general: <SettingsPage {...settingsPageProps} section="general" />,
+    entries: <SettingsPage {...settingsPageProps} section="entries" />,
+    compat: <AboutPage {...aboutPageProps} section="compat" />,
+    about: <AboutPage {...aboutPageProps} section="about" />,
+  };
 
   return (
     <div className="settings-panel-main">
@@ -81,44 +122,22 @@ export default function SettingsPanel({
         <h3>{currentLabel}</h3>
       </header>
       <div className="settings-panel-body">
-                {(activeTab === "general" || activeTab === "entries") && (
-          <SettingsPage
-            section={activeTab}
-            rows={rows}
-            base={base}
-            addr={addr}
-            saving={saving}
-            message={message}
-            setMessage={setMessage}
-            runtimeInfo={runtimeInfo}
-            runtimeError={runtimeError}
-            keyStatuses={keyStatuses}
-            aggregatedModels={aggregatedModels}
-            multiAgentNote={multiAgentNote}
-            onRefreshKeys={onRefreshKeys}
-            onRefreshAggregated={onRefreshAggregated}
-            onPersistConfig={onPersistConfig}
-            onEditUsage={onEditUsage}
-          />
-        )}
-        {(activeTab === "compat" || activeTab === "about") && (
-          <AboutPage
-            section={activeTab}
-            appInfo={appInfo}
-            busy={updateBusy}
-            message={updateMessage}
-            messageKind={updateMessageKind}
-            onCheck={onCheckUpdate}
-            onDownload={onDownloadUpdate}
-            onInstall={onInstallUpdate}
-            onOpenExternal={onOpenExternal}
-            compatReport={compatReport}
-            compatBusy={compatBusy}
-            compatCopied={compatCopied}
-            onRunCompatCheck={onRunCompatCheck}
-            onCopyCompatSummary={onCopyCompatSummary}
-          />
-        )}
+        {SETTINGS_NAV.map(([key]) => {
+          const active = key === activeTab;
+          return (
+            <div
+              key={key}
+              className="settings-pane"
+              data-settings-pane={key}
+              hidden={!active}
+              inert={!active}
+              aria-hidden={!active}
+              style={active ? undefined : { display: "none" }}
+            >
+              {paneContent[key]}
+            </div>
+          );
+        })}
       </div>
     </div>
   );

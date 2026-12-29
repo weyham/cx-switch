@@ -4567,3 +4567,102 @@ test('返回焦点纯函数：优先文档内可用原目标，detached/body/dis
     // 两者均不可用时安全返回 false 不抛错
     assert.equal(fr.restoreReturnFocus(makeEl(false), makeEl(false), fakeBody), false);
 });
+test('P2-A 设置草稿在分类切换、Esc 退出与 navigate-about 重进后仍保留，非活动区 hidden/inert', async () => {
+    resetAppHarness();
+    render();
+    await tick();
+    nodes.find(e => e.type === 'button' && e.props.className === 'side-settings-btn').props.onClick();
+    await tick();
+
+    const listenInput = () => inMain('settings', e => e.type === 'input' && e.props['aria-label'] === '监听地址（仅回环）');
+    const initialVal = listenInput().props.value;
+    assert.ok(initialVal, '初始监听地址非空');
+    listenInput().props.onChange({ target: { value: '127.0.0.1:8891' } });
+    render();
+    assert.equal(listenInput().props.value, '127.0.0.1:8891');
+
+    const pane = (key) => inMain('settings', e => e.props && e.props['data-settings-pane'] === key);
+    for (const tabLabel of ['兼容自检', '关于与更新', '上游入口', '全局与接入']) {
+        settingsCatBtn(tabLabel).onClick();
+        render();
+        assert.equal(listenInput().props.value, '127.0.0.1:8891', '切到 ' + tabLabel + ' 再回全局草稿不丢');
+        // 非活动 pane 的组件仍在树中（草稿实例常驻），但 wrapper hidden + inert + aria-hidden
+        const activeKeys = { '全局与接入': 'general', '上游入口': 'entries', '兼容自检': 'compat', '关于与更新': 'about' };
+        for (const key of ['general', 'entries', 'compat', 'about']) assert.ok(pane(key), 'pane 实例常驻挂载: ' + key);
+        for (const key of ['general', 'entries', 'compat', 'about']) {
+            const p = pane(key);
+            const shouldActive = key === activeKeys[tabLabel];
+            assert.equal(Boolean(p.props.hidden), !shouldActive, key + ' hidden 状态与活动分类一致');
+            assert.equal(Boolean(p.props.inert), !shouldActive, key + ' inert 状态与活动分类一致');
+            assert.equal(Boolean(p.props['aria-hidden']), !shouldActive, key + ' aria-hidden 一致');
+        }
+    }
+
+    // Esc 退出设置，再由 navigate-about 重进，切回全局草稿仍在（设置会话内保留）
+    layoutEsc();
+    await tick();
+    assert.equal(isSuspendedMain(wsMain('settings')), true);
+    events['navigate-about']?.();
+    await tick();
+    assert.equal(settingsHeading(), '关于与更新');
+    settingsCatBtn('全局与接入').onClick();
+    render();
+    assert.equal(listenInput().props.value, '127.0.0.1:8891', 'Esc 退出后由 navigate-about 重进再切回全局草稿仍保留');
+});
+
+test('P2-A 密钥硬边界：密钥明文仅在未关闭子弹窗内，取消关闭后 DOM 零残留、重开密码框为空', async () => {
+    resetAppHarness();
+    secretPoolStore = { 'entry-x::default': '***1234' };
+    const row = { ...blankPoolRow('entry-x', false), display_name: '入口X', upstream: 'https://x.example/v1', models: [{ id: 'm1' }] };
+    const initialBase = loadTsModule(path.join(__dirname, 'types.ts')).toConfig([row], loadTsModule(path.join(__dirname, 'types.ts')).emptyConfig);
+    const cfgInvokeOrig = mocks['@tauri-apps/api/core'].invoke;
+    // 直接用 App 级 get_config 返回含该入口的配置
+    mocks['@tauri-apps/api/core'].invoke = async (cmd, args) => {
+        if (cmd === 'get_config') return { config: initialBase, source: 'test' };
+        return cfgInvokeOrig(cmd, args);
+    };
+    try {
+        render();
+        await tick();
+        await tick();
+        nodes.find(e => e.type === 'button' && e.props.className === 'side-settings-btn').props.onClick();
+        await tick();
+        settingsCatBtn('上游入口').onClick();
+        render();
+
+        const editBtn = inMain('settings', e => e.type === 'button' && e.props.children === '编辑');
+        assert.ok(editBtn, '上游入口编辑按钮存在');
+        editBtn.props.onClick();
+        render();
+        const pwd = nodes.find(e => e.type === 'input' && e.props.type === 'password');
+        assert.ok(pwd, '子弹窗密码输入框存在');
+        pwd.props.onChange({ target: { value: 'sk-SECRET-DRAFT-999' } });
+        render();
+        assert.ok(nodes.some(e => e.type === 'input' && e.props.type === 'password' && e.props.value === 'sk-SECRET-DRAFT-999'));
+
+        assert.ok(nodes.some(e => e.props?.role === 'dialog'), '入口子弹窗 role=dialog 存在');
+        const cancelInDialog = nodes.filter(e => e.type === 'button' && e.props.children === '取消').at(-1);
+        assert.ok(cancelInDialog, '取消按钮存在');
+        cancelInDialog.props.onClick();
+        render();
+
+        assert.equal(nodes.some(e => e.props?.role === 'dialog'), false, '取消后子弹窗已卸载');
+        assert.doesNotMatch(html, /sk-SECRET-DRAFT-999/, '关闭后 DOM 不含密钥明文残留');
+        for (const inp of nodes.filter(e => e.type === 'input' && e.props.type === 'password')) {
+            assert.equal(inp.props.value ?? '', '', '所有密码输入框值为空');
+        }
+        // 切分类再回来重开，密码草稿仍为空
+        settingsCatBtn('兼容自检').onClick();
+        render();
+        settingsCatBtn('上游入口').onClick();
+        render();
+        inMain('settings', e => e.type === 'button' && e.props.children === '编辑').props.onClick();
+        render();
+        const pwd2 = nodes.find(e => e.type === 'input' && e.props.type === 'password');
+        assert.ok(pwd2);
+        assert.equal(pwd2.props.value ?? '', '', '重开子弹窗密码输入框为空，未保留密钥草稿');
+    } finally {
+        mocks['@tauri-apps/api/core'].invoke = cfgInvokeOrig;
+        resetAppHarness();
+    }
+});
