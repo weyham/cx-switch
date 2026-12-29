@@ -1,7 +1,7 @@
 //! auto_repair 单元测试（自根模块内联 `mod tests` 纯移动，逻辑与夹具不变）。
 
 use super::exec::{
-    config_content_unchanged, cwd_resume_skip_reason, dispatch_same_provider_model_repair,
+    cwd_resume_skip_reason, dispatch_same_provider_model_repair, explicit_guard_snapshot_matches,
     is_external_codex_running, resolve_effective_model_target, resume_skip_reason,
     run_image_slim_pipeline, sanitize_batch_detail, CwdRepairRunner, ModelRepairStep,
     RepairOutcome,
@@ -2680,34 +2680,70 @@ fn s5_explicit_migration_guard_uses_cached_registration_check() {
 #[test]
 fn explicit_guard_config_fingerprint_rejects_equal_length_change_and_missing_file() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = dir.path().join("config.toml");
-    std::fs::write(&cfg, b"model_provider='first'\n").unwrap();
-    let initial = crate::config::bounded_file_sha256(&cfg, crate::config::MAX_CONFIG_FILE_BYTES);
-    assert!(initial.is_some());
-    assert!(config_content_unchanged(&cfg, initial));
-
-    std::fs::write(&cfg, b"model_provider='other'\n").unwrap();
-    assert!(
-        !config_content_unchanged(&cfg, initial),
-        "等长内容变更必须使显式迁移 guard fail closed"
+    let home = dir.path();
+    let cfg = home.join("config.toml");
+    let a_bytes = b"[model_providers.aaaa]\nbase_url = \"https://a.invalid/v1\"\n";
+    let b_bytes = b"[model_providers.bbbb]\nbase_url = \"https://a.invalid/v1\"\n";
+    assert_eq!(
+        a_bytes.len(),
+        b_bytes.len(),
+        "构造等长 A/B 配置确保内容不同但长度相同"
     );
 
-    std::fs::write(&cfg, b"model_provider='first'\n").unwrap();
-    assert!(
-        config_content_unchanged(&cfg, initial),
-        "恢复原始内容后指纹应再次匹配"
-    );
+    std::fs::write(&cfg, a_bytes).unwrap();
+    let snap_a = crate::migration::explicit_guard_config_snapshot(home, "aaaa").unwrap();
+    assert!(snap_a.1, "A 配置下 aaaa 已注册");
+    assert!(explicit_guard_snapshot_matches(Some(snap_a), Some(snap_a)));
 
+    std::fs::write(&cfg, b_bytes).unwrap();
+    let snap_b = crate::migration::explicit_guard_config_snapshot(home, "aaaa").unwrap();
+    assert!(!snap_b.1, "同一字节快照里 B 配置已不含 aaaa");
+    assert_ne!(snap_a.0, snap_b.0, "等长不同内容哈希必须不同");
+    assert!(!explicit_guard_snapshot_matches(Some(snap_a), Some(snap_b)));
+
+    // 同字节一致性：反复切换等长配置，快照的 registered 标志必须与当下哈希对应同一份内容。
+    for _ in 0..64 {
+        std::fs::write(&cfg, a_bytes).unwrap();
+        let s = crate::migration::explicit_guard_config_snapshot(home, "aaaa").unwrap();
+        assert_eq!(s.0, snap_a.0);
+        assert!(s.1);
+        std::fs::write(&cfg, b_bytes).unwrap();
+        let s2 = crate::migration::explicit_guard_config_snapshot(home, "aaaa").unwrap();
+        assert_eq!(s2.0, snap_b.0);
+        assert!(!s2.1);
+    }
+
+    // 起始或当前未注册、哈希不一致、任一读失败/超限均 fail closed。
+    assert!(!explicit_guard_snapshot_matches(None, Some(snap_a)));
+    assert!(!explicit_guard_snapshot_matches(Some(snap_a), None));
+    assert!(!explicit_guard_snapshot_matches(
+        Some((snap_a.0, false)),
+        Some(snap_a)
+    ));
+    assert!(!explicit_guard_snapshot_matches(
+        Some(snap_a),
+        Some((snap_a.0, false))
+    ));
+    assert!(!explicit_guard_snapshot_matches(
+        Some(snap_a),
+        Some((snap_b.0, true))
+    ));
+
+    std::fs::write(&cfg, b"[[broken toml").unwrap();
+    assert!(
+        crate::migration::explicit_guard_config_snapshot(home, "aaaa").is_none(),
+        "非法 TOML 必须 fail closed 而非回退猜测注册表"
+    );
     std::fs::remove_file(&cfg).unwrap();
+    assert!(crate::migration::explicit_guard_config_snapshot(home, "aaaa").is_none());
+    std::fs::write(
+        &cfg,
+        vec![b' '; (crate::config::MAX_CONFIG_FILE_BYTES + 1) as usize],
+    )
+    .unwrap();
     assert!(
-        !config_content_unchanged(&cfg, initial),
-        "配置文件不可读时 guard 必须 fail closed"
-    );
-
-    std::fs::write(&cfg, b"model_provider='first'\n").unwrap();
-    assert!(
-        !config_content_unchanged(&cfg, None),
-        "进入 guard 前配置不可读（初始指纹 None）也必须 fail closed"
+        crate::migration::explicit_guard_config_snapshot(home, "aaaa").is_none(),
+        "超限 config.toml 不得读取哈希或注册表"
     );
 }
 

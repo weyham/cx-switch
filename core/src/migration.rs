@@ -415,29 +415,13 @@ pub fn list_registered_providers(
     #[cfg(test)]
     TEST_LIST_REGISTERED_CALLS.with(|c| c.set(c.get() + 1));
     let (default_provider, default_model) = read_codex_target_config(codex_home);
-    let mut map: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-    map.insert("openai".to_string(), "OpenAI".to_string());
-
-    if let Ok(text) = std::fs::read_to_string(codex_home.join("config.toml")) {
-        if let Ok(val) = toml::from_str::<toml::Value>(text.trim_start_matches('\u{feff}')) {
-            if let Some(tables) = val.get("model_providers").and_then(toml::Value::as_table) {
-                for (id, table) in tables {
-                    let key = id.trim();
-                    if key.is_empty() {
-                        continue;
-                    }
-                    let name = table
-                        .get("name")
-                        .and_then(toml::Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| key.to_string());
-                    map.insert(key.to_string(), name);
-                }
-            }
-        }
-    }
+    let cfg_val = std::fs::read_to_string(codex_home.join("config.toml"))
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Value>(text.trim_start_matches('\u{feff}')).ok());
+    let map = cfg_val
+        .as_ref()
+        .map(model_provider_names_from_toml)
+        .unwrap_or_else(default_openai_provider_names);
 
     let mut providers: Vec<RegisteredProvider> = map
         .into_iter()
@@ -456,6 +440,51 @@ pub fn list_registered_providers(
         rank(&a.id).cmp(&rank(&b.id)).then_with(|| a.id.cmp(&b.id))
     });
     (default_provider, default_model, providers)
+}
+
+fn default_openai_provider_names() -> std::collections::BTreeMap<String, String> {
+    [("openai".to_string(), "OpenAI".to_string())]
+        .into_iter()
+        .collect()
+}
+
+fn model_provider_names_from_toml(val: &toml::Value) -> std::collections::BTreeMap<String, String> {
+    let mut map = default_openai_provider_names();
+    if let Some(tables) = val.get("model_providers").and_then(toml::Value::as_table) {
+        for (id, table) in tables {
+            let key = id.trim();
+            if key.is_empty() {
+                continue;
+            }
+            let name = table
+                .get("name")
+                .and_then(toml::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| key.to_string());
+            map.insert(key.to_string(), name);
+        }
+    }
+    map
+}
+
+/// 显式迁移 guard 单次配置快照：只读一次 `config.toml` 有界字节，
+/// 内容哈希与「目标 provider 是否已注册」都从这一份字节得出，杜绝两次读取间变更窗口。
+pub(crate) fn explicit_guard_config_snapshot(
+    codex_home: &Path,
+    target_provider: &str,
+) -> Option<([u8; 32], bool)> {
+    use sha2::{Digest, Sha256};
+    let bytes = crate::config::read_bounded_bytes(
+        &codex_home.join("config.toml"),
+        crate::config::MAX_CONFIG_FILE_BYTES,
+    )?;
+    let hash: [u8; 32] = Sha256::digest(&bytes).into();
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let val: toml::Value = toml::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let names = model_provider_names_from_toml(&val);
+    Some((hash, names.contains_key(target_provider)))
 }
 
 /// 按指定的目标提供商解析默认模型与候选列表（仅接受已配置 API Key 的入口 key 集合，不传递明文密钥）。

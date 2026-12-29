@@ -338,13 +338,14 @@ fn resolve_halcyon_models_now(
     }
     fallback.clone()
 }
-pub(super) fn config_content_unchanged(path: &Path, initial: Option<[u8; 32]>) -> bool {
-    initial
-        .zip(crate::config::bounded_file_sha256(
-            path,
-            crate::config::MAX_CONFIG_FILE_BYTES,
-        ))
-        .is_some_and(|(before, now)| before == now)
+pub(super) fn explicit_guard_snapshot_matches(
+    initial: Option<([u8; 32], bool)>,
+    current: Option<([u8; 32], bool)>,
+) -> bool {
+    matches!(
+        (initial, current),
+        (Some((initial_hash, true)), Some((now_hash, true))) if initial_hash == now_hash
+    )
 }
 
 pub(super) struct CwdRepairRunner<'a> {
@@ -766,22 +767,20 @@ impl AutoRepair {
                         default_model: tm.clone(),
                         available_models: [tm.clone()].into_iter().collect(),
                     };
-                    // 进入事务前一次性确认目标已登记并记录 config.toml 内容指纹；guard 内只做轻量内容哈希
-                    // 校验（配置变更或不可读即 fail-closed 中止），避免每次 guard 重解析 TOML。
-                    let (_, _, reg_list) = crate::migration::list_registered_providers(codex_home);
-                    let explicit_registered = reg_list.iter().any(|p| p.id == tp);
-                    let cfg_path = codex_home.join("config.toml");
-                    let cfg_hash = crate::config::bounded_file_sha256(
-                        &cfg_path,
-                        crate::config::MAX_CONFIG_FILE_BYTES,
-                    );
+                    // 进入事务前与每次 guard 均只读一次 config.toml 有界字节：内容哈希与目标注册状态
+                    // 来自同一份字节；内容变更、注册撤销或读取失败/超限一律 fail-closed。
+                    let initial_snap =
+                        crate::migration::explicit_guard_config_snapshot(codex_home, &tp);
                     let guard = || {
                         if is_external_codex_running(&active_child_pid, &running)
                             || !crate::config::is_provider_model_compatible(&tp, &tm)
                         {
                             return false;
                         }
-                        explicit_registered && config_content_unchanged(&cfg_path, cfg_hash)
+                        explicit_guard_snapshot_matches(
+                            initial_snap,
+                            crate::migration::explicit_guard_config_snapshot(codex_home, &tp),
+                        )
                     };
                     match crate::migration::migrate_with_snapshot(
                         codex_home,
