@@ -228,6 +228,7 @@ impl AutoRepairQueue {
 pub struct AutoRepair {
     data_dir: PathBuf,
     pub queue: AutoRepairQueue,
+    halcyon_models: Option<std::collections::HashSet<String>>,
 }
 
 #[derive(Default, Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -542,54 +543,6 @@ fn resolve_effective_model_target(
     }
 }
 
-fn catalog_slugs_from_file(path: &Path) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return Vec::new();
-    };
-    val.get("models")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|m| {
-            m.get("slug")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-        })
-        .collect()
-}
-
-/// 目标任务提供商的可用模型集合：与全局默认 `model_provider` / `model` 解耦。
-fn task_provider_available_models(
-    codex_home: &Path,
-    task_provider: &str,
-) -> std::collections::HashSet<String> {
-    let mut slugs = Vec::new();
-    if let Ok(text) = std::fs::read_to_string(codex_home.join("config.toml")) {
-        if let Ok(val) = toml::from_str::<toml::Value>(text.trim_start_matches('\u{feff}')) {
-            if let Some(rel) = val.get("model_catalog_json").and_then(toml::Value::as_str) {
-                slugs.extend(catalog_slugs_from_file(&codex_home.join(rel)));
-            }
-        }
-    }
-    if task_provider == crate::config::HALCYON_PROVIDER_ID {
-        slugs.extend(catalog_slugs_from_file(
-            &codex_home.join(crate::codex_integration::HALCYON_CATALOG_FILENAME),
-        ));
-    }
-    slugs.extend(crate::migration::read_models_cache_candidates(
-        codex_home,
-        task_provider,
-    ));
-    slugs
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| crate::config::is_provider_model_compatible(task_provider, s))
-        .collect()
-}
-
 struct CwdRepairRunner<'a> {
     codex_home: &'a Path,
     codex_exe: Option<&'a Path>,
@@ -742,11 +695,17 @@ impl AutoRepair {
         let ar = Self {
             data_dir: data_dir.to_path_buf(),
             queue,
+            halcyon_models: None,
         };
         if dropped {
             ar.save();
         }
         ar
+    }
+
+    /// 注入当前启用的 Halcyon 聚合模型 ID（来自代理当前启用路由），供同提供商非显式模型修复校验目标。
+    pub fn set_halcyon_models(&mut self, models: std::collections::HashSet<String>) {
+        self.halcyon_models = Some(models);
     }
 
     pub fn save(&self) {
@@ -1805,6 +1764,12 @@ impl AutoRepair {
         let mut batch_snapshot: Option<crate::migration::BatchSnapshot> = None;
         let mut snapshot_attempted = false;
         self.queue.items.sort_by_key(|i| !i.kinds.migration);
+        let model_registry_info = ModelInfo::load(codex_home);
+        let model_registry = crate::model_repair::load_provider_registry_status(
+            codex_home,
+            model_registry_info.as_ref(),
+            self.halcyon_models.as_ref(),
+        );
         for i in 0..self.queue.items.len() {
             if self.queue.items[i].status != QueueStatus::Pending
                 || self.queue.items[i].retry_after_ms > batch_time
@@ -2067,12 +2032,15 @@ impl AutoRepair {
                                     available_models: [target.clone()].into_iter().collect(),
                                 })
                             } else {
-                                let available = task_provider_available_models(codex_home, &tp);
-                                if available.contains(&target) {
+                                if crate::model_repair::is_model_available_for_task_provider(
+                                    &target,
+                                    &tp,
+                                    &model_registry,
+                                ) {
                                     Some(ModelInfo {
                                         default_provider: tp.clone(),
                                         default_model: target.clone(),
-                                        available_models: available,
+                                        available_models: [target.clone()].into_iter().collect(),
                                     })
                                 } else {
                                     skipped = true;
@@ -2091,8 +2059,11 @@ impl AutoRepair {
                     let target_still_allowed = || {
                         crate::config::is_provider_model_compatible(&task_provider, &target)
                             && (is_explicit
-                                || task_provider_available_models(codex_home, &task_provider)
-                                    .contains(&target))
+                                || crate::model_repair::is_model_available_for_task_provider(
+                                    &target,
+                                    &task_provider,
+                                    &model_registry,
+                                ))
                     };
                     // 每项使用按任务 provider 配置的独立 app-server，项结束即释放；先关闭 cwd 遗留 client，
                     // 保证同一时刻最多只有一个代理拉起的 app-server 子进程供 active_child_pid 排除。
@@ -3607,7 +3578,7 @@ mod tests {
     }
 
     #[test]
-    fn task_provider_available_models_filters_catalog_and_cache_by_task_provider() {
+    fn is_model_available_for_task_provider_uses_shared_provider_registry() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         std::fs::write(
@@ -3631,20 +3602,32 @@ mod tests {
         )
         .unwrap();
 
-        let hcy = task_provider_available_models(home, "halcyon");
-        assert!(hcy.contains("hcy-kimi/k3.2-flash"));
-        assert!(hcy.contains("hcy-cached/m1"));
-        assert!(!hcy.contains("gpt-5"));
+        let info = ModelInfo::load(home).unwrap();
+        let reg = crate::model_repair::load_provider_registry_status(home, Some(&info), None);
+        let ok = |m: &str, p: &str| {
+            crate::model_repair::is_model_available_for_task_provider(m, p, &reg)
+        };
+        assert!(ok("hcy-kimi/k3.2-flash", "halcyon"));
+        assert!(!ok("gpt-5", "halcyon"), "halcyon 下非 hcy 模型前缀不兼容");
         assert!(
-            !hcy.contains("hcy-kimi2/legacy"),
-            "已从目录删除的模型不得视为可用"
+            !ok("hcy-kimi2/legacy", "halcyon"),
+            "不兼容全局默认模型不污染 halcyon 目录"
         );
-        assert!(hcy.iter().all(|m| m.starts_with("hcy-")));
+        assert!(ok("gpt-5", "openai"));
+        assert!(!ok("hcy-kimi/k3.2-flash", "openai"));
 
-        let openai = task_provider_available_models(home, "openai");
-        assert!(openai.contains("gpt-5"));
-        assert!(openai.contains("gpt-5-codex"));
-        assert!(openai.iter().all(|m| !m.starts_with("hcy-")));
+        let live: std::collections::HashSet<String> =
+            ["hcy-kimi/k3.2-flash".to_string()].into_iter().collect();
+        let reg_live =
+            crate::model_repair::load_provider_registry_status(home, Some(&info), Some(&live));
+        assert!(
+            !crate::model_repair::is_model_available_for_task_provider(
+                "hcy-kimi2/legacy",
+                "halcyon",
+                &reg_live
+            ),
+            "live 路由覆盖后不再使用缓存残留"
+        );
     }
 
     #[test]
@@ -4658,6 +4641,89 @@ mod tests {
             crate::repair::test_io_counters(),
             (0, 0),
             "execute_with_probe_summary 起始的 current_ownership 不得跑全量图片/scan_file 扫描"
+        );
+    }
+
+    #[test]
+    fn s2_non_explicit_model_repair_rejects_model_only_in_cache_not_provider_catalog() {
+        let _serial = crate::MIGRATION_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let f = setup_model_provider_fixture(
+            "openai",
+            "gpt-5",
+            &["hcy-kimi/k3.2-flash", "gpt-5"],
+            "halcyon",
+            "hcy-kimi2/k3.2-flash",
+        );
+        std::fs::write(
+            f.home.join("models_cache.json"),
+            r#"{"models":[{"slug":"hcy-ghost/stale-cache"}]}"#,
+        )
+        .unwrap();
+        let mut ar = AutoRepair::load(&f.data_dir);
+        ar.queue.target_provider = "halcyon".to_string();
+        ar.queue.target_model = "hcy-ghost/stale-cache".to_string();
+        queue_model_item(&mut ar, &f.tid, None);
+        let summary =
+            ar.execute_with_probe_summary(None, &f.work, &f.home, &mut |_, _, _, _, _| {}, |_| {
+                false
+            });
+        assert_eq!(
+            summary.done, 0,
+            "不在当前任务 provider 模型目录中的缓存残留不得作为非显式目标写入: {summary:?}"
+        );
+        assert_eq!(
+            fixture_db_model(&f),
+            ("halcyon".to_string(), "hcy-kimi2/k3.2-flash".to_string()),
+            "任务模型不应被改成缓存残留 ghost 模型"
+        );
+    }
+
+    #[test]
+    fn s2_live_halcyon_models_override_stale_disk_catalog_in_both_directions() {
+        let _serial = crate::MIGRATION_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let f = setup_model_provider_fixture(
+            "openai",
+            "gpt-5",
+            &["hcy-kimi2/removed", "gpt-5"],
+            "halcyon",
+            "hcy-kimi2/k3.2-flash",
+        );
+        let mut ar = AutoRepair::load(&f.data_dir);
+        ar.set_halcyon_models(["hcy-kimi/fresh-only".to_string()].into_iter().collect());
+        ar.queue.target_provider = "halcyon".to_string();
+        ar.queue.target_model = "hcy-kimi2/removed".to_string();
+        queue_model_item(&mut ar, &f.tid, None);
+        let stale =
+            ar.execute_with_probe_summary(None, &f.work, &f.home, &mut |_, _, _, _, _| {}, |_| {
+                false
+            });
+        assert_eq!(
+            stale.done, 0,
+            "磁盘目录残留但已不在 live 路由的模型不得执行: {stale:?}"
+        );
+        assert_eq!(
+            fixture_db_model(&f),
+            ("halcyon".to_string(), "hcy-kimi2/k3.2-flash".to_string())
+        );
+
+        ar.queue.items.clear();
+        ar.queue.target_model = "hcy-kimi/fresh-only".to_string();
+        queue_model_item(&mut ar, &f.tid, None);
+        let fresh =
+            ar.execute_with_probe_summary(None, &f.work, &f.home, &mut |_, _, _, _, _| {}, |_| {
+                false
+            });
+        assert_eq!(
+            fresh.done, 1,
+            "live 路由中的新模型即使未写磁盘目录也应可用: {fresh:?}"
+        );
+        assert_eq!(
+            fixture_db_model(&f),
+            ("halcyon".to_string(), "hcy-kimi/fresh-only".to_string())
         );
     }
 }

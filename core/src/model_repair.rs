@@ -223,6 +223,28 @@ fn nonempty(value: &str) -> Option<&str> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
+/// 任务 provider 统一取值：DB `model_provider` 非空优先，缺失回退活动分片权威 provider。
+pub(crate) fn resolve_task_provider_id<'a>(
+    db_provider: Option<&'a str>,
+    authority_provider: Option<&'a str>,
+) -> Option<&'a str> {
+    db_provider
+        .and_then(nonempty)
+        .or_else(|| authority_provider.and_then(nonempty))
+}
+
+/// 任务 model 统一取值：分片权威设置 → 最后一条 turn_context.model → DB 缓存列，取首个非空。
+pub(crate) fn resolve_task_model_name<'a>(
+    authority_model: Option<&'a str>,
+    turn_context_model: Option<&'a str>,
+    db_model: Option<&'a str>,
+) -> Option<&'a str> {
+    authority_model
+        .and_then(nonempty)
+        .or_else(|| turn_context_model.and_then(nonempty))
+        .or_else(|| db_model.and_then(nonempty))
+}
+
 /// 全量扫描与执行前复核共用同一判定。只在当前分片内取最后一个有效字段，
 /// session_meta 的创建时提供商仅作后备，不与后续权威设置重复比较。
 #[derive(Debug, Clone, Default)]
@@ -327,6 +349,7 @@ struct StateDbIndex {
 #[derive(Default)]
 struct ThreadBinding {
     provider: Option<String>,
+    model: Option<String>,
     rollout_path: Option<PathBuf>,
     archived: Option<bool>,
 }
@@ -341,6 +364,7 @@ impl ThreadBinding {
     fn read(row: &rusqlite::Row<'_>) -> Self {
         Self {
             provider: row.get(0).ok(),
+            model: None,
             archived: None,
             rollout_path: row
                 .get::<_, String>(1)
@@ -465,10 +489,62 @@ pub(crate) fn has_migration_schema(sessions_root: &Path, columns: &HashSet<Strin
 pub(crate) struct ProviderRegistryStatus {
     registered: HashSet<String>,
     unusable: HashSet<String>,
+    models_by_provider: HashMap<String, HashSet<String>>,
+}
+
+fn catalog_slugs_at(path: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    val.get("models")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.get("slug").and_then(Value::as_str).map(str::to_string))
+        .collect()
+}
+
+fn catalog_halcyon_fallback(codex_home: &Path) -> HashSet<String> {
+    let mut slugs = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(codex_home.join("config.toml")) {
+        if let Ok(val) = toml::from_str::<toml::Value>(text.trim_start_matches('\u{feff}')) {
+            if let Some(rel) = val.get("model_catalog_json").and_then(toml::Value::as_str) {
+                slugs.extend(catalog_slugs_at(&codex_home.join(rel)));
+            }
+        }
+    }
+    slugs.extend(catalog_slugs_at(
+        &codex_home.join(crate::codex_integration::HALCYON_CATALOG_FILENAME),
+    ));
+    slugs
+        .into_iter()
+        .filter(|m| {
+            crate::config::is_provider_model_compatible(crate::config::HALCYON_PROVIDER_ID, m)
+        })
+        .collect()
+}
+
+/// 从 `ModelInfo` 提取 halcyon 可用模型子集（`load_with_routes` 的该子集即当前启用路由模型）。
+pub(crate) fn halcyon_models_from_info(info: &ModelInfo) -> HashSet<String> {
+    info.available_models
+        .iter()
+        .filter(|m| {
+            crate::config::is_provider_model_compatible(crate::config::HALCYON_PROVIDER_ID, m)
+        })
+        .cloned()
+        .collect()
 }
 
 /// 合法提供商 = OpenAI 官方 + Halcyon + `config.toml` 中 `[model_providers.*]` 已登记项。
-pub(crate) fn load_provider_registry_status(codex_home: &Path) -> ProviderRegistryStatus {
+/// 同时一次构建按 provider 划分的可用模型集合，供扫描与执行共用同一模型可用性函数。
+pub(crate) fn load_provider_registry_status(
+    codex_home: &Path,
+    info: Option<&ModelInfo>,
+    halcyon_models: Option<&HashSet<String>>,
+) -> ProviderRegistryStatus {
     let (_, _, registered_list) = crate::migration::list_registered_providers(codex_home);
     let mut registered: HashSet<String> = [
         "openai".to_string(),
@@ -502,9 +578,50 @@ pub(crate) fn load_provider_registry_status(codex_home: &Path) -> ProviderRegist
     {
         unusable.insert(crate::config::HALCYON_PROVIDER_ID.to_string());
     }
+    let mut models_by_provider = HashMap::new();
+    if info.is_some() || halcyon_models.is_some() {
+        let hcy_set: HashSet<String> = match halcyon_models {
+            Some(set) => set
+                .iter()
+                .filter(|m| {
+                    crate::config::is_provider_model_compatible(
+                        crate::config::HALCYON_PROVIDER_ID,
+                        m,
+                    )
+                })
+                .cloned()
+                .collect(),
+            None => catalog_halcyon_fallback(codex_home),
+        };
+        models_by_provider.insert(crate::config::HALCYON_PROVIDER_ID.to_string(), hcy_set);
+    }
+    if let Some(info) = info {
+        let mut openai_set: HashSet<String> = info
+            .available_models
+            .iter()
+            .filter(|m| crate::config::is_provider_model_compatible("openai", m))
+            .cloned()
+            .collect();
+        openai_set.extend(crate::migration::read_models_cache_candidates(
+            codex_home, "openai",
+        ));
+        models_by_provider.insert("openai".to_string(), openai_set);
+        if info.default_provider != crate::config::HALCYON_PROVIDER_ID
+            && info.default_provider != "openai"
+        {
+            let custom_set = info
+                .available_models
+                .iter()
+                .filter(|m| crate::config::is_provider_model_compatible(&info.default_provider, m))
+                .cloned()
+                .collect();
+            models_by_provider.insert(info.default_provider.clone(), custom_set);
+        }
+    }
     ProviderRegistryStatus {
         registered,
         unusable,
+        models_by_provider,
     }
 }
 
@@ -542,14 +659,17 @@ pub(crate) fn evaluate_provider_issue_and_model(
             provider_issue_kind: Some("unavailable".to_string()),
         };
     }
-    let model_mismatch = info.and_then(|info| {
-        let m = model.map(str::trim).filter(|m| !m.is_empty())?;
-        if is_model_available_for_task_provider(m, provider, info) {
-            None
-        } else {
-            Some(m.to_string())
-        }
-    });
+    let model_mismatch = if info.is_some() {
+        model.and_then(nonempty).and_then(|m| {
+            if is_model_available_for_task_provider(m, provider, registry) {
+                None
+            } else {
+                Some(m.to_string())
+            }
+        })
+    } else {
+        None
+    };
     ProviderModelIssue {
         provider_mismatch: None,
         model_mismatch,
@@ -557,18 +677,28 @@ pub(crate) fn evaluate_provider_issue_and_model(
     }
 }
 
-fn is_model_available_for_task_provider(
+/// 扫描与离线模型修复共用的单一模型可用性判定：前缀兼容 + 该 provider 自身可用集合。
+/// 不引用其他 provider 的目录，非 halcyon 未提供独立目录时不误判模型不存在。
+pub(crate) fn is_model_available_for_task_provider(
     model: &str,
     task_provider: &str,
-    info: &ModelInfo,
+    registry: &ProviderRegistryStatus,
 ) -> bool {
-    if !crate::config::is_provider_model_compatible(task_provider, model) {
+    let m = model.trim();
+    if m.is_empty() || !crate::config::is_provider_model_compatible(task_provider, m) {
         return false;
     }
     if task_provider == crate::config::HALCYON_PROVIDER_ID {
-        info.available_models.contains(model)
-    } else if task_provider == info.default_provider {
-        !model_mismatches(model, info)
+        registry
+            .models_by_provider
+            .get(task_provider)
+            .is_some_and(|s| s.contains(m))
+    } else if let Some(set) = registry
+        .models_by_provider
+        .get(task_provider)
+        .filter(|s| !s.is_empty())
+    {
+        set.contains(m)
     } else {
         true
     }
@@ -701,12 +831,21 @@ fn load_state_db_index(sessions_root: &Path) -> StateDbIndex {
         } else {
             "NULL"
         },
+        if columns.contains("model") {
+            "model"
+        } else {
+            "NULL"
+        },
     ]
     .join(", ");
     if let Ok(mut stmt) = conn.prepare(&format!("SELECT {select_cols} FROM threads")) {
         if let Ok(rows) = stmt.query_map([], |row| {
             let mut binding = ThreadBinding::read(row);
             binding.archived = row.get(7).ok();
+            binding.model = row
+                .get::<_, String>(8)
+                .ok()
+                .filter(|s| !s.trim().is_empty());
             Ok((
                 binding,
                 row.get::<_, String>(2)?,
@@ -747,10 +886,19 @@ fn load_state_db_index(sessions_root: &Path) -> StateDbIndex {
 fn load_thread_binding(sessions_root: &Path, thread_id: &str) -> Option<ThreadBinding> {
     let (conn, columns) = open_state_db(sessions_root)?;
     let [provider, path] = ThreadBinding::columns(&columns);
+    let model = if columns.contains("model") {
+        "model"
+    } else {
+        "NULL"
+    };
     conn.query_row(
-        &format!("SELECT {provider}, {path} FROM threads WHERE id = ?1"),
+        &format!("SELECT {provider}, {path}, {model} FROM threads WHERE id = ?1"),
         [thread_id],
-        |row| Ok(ThreadBinding::read(row)),
+        |row| {
+            let mut b = ThreadBinding::read(row);
+            b.model = row.get::<_, String>(2).ok();
+            Ok(b)
+        },
     )
     .ok()
 }
@@ -1061,7 +1209,11 @@ pub(crate) fn scan_for_threads_with_options(
     // 连表取项目名）。global-state JSON 的自动摘要、rollout 首条用户消息、
     // cwd 目录名依次作为回退。全部只读、全容错。
     let sidebar_titles = load_sidebar_titles(sessions_root);
-    let registry = load_provider_registry_status(sessions_codex_home(sessions_root));
+    let registry = load_provider_registry_status(
+        sessions_codex_home(sessions_root),
+        Some(info),
+        Some(&halcyon_models_from_info(info)),
+    );
 
     let mut tasks: Vec<TaskModelReport> = thread_map
         .into_iter()
@@ -1078,17 +1230,17 @@ pub(crate) fn scan_for_threads_with_options(
             }
             let preferred = binding.and_then(|b| b.preferred_path(sessions_root));
             let latest = active_shard(&scanned.files, preferred.as_deref())?;
-            let task_provider = binding
-                .and_then(|b| b.provider.as_deref())
-                .and_then(nonempty)
-                .or(latest.authority.provider.as_deref());
-            let current_model = latest
-                .authority
-                .model
-                .as_ref()
-                .or(latest.last_turn_context_model.as_ref())
-                .cloned()
-                .unwrap_or_default();
+            let task_provider = resolve_task_provider_id(
+                binding.and_then(|b| b.provider.as_deref()),
+                latest.authority.provider.as_deref(),
+            );
+            let current_model = resolve_task_model_name(
+                latest.authority.model.as_deref(),
+                latest.last_turn_context_model.as_deref(),
+                binding.and_then(|b| b.model.as_deref()),
+            )
+            .map(str::to_string)
+            .unwrap_or_default();
             let issue = evaluate_provider_issue_and_model(
                 task_provider,
                 Some(&current_model),

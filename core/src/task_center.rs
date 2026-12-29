@@ -179,6 +179,9 @@ struct ScannedShard {
     oversized_images: usize,
     history_base_ref: Option<HistoryBaseRef>,
     parent_id: Option<String>,
+    authority_provider: Option<String>,
+    authority_model: Option<String>,
+    turn_context_model: Option<String>,
 }
 
 fn non_empty(s: Option<String>) -> Option<String> {
@@ -326,6 +329,8 @@ fn scan_shard_metadata_inner(
     let mut history_base_ref = None;
     let mut parent_id = None;
     let mut first_line = true;
+    let mut rollout_authority = crate::model_repair::RolloutAuthority::default();
+    let mut turn_context_model: Option<String> = None;
 
     loop {
         line.clear();
@@ -370,18 +375,34 @@ fn scan_shard_metadata_inner(
                         });
                     }
                 }
+                rollout_authority.observe(&record, payload);
             }
             continue;
         }
-        // 只对含 compacted 关键字的行做 JSON 解析，兼顾大文件性能；
-        // 按顺序覆盖最新检查点状态，对齐 `migration_history::plan_append` 口径。
-        if line.windows(b"compacted".len()).any(|w| w == b"compacted") {
+        // 只对含关键标记的行做 JSON 解析（compacted / 权威设置 / turn_context），兼顾大文件性能。
+        let has_compacted = line.windows(b"compacted".len()).any(|w| w == b"compacted");
+        let has_settings = line
+            .windows(b"thread_settings_applied".len())
+            .any(|w| w == b"thread_settings_applied");
+        let has_turn_ctx = line
+            .windows(b"turn_context".len())
+            .any(|w| w == b"turn_context");
+        if has_compacted || has_settings || has_turn_ctx {
             if let Ok(record) = serde_json::from_slice::<Value>(&line) {
-                if record.get("type").and_then(Value::as_str) == Some("compacted") {
+                let record_type = record.get("type").and_then(Value::as_str).unwrap_or("");
+                if has_compacted && record_type == "compacted" {
                     let payload = &record["payload"];
                     let is_complex =
                         crate::migration_history::is_unsupported_checkpoint_payload(payload);
                     latest_checkpoint_complex = Some(is_complex);
+                }
+                if has_settings {
+                    rollout_authority.observe(&record, &record["payload"]);
+                }
+                if has_turn_ctx && record_type == "turn_context" {
+                    if let Some(m) = record["payload"].pointer("/model").and_then(Value::as_str) {
+                        turn_context_model = Some(m.to_string());
+                    }
                 }
             }
         }
@@ -421,6 +442,9 @@ fn scan_shard_metadata_inner(
         oversized_images,
         history_base_ref,
         parent_id,
+        authority_provider: rollout_authority.provider,
+        authority_model: rollout_authority.model,
+        turn_context_model,
     })
 }
 
@@ -599,7 +623,8 @@ fn build_inventory_with_images(
         }
     }
 
-    let registry = load_provider_registry_status(codex_home);
+    let scan_halcyon = info.map(crate::model_repair::halcyon_models_from_info);
+    let registry = load_provider_registry_status(codex_home, info, scan_halcyon.as_ref());
     let mut stale_map: HashMap<String, Vec<String>> = HashMap::new();
     for report in crate::roots_repair::scan_stale_roots(codex_home) {
         stale_map.insert(
@@ -944,12 +969,16 @@ fn build_one_task(
     let created_at = db_row.as_ref().and_then(|r| r.created_at);
     let updated_at = db_row.as_ref().and_then(|r| r.updated_at);
 
-    let issue = evaluate_provider_issue_and_model(
+    let eval_provider = crate::model_repair::resolve_task_provider_id(
         model_provider.as_deref(),
-        model.as_deref(),
-        registry,
-        info,
+        active_shard.and_then(|s| s.authority_provider.as_deref()),
     );
+    let eval_model = crate::model_repair::resolve_task_model_name(
+        active_shard.and_then(|s| s.authority_model.as_deref()),
+        active_shard.and_then(|s| s.turn_context_model.as_deref()),
+        model.as_deref(),
+    );
+    let issue = evaluate_provider_issue_and_model(eval_provider, eval_model, registry, info);
     let provider_mismatch = issue.provider_mismatch;
     let model_mismatch = issue.model_mismatch;
     let provider_issue_kind = issue.provider_issue_kind;

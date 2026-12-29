@@ -280,3 +280,95 @@ fn registered_halcyon_without_usable_base_url_reports_unavailable_not_model_issu
     assert_eq!(st.provider_issue_kind.as_deref(), Some("unavailable"));
     assert_eq!(st.model_mismatch, None);
 }
+
+#[test]
+fn s2_openai_model_verdict_invariant_to_global_default_provider() {
+    let routes = vec![mk_route("kimi", "k3.2-flash")];
+    let mut verdicts = Vec::new();
+    for (gp, gm) in [("openai", "gpt-5"), ("halcyon", "hcy-kimi/k3.2-flash")] {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+        std::fs::create_dir_all(home.join("sessions")).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                "model_provider = \"{gp}\"\nmodel = \"{gm}\"\n\n[model_providers.halcyon]\nname = \"Halcyon\"\nbase_url = \"http://127.0.0.1:8788/v1\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("models_cache.json"),
+            r#"{"models":[{"slug":"gpt-5"}]}"#,
+        )
+        .unwrap();
+        let (tid, _) = add_task(home, "openai", "gpt-5-retired");
+        let info = ModelInfo::load_with_routes(home, &routes).unwrap();
+        let summaries = list_tasks(home, Some(&info), &TaskFilter::default());
+        let m = summaries
+            .iter()
+            .find(|s| s.thread_id == tid)
+            .unwrap()
+            .model_mismatch
+            .clone();
+        verdicts.push(m);
+    }
+    assert_eq!(
+        verdicts[0], verdicts[1],
+        "同一 openai 任务的 modelMismatch 不得随全局默认 provider 改变而翻转"
+    );
+    assert_eq!(verdicts[0].as_deref(), Some("gpt-5-retired"));
+}
+
+#[test]
+fn s2_task_center_and_model_scan_share_provider_model_chip_sources() {
+    let dir = setup_home("");
+    let home = dir.path();
+    std::fs::write(
+        home.join("models_cache.json"),
+        r#"{"models":[{"slug":"gpt-5"}]}"#,
+    )
+    .unwrap();
+    let (t_a, _) = add_task(home, "legacy_unreg", "m-x");
+    let (t_b, shard_b) = add_task(home, "openai", "gpt-5");
+    let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+    db.execute(
+        "UPDATE threads SET model_provider = NULL WHERE id = ?1",
+        [&t_a],
+    )
+    .unwrap();
+    drop(db);
+    let raw_b = std::fs::read_to_string(&shard_b)
+        .unwrap()
+        .replace("gpt-5", "gpt-retired");
+    std::fs::write(&shard_b, raw_b).unwrap();
+
+    let routes = vec![mk_route("kimi", "k3.2-flash")];
+    let info = ModelInfo::load_with_routes(home, &routes).unwrap();
+    let summaries = list_tasks(home, Some(&info), &TaskFilter::default());
+    let scanned = scan_model_mismatches(&home.join("sessions"), &info);
+    let unified = scan_all_with_options(home, &home.join("sessions"), &info, false);
+
+    let a_list = summaries.iter().find(|s| s.thread_id == t_a).unwrap();
+    let a_scan = scanned.iter().find(|t| t.thread_id == t_a).unwrap();
+    assert_eq!(a_list.provider_mismatch.as_deref(), Some("legacy_unreg"));
+    assert_eq!(a_list.provider_issue_kind.as_deref(), Some("missing"));
+    assert_eq!(a_list.provider_mismatch, a_scan.provider_mismatch);
+    assert_eq!(a_list.model_mismatch, a_scan.model_mismatch);
+
+    let b_list = summaries.iter().find(|s| s.thread_id == t_b).unwrap();
+    let b_scan = scanned.iter().find(|t| t.thread_id == t_b).unwrap();
+    let b_uni = unified.iter().find(|t| t.thread_id == t_b).unwrap();
+    assert_eq!(b_list.provider_mismatch, None);
+    assert_eq!(
+        b_list.model_mismatch.as_deref(),
+        Some("gpt-retired"),
+        "权威 thread_settings_applied model 与 DB 缓存列不一致时应按权威模型判定"
+    );
+    assert_eq!(b_list.model_mismatch, b_scan.model_mismatch);
+    assert_eq!(b_list.model_mismatch, b_uni.model_mismatch);
+
+    let none_info = list_tasks(home, None, &TaskFilter::default());
+    let a_none = none_info.iter().find(|s| s.thread_id == t_a).unwrap();
+    assert_eq!(a_none.provider_mismatch.as_deref(), Some("legacy_unreg"));
+    assert_eq!(a_none.model_mismatch, None);
+}

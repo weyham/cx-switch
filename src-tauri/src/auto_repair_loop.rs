@@ -136,6 +136,15 @@ pub fn try_execute(app: &AppHandle) -> Option<(auto_repair::RepairCounts, crate:
         let gate = ExecutionGate::try_acquire(&state.auto_repair_executing)?;
         (ar.clone(), gate)
     };
+    // 注入代理当前启用路由的聚合模型集合，供非显式同提供商模型修复与扫描共用同一可用模型口径。
+    {
+        let routes = state.routes.lock().unwrap().clone();
+        worker.set_halcyon_models(
+            halcyon_core::config::enabled_aggregated_model_ids(&routes)
+                .into_iter()
+                .collect(),
+        );
+    }
     {
         let total = worker.queue.ready_count(now_ms());
         *state.auto_repair_progress.lock().unwrap() = Some(crate::RepairProgress {
