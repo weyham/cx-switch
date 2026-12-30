@@ -1959,3 +1959,185 @@ fn ds_balance_tcp_non_balance_errors_and_402_no_backup_and_non_ds_402() {
         .key_has_active_cooldown("pool", "k1", now_ms()));
     hk.shutdown();
 }
+#[test]
+fn reset_requal_tcp_429_takeover_keeps_key1_after_reset_then_key2_when_key1_fails() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fail_b = Arc::new(AtomicBool::new(true));
+    let fail_b_bg = fail_b.clone();
+    let mock = start_mock(move |req| match req.authorization.as_deref() {
+        Some(a) if a == format!("Bearer {KEY_A}").as_str() => {
+            MockReply::json(200, r#"{"servedBy":"key1"}"#)
+        }
+        Some(a) if a == format!("Bearer {KEY_B}").as_str() => {
+            if fail_b_bg.load(Ordering::SeqCst) {
+                MockReply::json(429, &quota_429_body("5h usage limit reached"))
+            } else {
+                MockReply::json(200, r#"{"servedBy":"key2"}"#)
+            }
+        }
+        _ => MockReply::json(401, r#"{"error":"unexpected key"}"#),
+    });
+    let keys = vec![
+        EntryKeyMeta {
+            id: "k1".to_string(),
+            label: "一号 Key".to_string(),
+            enabled: true,
+            priority: 0,
+        },
+        EntryKeyMeta {
+            id: "k2".to_string(),
+            label: "二号 Key".to_string(),
+            enabled: true,
+            priority: 1,
+        },
+    ];
+    let cfg = build_cfg(mock.addr, keys, Preset::Glm);
+    let handle = server::start_with_secrets(cfg, None, HashMap::new()).unwrap();
+    let pool = KeyPoolState::shared();
+    let mut ps = HashMap::new();
+    ps.insert(("pool".to_string(), "k1".to_string()), KEY_A.to_string());
+    ps.insert(("pool".to_string(), "k2".to_string()), KEY_B.to_string());
+    handle.configure_pool(pool.clone(), ps);
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(
+        halcyon_core::recent_key_usage::RecentKeyUsageStore::for_data_dir(dir.path()),
+    );
+    handle.configure_recent_key_usage(store.clone());
+
+    let h5_row = |pct: i64, reset_ms: i64| halcyon_core::balance::QuotaRow {
+        label: "5h 额度".to_string(),
+        pct: Some(pct),
+        reset: None,
+        reset_at_ms: Some(reset_ms),
+        window_secs: Some(18_000),
+        detail: None,
+    };
+    let t0 = now_ms();
+    let reset_at = t0 + 180;
+    {
+        let mut p = pool.lock().unwrap();
+        p.put_snapshot(
+            "pool",
+            "k1",
+            vec![h5_row(10, t0 + 3_600_000)],
+            "ok".into(),
+            Some(t0),
+            halcyon_core::balance::Provider::Glm,
+            t0,
+        );
+        // k2 5h reset 更近 -> 首次新会话先选 k2。
+        p.put_snapshot(
+            "pool",
+            "k2",
+            vec![h5_row(10, reset_at)],
+            "ok".into(),
+            Some(t0),
+            halcyon_core::balance::Provider::Glm,
+            t0,
+        );
+    }
+
+    let tid = uuid::Uuid::new_v4().to_string();
+    let body = serde_json::json!({"model":"hcy-pool/m","prompt_cache_key":tid,"input":"ping"});
+
+    // 第一次请求：先打 k2 收到 5h 配额 429，代理在发出客户端字节前切到 k1 成功返回 200（任务无感）。
+    let (s1, _, b1) = http_post_proxy(handle.addr(), &body, &[]);
+    assert_eq!(s1, 200, "body={}", String::from_utf8_lossy(&b1));
+    assert!(String::from_utf8_lossy(&b1).contains("key1"));
+    let auths1: Vec<String> = mock
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path == "/v1/responses")
+        .filter_map(|r| r.authorization.clone())
+        .collect();
+    assert_eq!(
+        auths1,
+        vec![format!("Bearer {KEY_B}"), format!("Bearer {KEY_A}")],
+        "首次先打 Key2 配额 429 再切 Key1，客户端拿到 200"
+    );
+    assert_eq!(store.label_for(&tid, "pool").as_deref(), Some("一号 Key"));
+    assert_eq!(
+        pool.lock()
+            .unwrap()
+            .current_mapping("pool", &body, "m")
+            .as_deref(),
+        Some("k1")
+    );
+
+    // 等待越过已知 resetAt（纯本地短等待，有上限保护）。
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while now_ms() < reset_at + 30 {
+        assert!(std::time::Instant::now() < deadline, "等待 reset 超时");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // mock 中 Key2 仍然配置为“若被调用就返回 429”，因此 reset 后若误打 Key2 会立刻暴露。
+    assert!(
+        !pool
+            .lock()
+            .unwrap()
+            .key_has_active_cooldown("pool", "k2", now_ms()),
+        "reset 到期后 k2 定时冷却已解除（候选资格恢复）"
+    );
+
+    // reset 后同会话连续两请求：直接走健康 Key1，不强制回切 Key2、无多余 Key2 上游命中。
+    let (s2, _, b2) = http_post_proxy(handle.addr(), &body, &[]);
+    assert_eq!(
+        s2,
+        200,
+        "Key2 若被误打会返回 429，实际 body={}",
+        String::from_utf8_lossy(&b2)
+    );
+    assert!(String::from_utf8_lossy(&b2).contains("key1"));
+    let (s3, _, b3) = http_post_proxy(handle.addr(), &body, &[]);
+    assert_eq!(s3, 200);
+    assert!(String::from_utf8_lossy(&b3).contains("key1"));
+    assert_eq!(store.label_for(&tid, "pool").as_deref(), Some("一号 Key"));
+
+    // 当前 Key1 失效（写 5h 耗尽快照，reset 在未来）后：下一请求立即选到已恢复的 Key2。
+    fail_b.store(false, Ordering::SeqCst);
+    let tn = now_ms();
+    pool.lock().unwrap().put_snapshot(
+        "pool",
+        "k1",
+        vec![h5_row(100, tn + 3_600_000)],
+        "ok".into(),
+        Some(tn),
+        halcyon_core::balance::Provider::Glm,
+        tn,
+    );
+    let (s4, _, b4) = http_post_proxy(handle.addr(), &body, &[]);
+    assert_eq!(
+        s4,
+        200,
+        "Key1 失效后应切到已恢复 Key2，body={}",
+        String::from_utf8_lossy(&b4)
+    );
+    assert!(String::from_utf8_lossy(&b4).contains("key2"));
+    assert_eq!(store.label_for(&tid, "pool").as_deref(), Some("二号 Key"));
+
+    let all_auths: Vec<String> = mock
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path == "/v1/responses")
+        .filter_map(|r| r.authorization.clone())
+        .collect();
+    assert_eq!(
+        all_auths,
+        vec![
+            format!("Bearer {KEY_B}"),
+            format!("Bearer {KEY_A}"),
+            format!("Bearer {KEY_A}"),
+            format!("Bearer {KEY_A}"),
+            format!("Bearer {KEY_B}"),
+        ],
+        "完整链路 Key2(429)→Key1→Key1(reset后)→Key1→Key2(Key1失效后)，Key2 零多余命中"
+    );
+
+    handle.shutdown();
+    drop(store);
+}

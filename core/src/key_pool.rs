@@ -3144,4 +3144,473 @@ mod tests {
         // 原套餐配额 429 判定本身不扩展 402。
         assert!(!is_quota_exhausted_error(402, b"insufficient_quota"));
     }
+    #[test]
+    fn reset_requal_unit_key2_reset_restores_candidacy_keeps_key1_and_allows_reselect() {
+        let mut pool = KeyPoolState::new();
+        let keys = [km("k1", 0, true), km("k2", 1, true)];
+        let cfg = cfg_all(&["k1", "k2"]);
+        let r_reset = T0 + 10_000;
+
+        // 初始 Key2 健康且 5h reset 更近，映射先在 Key2。
+        put(
+            &mut pool,
+            "k2",
+            vec![h5(Some(20), Some(r_reset))],
+            Provider::Glm,
+            T0,
+        );
+        put(
+            &mut pool,
+            "k1",
+            vec![h5(Some(20), Some(T0 + 3_600_000))],
+            Provider::Glm,
+            T0,
+        );
+        let body = json!({"prompt_cache_key": "reset-requal-s1"});
+        pool.commit_mapping("e", "m", &body, "k2", T0);
+
+        // Key2 5h 耗尽（reset 在 R）并记定时配额冷却 -> 健康 Key1 接管。
+        put(
+            &mut pool,
+            "k2",
+            vec![h5(Some(100), Some(r_reset))],
+            Provider::Glm,
+            T0 + 100,
+        );
+        pool.record_quota_cooldown("e", "k2", WindowKind::FiveHour, T0 + 100);
+        assert_eq!(
+            pool.select_key(&sp(Provider::Glm, &keys, &cfg, &body, T0 + 200)),
+            Some("k1".to_string()),
+            "Key2 5h 耗尽后应由健康 Key1 接管"
+        );
+
+        // now < reset：Key2 仍不可用。
+        assert_eq!(
+            pool.select_key(&sp(Provider::Glm, &keys, &cfg, &body, r_reset - 1)),
+            Some("k1".to_string())
+        );
+        let excl_k1: HashSet<String> = ["k1".to_string()].into_iter().collect();
+        assert_eq!(
+            pool.select_backup(
+                &sp(Provider::Glm, &keys, &cfg, &body, r_reset - 1),
+                &excl_k1
+            ),
+            None,
+            "now < reset 时 Key2 不得恢复候选资格"
+        );
+
+        // now == reset：Key2 恢复候选资格，但 Key1 健康保持不强制回切。
+        assert_eq!(
+            pool.select_key(&sp(Provider::Glm, &keys, &cfg, &body, r_reset)),
+            Some("k1".to_string()),
+            "reset 到期只解除失效，不强制回切健康 Key1"
+        );
+        assert_eq!(
+            pool.select_backup(&sp(Provider::Glm, &keys, &cfg, &body, r_reset), &excl_k1),
+            Some("k2".to_string()),
+            "reset 到期后下一请求即恢复 Key2 候选资格（不等 30min IDLE）"
+        );
+
+        // now > reset：仍保持 Key1，Key2 仍在候选中。
+        assert_eq!(
+            pool.select_key(&sp(Provider::Glm, &keys, &cfg, &body, r_reset + 1)),
+            Some("k1".to_string())
+        );
+        assert_eq!(
+            pool.select_backup(
+                &sp(Provider::Glm, &keys, &cfg, &body, r_reset + 1),
+                &excl_k1
+            ),
+            Some("k2".to_string())
+        );
+
+        // 当前 Key1 失效（远未满 30min）：立即改选已恢复的 Key2。
+        put(
+            &mut pool,
+            "k1",
+            vec![h5(Some(100), Some(T0 + 3_600_000))],
+            Provider::Glm,
+            r_reset + 50,
+        );
+        assert_eq!(
+            pool.select_key(&sp(Provider::Glm, &keys, &cfg, &body, r_reset + 60)),
+            Some("k2".to_string()),
+            "当前 Key1 失效时应立即选到已恢复 Key2，不等 IDLE"
+        );
+
+        // 新映射在 Key1 失效时同样可选中已恢复 Key2。
+        let body_new = json!({"prompt_cache_key": "reset-requal-new"});
+        assert_eq!(
+            pool.select_key(&sp(Provider::Glm, &keys, &cfg, &body_new, r_reset + 70)),
+            Some("k2".to_string())
+        );
+
+        // 新轮快照确认恢复用量后，新会话按策略可选中 Key2。
+        put(
+            &mut pool,
+            "k1",
+            vec![h5(Some(80), Some(r_reset + 1_000_000))],
+            Provider::Glm,
+            r_reset + 100,
+        );
+        put(
+            &mut pool,
+            "k2",
+            vec![h5(Some(10), Some(r_reset + 500_000))],
+            Provider::Glm,
+            r_reset + 100,
+        );
+        let body_b3 = json!({"prompt_cache_key": "reset-requal-b3"});
+        assert_eq!(
+            pool.select_key(&sp(Provider::Glm, &keys, &cfg, &body_b3, r_reset + 150)),
+            Some("k2".to_string()),
+            "新会话按策略排序可选中已恢复且更优的 Key2"
+        );
+
+        // 30min 空闲边界：未满空闲不重排健康 Key1，满空闲按策略重选到更优 Key2。
+        let body_idle = json!({"prompt_cache_key": "reset-requal-idle"});
+        let t_idle = r_reset + 1_000;
+        put(
+            &mut pool,
+            "k1",
+            vec![h5(Some(80), Some(t_idle + 2_700_000))],
+            Provider::Glm,
+            t_idle,
+        );
+        put(
+            &mut pool,
+            "k2",
+            vec![h5(Some(10), Some(t_idle + 1_900_000))],
+            Provider::Glm,
+            t_idle,
+        );
+        // 两个独立会话分别验证：粘性命中会刷新 lastUsedAt，故不能用前一次探测结果去测同一会话的下一个空闲点。
+        let body_idle_pre = json!({"prompt_cache_key": "reset-requal-idle-pre"});
+        pool.commit_mapping("e", "m", &body_idle_pre, "k1", t_idle);
+        assert_eq!(
+            pool.select_key(&sp(
+                Provider::Glm,
+                &keys,
+                &cfg,
+                &body_idle_pre,
+                t_idle + IDLE_RESELECT_MS - 1,
+            )),
+            Some("k1".to_string()),
+            "未满 30min 空闲不得因其他 Key 更优重排"
+        );
+        pool.commit_mapping("e", "m", &body_idle, "k1", t_idle);
+        assert_eq!(
+            pool.select_key(&sp(
+                Provider::Glm,
+                &keys,
+                &cfg,
+                &body_idle,
+                t_idle + IDLE_RESELECT_MS,
+            )),
+            Some("k2".to_string()),
+            "满 30min 空闲重选时按策略可选中已恢复 Key2"
+        );
+    }
+
+    #[test]
+    fn reset_requal_unit_boundaries_missing_unknown_failed_old_round_and_gen() {
+        let mut pool = KeyPoolState::new();
+        let keys = [km("k1", 0, true), km("k2", 1, true)];
+        let cfg = cfg_all(&["k1", "k2"]);
+        let r_reset = T0 + 5_000;
+
+        put(
+            &mut pool,
+            "k2",
+            vec![h5(Some(100), Some(r_reset))],
+            Provider::Glm,
+            T0,
+        );
+        pool.record_quota_cooldown("e", "k2", WindowKind::FiveHour, T0);
+
+        let eff_at = |now: i64| {
+            effective_windows(pool.snapshot("e", "k2").unwrap(), now)
+                .into_iter()
+                .find(|w| w.kind == WindowKind::FiveHour)
+                .unwrap()
+        };
+        assert!(eff_at(r_reset - 1).exhausted);
+        assert!(!eff_at(r_reset).exhausted);
+        assert_eq!(eff_at(r_reset).remaining_ratio, None);
+        assert!(!eff_at(r_reset + 1).exhausted);
+        assert_eq!(eff_at(r_reset + 1).remaining_ratio, None);
+
+        assert!(pool.key_has_active_cooldown("e", "k2", r_reset - 1));
+        assert!(
+            !pool.key_has_active_cooldown("e", "k2", r_reset),
+            "now == reset 冷却与窗口同边界解除"
+        );
+        assert!(!pool.key_has_active_cooldown("e", "k2", r_reset + 1));
+
+        // 失败快照不阻止 resetAt 到期恢复；恢复前仍不误判可用。
+        pool.put_snapshot(
+            "e",
+            "k2",
+            Vec::new(),
+            "查询失败：timeout".to_string(),
+            None,
+            Provider::Glm,
+            r_reset - 100,
+        );
+        let excl_k1: HashSet<String> = ["k1".to_string()].into_iter().collect();
+        assert_eq!(
+            pool.select_backup(
+                &sp(
+                    Provider::Glm,
+                    &keys,
+                    &cfg,
+                    &json!({"prompt_cache_key":"b-now"}),
+                    r_reset - 1
+                ),
+                &excl_k1
+            ),
+            None
+        );
+        assert_eq!(
+            pool.select_backup(
+                &sp(
+                    Provider::Glm,
+                    &keys,
+                    &cfg,
+                    &json!({"prompt_cache_key":"b-now"}),
+                    r_reset
+                ),
+                &excl_k1
+            ),
+            Some("k2".to_string()),
+            "失败/旧快照不得让 resetAt 已到的 Key 永久失效"
+        );
+
+        // 缺失快照、未知 pct 快照、空窗口快照均不误判耗尽。
+        let mut p_missing = KeyPoolState::new();
+        assert_eq!(
+            p_missing.select_backup(
+                &sp(Provider::Glm, &keys, &cfg, &json!({}), T0),
+                &HashSet::new()
+            ),
+            Some("k1".to_string())
+        );
+        assert_eq!(
+            p_missing.select_backup(
+                &sp(Provider::Glm, &keys, &cfg, &json!({}), T0),
+                &HashSet::from(["k1".to_string()])
+            ),
+            Some("k2".to_string()),
+            "缺失快照的 Key2 不应被判耗尽排除"
+        );
+        put(
+            &mut p_missing,
+            "k2",
+            vec![h5(None, Some(T0 + 50_000))],
+            Provider::Glm,
+            T0,
+        );
+        assert_eq!(
+            p_missing.select_backup(
+                &sp(Provider::Glm, &keys, &cfg, &json!({}), T0),
+                &HashSet::from(["k1".to_string()])
+            ),
+            Some("k2".to_string()),
+            "pct 未知的未来 reset 窗口不得误判耗尽"
+        );
+        put(&mut p_missing, "k2", Vec::new(), Provider::Glm, T0);
+        assert_eq!(
+            p_missing.select_backup(
+                &sp(Provider::Glm, &keys, &cfg, &json!({}), T0),
+                &HashSet::from(["k1".to_string()])
+            ),
+            Some("k2".to_string()),
+            "成功空窗口结果不得误判耗尽"
+        );
+
+        // 无 reset 冷却仍按原规则：失败轮询不解除，更晚成功快照才解除。
+        let mut p_cd = KeyPoolState::new();
+        put(
+            &mut p_cd,
+            "k2",
+            vec![h5(Some(100), None)],
+            Provider::Glm,
+            T0,
+        );
+        p_cd.record_quota_cooldown("e", "k2", WindowKind::FiveHour, T0);
+        p_cd.put_snapshot(
+            "e",
+            "k2",
+            Vec::new(),
+            "查询失败".into(),
+            None,
+            Provider::Glm,
+            T0 + 100,
+        );
+        assert_eq!(
+            p_cd.select_backup(
+                &sp(
+                    Provider::Glm,
+                    &keys[1..],
+                    &cfg_all(&["k2"]),
+                    &json!({}),
+                    T0 + 200
+                ),
+                &HashSet::new()
+            ),
+            None,
+            "无 reset 冷却下仅候选 k2 时失败轮询不解除冷却，k2 仍不可选"
+        );
+        assert!(p_cd.key_has_active_cooldown("e", "k2", T0 + 200));
+        put(
+            &mut p_cd,
+            "k2",
+            vec![h5(Some(50), None)],
+            Provider::Glm,
+            T0 + 300,
+        );
+        assert!(
+            !p_cd.key_has_active_cooldown("e", "k2", T0 + 301),
+            "更晚成功快照正常解除无 reset 冷却"
+        );
+
+        // 旧轮次与旧代次拒绝覆盖已恢复状态。
+        let r1 = pool.begin_poll_round("e");
+        let r2 = pool.begin_poll_round("e");
+        assert!(pool.commit_poll_round("e", r2, |p| {
+            p.put_snapshot(
+                "e",
+                "k2",
+                vec![h5(Some(10), Some(r_reset + 50_000))],
+                "ok".into(),
+                Some(r_reset + 200),
+                Provider::Glm,
+                r_reset + 200,
+            );
+        }));
+        assert!(
+            !pool.commit_poll_round("e", r1, |p| {
+                p.put_snapshot(
+                    "e",
+                    "k2",
+                    vec![h5(Some(100), Some(r_reset + 50_000))],
+                    "ok".into(),
+                    Some(r_reset + 210),
+                    Provider::Glm,
+                    r_reset + 210,
+                );
+            }),
+            "旧轮次不得覆盖新完成轮次"
+        );
+        assert!(
+            !pool
+                .snapshot("e", "k2")
+                .unwrap()
+                .windows
+                .iter()
+                .any(|w| w.exhausted),
+            "旧轮未把已恢复 Key 打回耗尽"
+        );
+
+        let old_gen = pool.key_generation("e", "k2");
+        pool.invalidate_credential("e", "k2");
+        assert!(!pool.put_snapshot_if_generation(
+            "e",
+            "k2",
+            old_gen,
+            vec![h5(Some(100), Some(r_reset + 50_000))],
+            "ok".into(),
+            Some(r_reset + 300),
+            Provider::Glm,
+            r_reset + 300,
+            None,
+        ));
+    }
+
+    #[test]
+    fn reset_requal_unit_all_unavailable_kimi_no_week_and_balance_untouched() {
+        let mut pool = KeyPoolState::new();
+        let keys = [km("k1", 0, true), km("k2", 1, true)];
+        let cfg = cfg_all(&["k1", "k2"]);
+        let r_reset = T0 + 50_000;
+        put(
+            &mut pool,
+            "k1",
+            vec![h5(Some(100), Some(r_reset))],
+            Provider::Glm,
+            T0,
+        );
+        put(
+            &mut pool,
+            "k2",
+            vec![h5(Some(100), Some(r_reset))],
+            Provider::Glm,
+            T0,
+        );
+        pool.record_quota_cooldown("e", "k1", WindowKind::FiveHour, T0);
+        pool.record_quota_cooldown("e", "k2", WindowKind::FiveHour, T0);
+        let body = json!({"prompt_cache_key": "reset-all-out"});
+        assert_eq!(
+            pool.select_key(&sp(Provider::Glm, &keys, &cfg, &body, T0 + 1)),
+            None
+        );
+        assert_eq!(
+            pool.select_backup(
+                &sp(Provider::Glm, &keys, &cfg, &body, T0 + 1),
+                &HashSet::new()
+            ),
+            None,
+            "全部候选不可用仍返回 None"
+        );
+
+        // Kimi 周额度不使用：即使响应带 100% 周行也不生成 week 窗口、不排除 Key。
+        let mut kp = KeyPoolState::new();
+        put(
+            &mut kp,
+            "k1",
+            vec![row(
+                "周额度",
+                Some(604_800),
+                Some(100),
+                Some(T0 + 9_999_999),
+            )],
+            Provider::Kimi,
+            T0,
+        );
+        assert!(
+            !kp.snapshot("e", "k1")
+                .unwrap()
+                .windows
+                .iter()
+                .any(|w| w.kind == WindowKind::Week),
+            "Kimi 不生成 week 窗口"
+        );
+        assert_eq!(
+            kp.select_key(&sp(
+                Provider::Kimi,
+                &keys[..1],
+                &cfg_all(&["k1"]),
+                &body,
+                T0 + 1
+            )),
+            Some("k1".to_string()),
+            "Kimi 周额度不参与排除或排序"
+        );
+
+        // DeepSeek 余额模式不受 Plan resetAt 重评逻辑影响。
+        let mut dp = KeyPoolState::new();
+        put_bal(&mut dp, "k1", 20.0, "CNY", Some(true), T0);
+        put_bal(&mut dp, "k2", 200.0, "CNY", Some(true), T0);
+        let db = json!({"prompt_cache_key": "ds-reset-untouched"});
+        assert_eq!(
+            dp.select_key(&spq(Provider::DeepSeek, &keys, &cfg, &db, T0, true)),
+            Some("k2".to_string())
+        );
+        put_bal(&mut dp, "k1", 500.0, "CNY", Some(true), r_reset);
+        assert_eq!(
+            dp.select_key(&spq(Provider::DeepSeek, &keys, &cfg, &db, r_reset, true)),
+            Some("k2".to_string()),
+            "DeepSeek 余额模式健康粘性不受任意时间推进影响"
+        );
+    }
 }
