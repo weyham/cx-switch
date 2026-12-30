@@ -31,49 +31,65 @@ fn query_one_key_with_fetch(
     query: Option<&balance::ResolvedQuery>,
     secret: Option<String>,
     fetch: &dyn Fn(&str, &str) -> Result<serde_json::Value, String>,
-) -> RouteBalance {
+) -> (RouteBalance, Option<balance::BalanceInfo>) {
     let Some(query) = query else {
-        return RouteBalance {
-            rows: Vec::new(),
-            status: "未配置用量查询".to_string(),
-            raw: None,
-            fetched_at_ms: None,
-        };
+        return (
+            RouteBalance {
+                rows: Vec::new(),
+                status: "未配置用量查询".to_string(),
+                raw: None,
+                fetched_at_ms: None,
+            },
+            None,
+        );
     };
     let auth = secret
         .filter(|k| !k.trim().is_empty())
         .map(|k| format!("Bearer {k}"));
     match auth {
-        None => RouteBalance {
-            rows: Vec::new(),
-            status: "未配置 API Key".to_string(),
-            raw: None,
-            fetched_at_ms: None,
-        },
-        Some(auth) => match fetch(&query.url, &auth) {
-            Ok(body) => {
-                let raw = serde_json::to_string_pretty(&body).ok();
-                match balance::parse_resolved(query, &body) {
-                    Ok(rows) => RouteBalance {
-                        rows,
-                        status: "ok".to_string(),
-                        raw,
-                        fetched_at_ms: Some(now_ms()),
-                    },
-                    Err(e) => RouteBalance {
-                        rows: Vec::new(),
-                        status: format!("解析失败：{e}"),
-                        raw,
-                        fetched_at_ms: None,
-                    },
-                }
-            }
-            Err(e) => RouteBalance {
+        None => (
+            RouteBalance {
                 rows: Vec::new(),
-                status: format!("查询失败：{e}"),
+                status: "未配置 API Key".to_string(),
                 raw: None,
                 fetched_at_ms: None,
             },
+            None,
+        ),
+        Some(auth) => match fetch(&query.url, &auth) {
+            Ok(body) => {
+                let raw = serde_json::to_string_pretty(&body).ok();
+                let balance_info = balance::parse_balance_info(&query.spec, &body, query.provider);
+                match balance::parse_resolved(query, &body) {
+                    Ok(rows) => (
+                        RouteBalance {
+                            rows,
+                            status: "ok".to_string(),
+                            raw,
+                            fetched_at_ms: Some(now_ms()),
+                        },
+                        balance_info,
+                    ),
+                    Err(e) => (
+                        RouteBalance {
+                            rows: Vec::new(),
+                            status: format!("解析失败：{e}"),
+                            raw,
+                            fetched_at_ms: None,
+                        },
+                        None,
+                    ),
+                }
+            }
+            Err(e) => (
+                RouteBalance {
+                    rows: Vec::new(),
+                    status: format!("查询失败：{e}"),
+                    raw: None,
+                    fetched_at_ms: None,
+                },
+                None,
+            ),
         },
     }
 }
@@ -212,6 +228,7 @@ pub(crate) fn poll_route_snapshot_with_outcome(
         write_to_pool: bool,
         query_tag: Option<String>,
         res: RouteBalance,
+        balance_info: Option<balance::BalanceInfo>,
     }
     let mut fetched: Vec<KeyPollItem> = Vec::new();
     for km in keys_meta.iter().filter(|km| km.enabled) {
@@ -227,13 +244,14 @@ pub(crate) fn poll_route_snapshot_with_outcome(
         let query_tag = query
             .as_ref()
             .map(|q| halcyon_core::key_pool::query_descriptor_tag(q, provider));
-        let res = query_one_key_with_fetch(query.as_ref(), secret, fetch);
+        let (res, balance_info) = query_one_key_with_fetch(query.as_ref(), secret, fetch);
         fetched.push(KeyPollItem {
             km: km.clone(),
             gen_at_start,
             write_to_pool,
             query_tag,
             res,
+            balance_info,
         });
     }
 
@@ -265,6 +283,9 @@ pub(crate) fn poll_route_snapshot_with_outcome(
                     slot_last[idx] = p
                         .snapshot(&route.name, &item.km.id)
                         .map(|s| (s.rows.clone(), s.fetched_at_ms));
+                }
+                if wrote && item.res.fetched_at_ms.is_some() {
+                    p.set_snapshot_balance(&route.name, &item.km.id, item.balance_info.clone());
                 }
             }
         })
@@ -1693,5 +1714,129 @@ mod tests {
         );
         // 同时验证 pool 快照 default pct 与缓存展示的 5h 行一致。
         assert_eq!(pct_of_rb(&cache.lock().unwrap()["k1"]), pool_pct);
+    }
+    #[test]
+    fn ds_balance_poll_populates_structured_balance_and_preserves_on_failure() {
+        let tmp = TmpDir::new();
+        let mut store = halcyon_core::secrets::SecretsStore::empty(tmp.path().join("secrets.json"));
+        store
+            .set_for_key("ds", "default", "sk-ds-default-1")
+            .unwrap();
+        store.set_for_key("ds", "k2", "sk-ds-two-2222").unwrap();
+        let secrets = Mutex::new(store);
+
+        let mut entries = std::collections::BTreeMap::new();
+        entries.insert(
+            "ds".to_string(),
+            halcyon_core::config::UpstreamEntry {
+                display_name: "DS".to_string(),
+                enabled: true,
+                preset: Some(Preset::DeepSeek),
+                upstream: "https://api.deepseek.com/v1".to_string(),
+                models: vec![EntryModel {
+                    id: "deepseek-chat".to_string(),
+                    ..Default::default()
+                }],
+                keys: Some(vec![
+                    EntryKeyMeta {
+                        id: "default".to_string(),
+                        label: "默认".to_string(),
+                        enabled: true,
+                        priority: 0,
+                    },
+                    EntryKeyMeta {
+                        id: "k2".to_string(),
+                        label: "第二".to_string(),
+                        enabled: true,
+                        priority: 1,
+                    },
+                ]),
+                balance: Some(BalanceCfg {
+                    url: Some("https://api.deepseek.com/user/balance".to_string()),
+                    template: Some("deepseek".to_string()),
+                    custom: None,
+                }),
+                ..Default::default()
+            },
+        );
+        let resolved = halcyon_core::config::ResolvedConfig::try_from(Config {
+            entries,
+            ..Default::default()
+        })
+        .unwrap();
+        let route = resolved.routes.into_iter().next().unwrap();
+        let pool = halcyon_core::key_pool::KeyPoolState::shared();
+
+        let fetch_ok = |_url: &str, auth: &str| -> Result<serde_json::Value, String> {
+            if auth == "Bearer sk-ds-default-1" {
+                Ok(
+                    serde_json::json!({"is_available": true, "balance_infos": [{"currency": "CNY", "total_balance": "42.75"}]}),
+                )
+            } else {
+                Ok(
+                    serde_json::json!({"is_available": true, "balance_infos": [{"currency": "CNY", "total_balance": "120.00"}]}),
+                )
+            }
+        };
+        let top = poll_route_snapshot(&route, &secrets, &pool, &fetch_ok);
+        assert_eq!(top.status, "ok");
+        {
+            let p = pool.lock().unwrap();
+            let b1 = p
+                .snapshot("ds", "default")
+                .unwrap()
+                .balance
+                .clone()
+                .unwrap();
+            assert_eq!(b1.amount, 42.75);
+            assert_eq!(b1.currency, "CNY");
+            assert_eq!(b1.available, Some(true));
+            let b2 = p.snapshot("ds", "k2").unwrap().balance.clone().unwrap();
+            assert_eq!(b2.amount, 120.0);
+        }
+
+        // 暂时失败轮询：保留上次已知余额。
+        let fetch_err = |_url: &str, _auth: &str| -> Result<serde_json::Value, String> {
+            Err("mock network timeout".to_string())
+        };
+        poll_route_snapshot(&route, &secrets, &pool, &fetch_err);
+        {
+            let p = pool.lock().unwrap();
+            assert_eq!(
+                p.snapshot("ds", "default")
+                    .unwrap()
+                    .balance
+                    .as_ref()
+                    .map(|b| b.amount),
+                Some(42.75)
+            );
+            assert_eq!(
+                p.snapshot("ds", "k2")
+                    .unwrap()
+                    .balance
+                    .as_ref()
+                    .map(|b| b.amount),
+                Some(120.0)
+            );
+        }
+
+        // 新一轮成功查询明确 is_available=false / 余额 0：结构化字段同步更新。
+        let fetch_zero = |_url: &str, _auth: &str| -> Result<serde_json::Value, String> {
+            Ok(
+                serde_json::json!({"is_available": false, "balance_infos": [{"currency": "CNY", "total_balance": "0.00"}]}),
+            )
+        };
+        poll_route_snapshot(&route, &secrets, &pool, &fetch_zero);
+        {
+            let p = pool.lock().unwrap();
+            let b1 = p
+                .snapshot("ds", "default")
+                .unwrap()
+                .balance
+                .clone()
+                .unwrap();
+            assert_eq!(b1.amount, 0.0);
+            assert_eq!(b1.available, Some(false));
+        }
     }
 }

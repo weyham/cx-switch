@@ -804,6 +804,55 @@ pub fn parse(provider: Provider, body: &Value) -> Result<Vec<QuotaRow>, String> 
     }
 }
 
+/// 余额制提供商的结构化余额证据（直接取自响应字段，绝不从 `detail` 等展示文本反推）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct BalanceInfo {
+    /// 总可用余额数值（`total_balance`，支持 JSON 数字或数字字符串）。
+    pub amount: f64,
+    /// 币种代码（trim 后大写，如 `CNY` / `USD`）。
+    pub currency: String,
+    /// 上游明确可用标志（`is_available`）；字段缺失为 `None`，不当作不可用。
+    pub available: Option<bool>,
+}
+
+/// 解析余额制路由的结构化余额：复用声明式模板的条目定位路径（`sources[0].rows_path`）
+/// 与 `eval_path` 字段路径求值读取 `total_balance` / `currency` / `is_available`。
+/// 仅 `Provider::DeepSeek` 走该余额证据；关键数值或币种缺失/非有限数返回 `None`（余额未知）。
+pub fn parse_balance_info(
+    spec: &CustomSpec,
+    body: &Value,
+    provider: Provider,
+) -> Option<BalanceInfo> {
+    if provider != Provider::DeepSeek {
+        return None;
+    }
+    let rows_path = spec
+        .sources
+        .first()
+        .and_then(|s| s.rows_path.as_deref())
+        .unwrap_or("balance_infos[0]");
+    let entry = eval_path(body, body, rows_path)?;
+    let amount = num(entry.get("total_balance")).filter(|v| v.is_finite())?;
+    let currency = entry
+        .get("currency")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_ascii_uppercase();
+    let avail_path = spec
+        .flag_suffix
+        .iter()
+        .find(|f| f.path.ends_with("is_available"))
+        .map(|f| f.path.as_str())
+        .unwrap_or("/is_available");
+    let available = eval_path(body, entry, avail_path).and_then(Value::as_bool);
+    Some(BalanceInfo {
+        amount,
+        currency,
+        available,
+    })
+}
+
 fn kimi_count_row(label: &str, obj: &Value, window_secs: u64) -> Option<QuotaRow> {
     let limit = num(obj.get("limit"))?;
     if !limit.is_finite() || limit <= 0.0 {

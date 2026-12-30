@@ -942,14 +942,21 @@ fn forward_pool_request(
             Err(detail) => return send_upstream_connect_error(stream, &detail),
         };
         let status = resp.status().as_u16();
-        if !switched && status == 429 {
+        // 尚未向客户端写出任何字节时，仅套餐配额 429 或 DeepSeek 明确余额不足允许评估一次切换。
+        if !switched
+            && (status == 429 || (provider == crate::balance::Provider::DeepSeek && status >= 400))
+        {
             let resp_hdrs = resp_headers(&resp);
             let mut body_bytes = Vec::new();
             let reader = resp.into_body().into_reader();
             let _ = reader
                 .take((ERROR_BODY_LIMIT + 1) as u64)
                 .read_to_end(&mut body_bytes);
-            if crate::key_pool::is_quota_exhausted_error(status, &body_bytes) {
+            let is_plan_quota =
+                status == 429 && crate::key_pool::is_quota_exhausted_error(status, &body_bytes);
+            let is_balance_insufficient =
+                crate::key_pool::is_balance_insufficient_error(provider, status, &body_bytes);
+            if is_plan_quota || is_balance_insufficient {
                 let now_ms = now_epoch_ms();
                 // 在同一 KeyPool 锁内完成代次复核与冷却写入/备用选择，杜绝检查与写入间换 Key。
                 let (generation_current, backup) = {
@@ -957,14 +964,18 @@ fn forward_pool_request(
                     if pool.key_generation(&route.name, &chosen) != attempt_gen {
                         (false, None)
                     } else {
-                        let snap = pool.snapshot(&route.name, &chosen).cloned();
-                        let kind = crate::key_pool::infer_quota_window_kind(
-                            &body_bytes,
-                            provider,
-                            snap.as_ref(),
-                            now_ms,
-                        );
-                        pool.record_quota_cooldown(&route.name, &chosen, kind, now_ms);
+                        if is_balance_insufficient {
+                            pool.record_balance_cooldown(&route.name, &chosen, now_ms);
+                        } else {
+                            let snap = pool.snapshot(&route.name, &chosen).cloned();
+                            let kind = crate::key_pool::infer_quota_window_kind(
+                                &body_bytes,
+                                provider,
+                                snap.as_ref(),
+                                now_ms,
+                            );
+                            pool.record_quota_cooldown(&route.name, &chosen, kind, now_ms);
+                        }
                         let exclude: HashSet<String> = [chosen.clone()].into_iter().collect();
                         let b = pool.select_backup(
                             &SelectParams {
@@ -1018,7 +1029,7 @@ fn forward_pool_request(
                 );
                 return send_buffered_body(stream, req, ctx, route, status, resp_hdrs, body_bytes);
             }
-            // 非配额 429（如 RPM 限流）：绝不切换，原样回传。
+            // 非配额 429 / 非余额不足错误（RPM 限流、400/401/403 等）：绝不切换，原样回传。
             record_recent_key_label(
                 ctx,
                 parsed_body,

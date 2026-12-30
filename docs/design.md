@@ -860,6 +860,28 @@ apply 三个入口都是 async，不阻塞 UI 线程。
   （序号前进），不猜固定周期。仅当响应尚未向客户端写出任何字节时允许切换最多一次；备用请求成功（HTTP < 400）后才把
   粘性映射更新为备用 Key，备用失败保留原映射（旧 Key 因错误冷却在后续选择中回避）并直接回传备用响应。所有其他 Key 均冷却
   或无可用备用时，向客户端原样回传本次原始配额错误状态、响应体与上游恢复头（如 `Retry-After`）。
+- **余额制（DeepSeek）多 Key 路由（与套餐 Plan 模式严格分离）**：
+  - **模式与结构化证据**：仅当路由额度语义提供商为 DeepSeek（`template="deepseek"`、DeepSeek 预设或自动识别 `api.deepseek.com`）
+    时进入余额模式；Kimi/GLM 等继续走 Plan 月/周/5h 窗口逻辑（一行不改），Unknown 或关闭用量查询（`template="none"`）不误判余额。
+    共享快照在原有 `seq` / `fetchedAtMs` / `query_tag` 之上附带结构化 `BalanceInfo { amount, currency, available }`，
+    复用声明式模板的 `rows_path` 与 `eval_path` 直接从 `balance_infos` 条目 `total_balance`、`currency` 与根级 `is_available` 解析，
+    **绝不从 `detail`（如 `¥110.00`）展示文本反推**。同凭据同查询暂时失败保留上次成功余额，查询上下文或凭据变更后不沿用；
+    路由本身绝不发起余额查询请求，也不引入额外 UI 配置、估算成本或低余额 reserve 阈值。
+  - **资格与粘性**：在 `enabled`、已配置、无活动冷却之外，仅当存在结构化余额证据且 `available == Some(false)` 或 `amount <= 0` 时排除；
+    余额未知（`None` 或 `available` 字段缺失）不视为耗尽，不能因此切换健康映射。普通与临时映射仍须在当前合格候选集合内才保持粘性：
+    健康小余额映射即使其他 Key 余额更大也保持不切换；当前映射 Key 余额变 0、`available=false` 或进入冷却而离开候选集时，
+    下一次选择立即改选剩余最优（无需先打一次旧 Key）；全部候选不合格返回 `None`（fail closed）。
+  - **排序、基准币种与临时映射**：仅在新建映射、当前映射失效、既有空闲（30 分钟）重选或临时映射转正重选时排序，同币种内 `amount` 大者优先，
+    `priority` 与 `keyId` 仅作决胜。余额排序的基准币种：当前映射 Key 的币种在合格候选中仍有可用项则优先沿用；否则（含当前币种已无合格候选）
+    回退到候选中 `priority` 最小（再按 `keyId`）且已知余额 Key 的币种。不同币种从不按数值直接比较、不换算汇率：基准币种组排在非基准币种组之前，
+    非基准币种之间不比较金额而按 `priority`、`keyId` 排序；已知可用余额组排在余额未知组之前（未知余额按 `priority`、`keyId`），
+    排序键为纯字典序元组保证全序传递。余额模式下「有效额度证据」指候选中存在已知结构化余额：无快照时新建映射为 `provisional`，
+    首轮有效余额快照后下一次 `select_key` 按上述策略纠正一次并转为正常粘性；失败查询保持 `provisional`；未开启查询的入口不标 `provisional`。
+  - **余额不足错误与一次切换**：仅 DeepSeek 路由在 HTTP `402` 或 `400`/`429` 响应体明确含 `insufficient balance` / `insufficient_balance` /
+    `balance_insufficient` / `余额不足` 时识别为余额不足；普通 400、RPM 限流 429、401/403/413/5xx、已开始的流式输出，以及非 DeepSeek 路由的 402，
+    一律不切换。识别后给该 Key 记无固定周期冷却（`seq` 前进且 `fetched_at_ms` 严格晚于冷却时刻的成功快照后解除，解除后仍受余额资格复核），
+    尚未向客户端写出任何字节时最多切换一次备用 Key。凭据代次保护（在途旧凭据结果不写冷却/映射）、备用成功（HTTP < 400）才 `commit_mapping`、
+    备用失败保留原映射并回传备用响应、无备用时原样回传原始状态/正文/`Retry-After` 与最近 Key `label` 记录规则均与套餐路径一致。
 - **安全与兼容**：每次转发（含重试）都剥离入站 `authorization` / `chatgpt-account-id` / `x-api-key` / `api-key`
   与 hop-by-hop 头，以当前选中的池化 Key 替换 `Authorization: Bearer ...`，绝不透传官方 token 或 `PROXY_MANAGED`。
   无 `keys` 的旧单 Key 路由走原代码路径，行为、模型目录、`/health` 与 `kimi2` 独立入口均不变。

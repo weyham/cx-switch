@@ -1475,3 +1475,487 @@ fn p12_tcp_same_session_5h_exhausted_key2_switches_direct_to_key1_no_extra_hit()
     handle.shutdown();
     drop(store);
 }
+fn ds_build_cfg(upstream_addr: SocketAddr, keys: Vec<EntryKeyMeta>) -> ResolvedConfig {
+    let mut entries = BTreeMap::new();
+    entries.insert(
+        "pool".to_string(),
+        UpstreamEntry {
+            display_name: "DeepSeekPool".to_string(),
+            enabled: true,
+            preset: Some(Preset::DeepSeek),
+            upstream: format!("http://{upstream_addr}/v1"),
+            models: vec![EntryModel {
+                id: "deepseek-chat".to_string(),
+                ..Default::default()
+            }],
+            keys: Some(keys),
+            balance: Some(BalanceCfg {
+                url: Some(format!("http://{upstream_addr}/user/balance")),
+                template: Some("deepseek".to_string()),
+                custom: None,
+            }),
+            ..Default::default()
+        },
+    );
+    ResolvedConfig::try_from(Config {
+        listen: "127.0.0.1:0".to_string(),
+        entries,
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+fn ds_put_bal(
+    pool: &halcyon_core::key_pool::SharedKeyPool,
+    kid: &str,
+    amount: f64,
+    currency: &str,
+    available: Option<bool>,
+) {
+    let now = now_ms();
+    let mut p = pool.lock().unwrap();
+    p.put_snapshot(
+        "pool",
+        kid,
+        Vec::new(),
+        "ok".to_string(),
+        Some(now),
+        halcyon_core::balance::Provider::DeepSeek,
+        now,
+    );
+    p.set_snapshot_balance(
+        "pool",
+        kid,
+        Some(halcyon_core::balance::BalanceInfo {
+            amount,
+            currency: currency.to_string(),
+            available,
+        }),
+    );
+}
+
+fn ds_start_pool(
+    cfg: ResolvedConfig,
+    secrets: &[(&str, &str)],
+) -> (server::ServerHandle, halcyon_core::key_pool::SharedKeyPool) {
+    let handle = server::start_with_secrets(cfg, None, HashMap::new()).unwrap();
+    let pool = KeyPoolState::shared();
+    let mut ps = HashMap::new();
+    for (kid, secret) in secrets {
+        ps.insert(("pool".to_string(), kid.to_string()), secret.to_string());
+    }
+    handle.configure_pool(pool.clone(), ps);
+    (handle, pool)
+}
+
+fn ds_model_auths(mock: &MockUpstream) -> Vec<String> {
+    mock.requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path == "/v1/responses")
+        .filter_map(|r| r.authorization.clone())
+        .collect()
+}
+
+#[test]
+fn ds_balance_tcp_first_and_sticky_then_zero_switch_no_extra_hits_and_recent_label() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mock = start_mock(|req| match req.authorization.as_deref() {
+        Some(a) if a == format!("Bearer {KEY_A}").as_str() => {
+            MockReply::json(200, r#"{"servedBy":"A"}"#)
+        }
+        Some(a) if a == format!("Bearer {KEY_B}").as_str() => {
+            MockReply::json(200, r#"{"servedBy":"B"}"#)
+        }
+        _ => MockReply::json(401, r#"{"error":"unexpected key"}"#),
+    });
+    let keys = vec![
+        EntryKeyMeta {
+            id: "default".to_string(),
+            label: "一号 Key".to_string(),
+            enabled: true,
+            priority: 0,
+        },
+        EntryKeyMeta {
+            id: "k2".to_string(),
+            label: "二号 Key".to_string(),
+            enabled: true,
+            priority: 1,
+        },
+    ];
+    let cfg = ds_build_cfg(mock.addr, keys);
+    assert_eq!(
+        halcyon_core::balance::route_provider(&cfg.routes[0]),
+        halcyon_core::balance::Provider::DeepSeek
+    );
+    let (handle, pool) = ds_start_pool(cfg, &[("default", KEY_A), ("k2", KEY_B)]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(
+        halcyon_core::recent_key_usage::RecentKeyUsageStore::for_data_dir(dir.path()),
+    );
+    handle.configure_recent_key_usage(store.clone());
+
+    ds_put_bal(&pool, "default", 50.0, "CNY", Some(true));
+    ds_put_bal(&pool, "k2", 200.0, "CNY", Some(true));
+    let tid = uuid::Uuid::new_v4().to_string();
+    let body =
+        serde_json::json!({"model":"hcy-pool/deepseek-chat","prompt_cache_key":tid,"input":"ping"});
+
+    let (s1, _, b1) = http_post_proxy(handle.addr(), &body, &[]);
+    assert_eq!(s1, 200);
+    assert!(String::from_utf8_lossy(&b1).contains(r#""servedBy":"B""#));
+    assert_eq!(store.label_for(&tid, "pool").as_deref(), Some("二号 Key"));
+
+    let (s2, _, _) = http_post_proxy(handle.addr(), &body, &[]);
+    assert_eq!(s2, 200);
+    assert_eq!(store.label_for(&tid, "pool").as_deref(), Some("二号 Key"));
+
+    // Key2 余额变 0：下一次同会话直接切 Key1，不再先打一次 Key2。
+    ds_put_bal(&pool, "k2", 0.0, "CNY", Some(true));
+    let (s3, _, b3) = http_post_proxy(handle.addr(), &body, &[]);
+    assert_eq!(s3, 200);
+    assert!(String::from_utf8_lossy(&b3).contains(r#""servedBy":"A""#));
+    assert_eq!(store.label_for(&tid, "pool").as_deref(), Some("一号 Key"));
+
+    let (s4, _, _) = http_post_proxy(handle.addr(), &body, &[]);
+    assert_eq!(s4, 200);
+    assert_eq!(store.label_for(&tid, "pool").as_deref(), Some("一号 Key"));
+
+    assert_eq!(
+        ds_model_auths(&mock),
+        vec![
+            format!("Bearer {KEY_B}"),
+            format!("Bearer {KEY_B}"),
+            format!("Bearer {KEY_A}"),
+            format!("Bearer {KEY_A}"),
+        ],
+        "Authorization 顺序与命中次数精确匹配，Key2 归零后零多余命中"
+    );
+    assert_eq!(
+        mock.balance_hits.load(Ordering::SeqCst),
+        0,
+        "路由不自行发余额查询"
+    );
+    handle.shutdown();
+    drop(store);
+}
+
+#[test]
+fn ds_balance_tcp_402_switches_once_commits_after_success_and_records_final_label() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mock = start_mock(|req| match req.authorization.as_deref() {
+        Some(a) if a == format!("Bearer {KEY_A}").as_str() => MockReply::json(
+            402,
+            r#"{"error":{"message":"Insufficient Balance","type":"insufficient_balance","code":"invalid_request_error"}}"#,
+        ),
+        Some(a) if a == format!("Bearer {KEY_B}").as_str() => {
+            MockReply::json(200, r#"{"servedBy":"B"}"#)
+        }
+        _ => MockReply::json(401, r#"{"error":"unexpected key"}"#),
+    });
+    let keys = vec![
+        EntryKeyMeta {
+            id: "k1".to_string(),
+            label: "余额一号".to_string(),
+            enabled: true,
+            priority: 0,
+        },
+        EntryKeyMeta {
+            id: "k2".to_string(),
+            label: "余额二号".to_string(),
+            enabled: true,
+            priority: 1,
+        },
+    ];
+    let cfg = ds_build_cfg(mock.addr, keys);
+    let (handle, pool) = ds_start_pool(cfg, &[("k1", KEY_A), ("k2", KEY_B)]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(
+        halcyon_core::recent_key_usage::RecentKeyUsageStore::for_data_dir(dir.path()),
+    );
+    handle.configure_recent_key_usage(store.clone());
+
+    // k1 余额更多先被选中，但上游明确 402 余额不足 → 切换一次到 k2 并 commit。
+    ds_put_bal(&pool, "k1", 100.0, "CNY", Some(true));
+    ds_put_bal(&pool, "k2", 80.0, "CNY", Some(true));
+    let tid = uuid::Uuid::new_v4().to_string();
+    let body =
+        serde_json::json!({"model":"hcy-pool/deepseek-chat","prompt_cache_key":tid,"input":"ping"});
+
+    let (s1, _, b1) = http_post_proxy(handle.addr(), &body, &[]);
+    assert_eq!(
+        s1,
+        200,
+        "402 应切换备用 Key，实际 body={}",
+        String::from_utf8_lossy(&b1)
+    );
+    assert!(String::from_utf8_lossy(&b1).contains(r#""servedBy":"B""#));
+    assert_eq!(
+        ds_model_auths(&mock),
+        vec![format!("Bearer {KEY_A}"), format!("Bearer {KEY_B}")],
+        "首次 402 + 备用一次 = 精确 2 次上游请求"
+    );
+    assert_eq!(
+        pool.lock()
+            .unwrap()
+            .current_mapping("pool", &body, "deepseek-chat")
+            .as_deref(),
+        Some("k2"),
+        "备用成功后才 commit 新映射"
+    );
+    assert!(pool
+        .lock()
+        .unwrap()
+        .key_has_active_cooldown("pool", "k1", now_ms()));
+    assert_eq!(store.label_for(&tid, "pool").as_deref(), Some("余额二号"));
+
+    let (s2, _, _) = http_post_proxy(handle.addr(), &body, &[]);
+    assert_eq!(s2, 200);
+    assert_eq!(
+        ds_model_auths(&mock),
+        vec![
+            format!("Bearer {KEY_A}"),
+            format!("Bearer {KEY_B}"),
+            format!("Bearer {KEY_B}"),
+        ],
+        "切换成功后下次直接命中 k2，不再打 k1"
+    );
+    assert_eq!(store.label_for(&tid, "pool").as_deref(), Some("余额二号"));
+
+    handle.shutdown();
+    drop(store);
+}
+
+#[test]
+fn ds_balance_tcp_402_backup_fail_keeps_old_mapping_and_records_final_label() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mock = start_mock(|req| match req.authorization.as_deref() {
+        Some(a) if a == format!("Bearer {KEY_A}").as_str() => {
+            MockReply::json(402, r#"{"error":{"message":"Balance empty from A"}}"#)
+        }
+        Some(a) if a == format!("Bearer {KEY_B}").as_str() => {
+            MockReply::json(402, r#"{"error":{"message":"Balance empty from B"}}"#)
+        }
+        _ => MockReply::json(401, "unknown key"),
+    });
+    let keys = vec![
+        EntryKeyMeta {
+            id: "k1".to_string(),
+            label: "首选 Key".to_string(),
+            enabled: true,
+            priority: 0,
+        },
+        EntryKeyMeta {
+            id: "k2".to_string(),
+            label: "备用 Key".to_string(),
+            enabled: true,
+            priority: 1,
+        },
+    ];
+    let cfg = ds_build_cfg(mock.addr, keys);
+    let (handle, pool) = ds_start_pool(cfg, &[("k1", KEY_A), ("k2", KEY_B)]);
+    ds_put_bal(&pool, "k1", 100.0, "CNY", Some(true));
+    ds_put_bal(&pool, "k2", 50.0, "CNY", Some(true));
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(
+        halcyon_core::recent_key_usage::RecentKeyUsageStore::for_data_dir(dir.path()),
+    );
+    handle.configure_recent_key_usage(store.clone());
+
+    let tid = uuid::Uuid::new_v4().to_string();
+    let body =
+        serde_json::json!({"model":"hcy-pool/deepseek-chat","prompt_cache_key":tid,"input":"x"});
+    let (status, _, got) = http_post_proxy(handle.addr(), &body, &[]);
+    assert_eq!(status, 402);
+    assert!(
+        String::from_utf8_lossy(&got).contains("from B"),
+        "最多切换一次后回传备用响应：{}",
+        String::from_utf8_lossy(&got)
+    );
+    assert_eq!(
+        ds_model_auths(&mock),
+        vec![format!("Bearer {KEY_A}"), format!("Bearer {KEY_B}")],
+        "首次 + 最多一次切换 = 2 次上游调用，不二次重试"
+    );
+    assert_eq!(
+        pool.lock()
+            .unwrap()
+            .current_mapping("pool", &body, "deepseek-chat")
+            .as_deref(),
+        Some("k1"),
+        "备用未成功（非 <400）不 commit 映射到备用 Key"
+    );
+    // 本次上游最终响应由备用 k2 产生：recent label 记录实际最终响应的 Key label。
+    assert_eq!(store.label_for(&tid, "pool").as_deref(), Some("备用 Key"));
+
+    handle.shutdown();
+    drop(store);
+}
+
+#[test]
+fn ds_balance_tcp_non_balance_errors_and_402_no_backup_and_non_ds_402() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mode: Arc<Mutex<(u16, String)>> = Arc::new(Mutex::new((
+        400,
+        r#"{"error":{"message":"bad"}}"#.to_string(),
+    )));
+    let mode_bg = mode.clone();
+    let mock = start_mock(move |req| {
+        let Some(auth) = req.authorization.as_deref() else {
+            return MockReply::json(401, "no auth");
+        };
+        if auth == format!("Bearer {KEY_A}") {
+            let m = mode_bg.lock().unwrap();
+            let mut r = MockReply::json(m.0, &m.1);
+            if m.0 == 402 {
+                r.extra.push(("Retry-After".to_string(), "77".to_string()));
+            }
+            r
+        } else {
+            MockReply::json(200, r#"{"servedBy":"SHOULD_NOT_SWITCH"}"#)
+        }
+    });
+    let keys = vec![
+        EntryKeyMeta {
+            id: "k1".to_string(),
+            label: "首选 Key".to_string(),
+            enabled: true,
+            priority: 0,
+        },
+        EntryKeyMeta {
+            id: "k2".to_string(),
+            label: "备用 Key".to_string(),
+            enabled: true,
+            priority: 1,
+        },
+    ];
+    // 故意不配置 k2 的 secret：备用始终不可选，便于精确验证 402 无备用与错误不切换。
+    let cfg = ds_build_cfg(mock.addr, keys);
+    let (handle, pool) = ds_start_pool(cfg, &[("k1", KEY_A)]);
+    ds_put_bal(&pool, "k1", 100.0, "CNY", Some(true));
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(
+        halcyon_core::recent_key_usage::RecentKeyUsageStore::for_data_dir(dir.path()),
+    );
+    handle.configure_recent_key_usage(store.clone());
+
+    let non_balance = [
+        (
+            400u16,
+            r#"{"error":{"message":"Invalid request format"}}"#.to_string(),
+        ),
+        (
+            401,
+            r#"{"error":{"message":"Authentication Fails"}}"#.to_string(),
+        ),
+        (403, r#"{"error":{"message":"Forbidden"}}"#.to_string()),
+        (
+            429,
+            r#"{"error":{"message":"Rate limit reached","type":"rate_limit_reached"}}"#.to_string(),
+        ),
+        (500, r#"{"error":{"message":"Server error"}}"#.to_string()),
+    ];
+    for (code, body_str) in &non_balance {
+        *mode.lock().unwrap() = (*code, body_str.clone());
+        let before = ds_model_auths(&mock).len();
+        let tid = uuid::Uuid::new_v4().to_string();
+        let req_body = serde_json::json!({"model":"hcy-pool/deepseek-chat","prompt_cache_key":tid,"input":"x"});
+        let (st, _, got) = http_post_proxy(handle.addr(), &req_body, &[]);
+        assert_eq!(st, *code, "非余额错误 {code} 原样返回状态");
+        assert_eq!(String::from_utf8_lossy(&got), body_str.as_str());
+        let after = ds_model_auths(&mock);
+        assert_eq!(
+            after.len() - before,
+            1,
+            "非余额错误绝不切换（只 1 次上游调用）"
+        );
+        assert_eq!(
+            after.last().map(String::as_str),
+            Some(format!("Bearer {KEY_A}").as_str())
+        );
+        assert!(!pool
+            .lock()
+            .unwrap()
+            .key_has_active_cooldown("pool", "k1", now_ms()));
+        assert_eq!(store.label_for(&tid, "pool").as_deref(), Some("首选 Key"));
+    }
+
+    // 402 明确余额不足但无备用：原样回传原始 402、Retry-After 与正文，不记多余上游调用。
+    *mode.lock().unwrap() = (
+        402,
+        r#"{"error":{"message":"Insufficient Balance ORIGINAL"}}"#.to_string(),
+    );
+    // 无可用备用时原样保留 402 正文与 Retry-After 恢复头。
+    let before = ds_model_auths(&mock).len();
+    let tid402 = uuid::Uuid::new_v4().to_string();
+    let req402 =
+        serde_json::json!({"model":"hcy-pool/deepseek-chat","prompt_cache_key":tid402,"input":"x"});
+    let (st402, head402, got402) = http_post_proxy(handle.addr(), &req402, &[]);
+    assert_eq!(st402, 402);
+    assert!(String::from_utf8_lossy(&got402).contains("ORIGINAL"));
+    assert!(head402.to_ascii_lowercase().contains("retry-after: 77"));
+    assert_eq!(
+        ds_model_auths(&mock).len() - before,
+        1,
+        "无可用备用不反复尝试"
+    );
+
+    handle.shutdown();
+    drop(store);
+
+    // 对照：非 DeepSeek（Kimi Plan）收到 402 Insufficient Balance 不切换。
+    let mock_k = start_mock(|req| {
+        if req.authorization.as_deref() == Some(format!("Bearer {KEY_A}").as_str()) {
+            MockReply::json(402, r#"{"error":{"message":"Insufficient Balance"}}"#)
+        } else {
+            MockReply::json(200, r#"{"servedBy":"SHOULD_NOT_SWITCH"}"#)
+        }
+    });
+    let mut entries = BTreeMap::new();
+    entries.insert(
+        "pool".to_string(),
+        UpstreamEntry {
+            display_name: "KimiPool".to_string(),
+            enabled: true,
+            preset: Some(Preset::Kimi),
+            upstream: format!("http://{}/v1", mock_k.addr),
+            models: vec![EntryModel {
+                id: "m".to_string(),
+                ..Default::default()
+            }],
+            keys: Some(vec![kmeta("k1", 0), kmeta("k2", 1)]),
+            balance: Some(BalanceCfg {
+                url: Some(format!("http://{}/usages", mock_k.addr)),
+                template: Some("kimi".to_string()),
+                custom: None,
+            }),
+            ..Default::default()
+        },
+    );
+    let cfg_k = ResolvedConfig::try_from(Config {
+        listen: "127.0.0.1:0".to_string(),
+        entries,
+        ..Default::default()
+    })
+    .unwrap();
+    let (hk, pk) = ds_start_pool(cfg_k, &[("k1", KEY_A), ("k2", KEY_B)]);
+    let body_k = serde_json::json!({"model":"hcy-pool/m","prompt_cache_key":"plan-402-session"});
+    let (sk, _, bk) = http_post_proxy(hk.addr(), &body_k, &[]);
+    assert_eq!(
+        sk,
+        402,
+        "Kimi 套餐路由不因 402 触发切换：{}",
+        String::from_utf8_lossy(&bk)
+    );
+    assert_eq!(ds_model_auths(&mock_k).len(), 1, "Kimi 402 只调用 1 次上游");
+    assert!(!pk
+        .lock()
+        .unwrap()
+        .key_has_active_cooldown("pool", "k1", now_ms()));
+    hk.shutdown();
+}

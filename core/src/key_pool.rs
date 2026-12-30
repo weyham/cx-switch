@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::balance::{Provider, QuotaRow};
+use crate::balance::{BalanceInfo, Provider, QuotaRow};
 use crate::config::{EntryKeyMeta, Route};
 
 /// 空闲重选阈值：1800 秒（30 分钟）。
@@ -48,6 +48,9 @@ pub struct QuotaWindowState {
 pub struct KeyUsageSnapshot {
     pub rows: Vec<QuotaRow>,
     pub windows: Vec<QuotaWindowState>,
+    /// 余额制（DeepSeek）的结构化余额证据；仅由成功轮询写入，同查询暂时失败保留上次值，
+    /// 绝不从展示文本 `detail` 反推。非余额模式或未查询为 `None`。
+    pub balance: Option<BalanceInfo>,
     pub status: String,
     pub fetched_at_ms: Option<i64>,
     pub seq: u64,
@@ -298,6 +301,7 @@ impl KeyPoolState {
                     KeyUsageSnapshot {
                         rows: Vec::new(),
                         windows: Vec::new(),
+                        balance: None,
                         status,
                         fetched_at_ms: None,
                         seq: 0,
@@ -317,6 +321,7 @@ impl KeyPoolState {
                 KeyUsageSnapshot {
                     rows,
                     windows,
+                    balance: None,
                     status,
                     fetched_at_ms,
                     seq,
@@ -324,6 +329,25 @@ impl KeyPoolState {
                 },
             );
         true
+    }
+
+    /// 在成功快照（`fetched_at_ms.is_some()`）上绑定本轮解析出的结构化余额证据。
+    /// 不改动 `seq` / `fetched_at_ms` / 冷却因果字段；仅在调用方已确认轮次与凭据代次可写后调用。
+    pub fn set_snapshot_balance(
+        &mut self,
+        entry_key: &str,
+        key_id: &str,
+        balance: Option<BalanceInfo>,
+    ) {
+        if let Some(snap) = self
+            .snapshots
+            .get_mut(entry_key)
+            .and_then(|m| m.get_mut(key_id))
+        {
+            if snap.fetched_at_ms.is_some() {
+                snap.balance = balance;
+            }
+        }
     }
 
     /// 分配该入口下一次轮询的递增轮次号（仅短暂持锁，网络查询在锁外进行）。
@@ -402,11 +426,29 @@ impl KeyPoolState {
             .and_then(|s| s.windows.iter().find(|w| w.kind == kind))
             .and_then(|w| w.reset_at_ms)
             .filter(|r| *r > now_ms);
+        self.insert_cooldown(entry_key, key_id, kind, reset_until, now_ms);
+    }
+
+    /// 余额制（DeepSeek）明确余额不足冷却：不猜重置周期，冷却到下一次 seq 前进且
+    /// `fetched_at_ms` 严格晚于冷却写入时间的成功快照。内部用 `Month` 键存放无 reset 冷却项
+    /// （DeepSeek 快照无 Plan 窗口，`key_has_active_cooldown` 统一检查各窗口冷却键）。
+    pub fn record_balance_cooldown(&mut self, entry_key: &str, key_id: &str, now_ms: i64) {
+        self.insert_cooldown(entry_key, key_id, WindowKind::Month, None, now_ms);
+    }
+
+    fn insert_cooldown(
+        &mut self,
+        entry_key: &str,
+        key_id: &str,
+        kind: WindowKind,
+        until_ms: Option<i64>,
+        now_ms: i64,
+    ) {
         let seq_now = self.snap_seq(entry_key, key_id).unwrap_or(0);
         self.cooldowns.insert(
             (entry_key.to_string(), key_id.to_string(), kind),
             WindowCooldown {
-                until_ms: reset_until,
+                until_ms,
                 snapshot_seq_at_set: seq_now,
                 set_at_ms: now_ms,
             },
@@ -509,6 +551,31 @@ struct CandEval {
     month: WEval,
     week: WEval,
     five_h: WEval,
+    balance: Option<BalanceInfo>,
+}
+
+/// 降序浮点包装（`f64::total_cmp` 保证全序；候选余额均已在入口过滤为非 NaN 的有限数）。
+#[derive(Clone, Copy, Debug)]
+struct DescAmount(f64);
+
+impl PartialEq for DescAmount {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.total_cmp(&other.0).is_eq()
+    }
+}
+
+impl Eq for DescAmount {}
+
+impl PartialOrd for DescAmount {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for DescAmount {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other.0.total_cmp(&self.0)
+    }
 }
 
 impl CandEval {
@@ -532,6 +599,28 @@ impl CandEval {
             priority,
         ]
     }
+
+    /// 余额模式排序键：已知可用余额组优先于未知余额组；基准币种组内按余额降序；
+    /// 非基准币种不参与金额比较，回退配置 `priority`（外层再按 `keyId` 稳定决胜）。
+    fn balance_rank_key(
+        &self,
+        preferred_currency: Option<&str>,
+    ) -> (u8, u8, Option<DescAmount>, i64) {
+        match &self.balance {
+            Some(b) => {
+                let same_currency =
+                    preferred_currency.is_none_or(|cur| b.currency.eq_ignore_ascii_case(cur));
+                let tier = if same_currency { 0 } else { 1 };
+                let amount_key = if tier == 0 {
+                    Some(DescAmount(b.amount))
+                } else {
+                    None
+                };
+                (0, tier, amount_key, self.meta.priority)
+            }
+            None => (1, 0, None, self.meta.priority),
+        }
+    }
 }
 
 fn weval_of(windows: &[QuotaWindowState], kind: WindowKind) -> WEval {
@@ -552,6 +641,7 @@ fn weval_of(windows: &[QuotaWindowState], kind: WindowKind) -> WEval {
 impl KeyPoolState {
     fn eval_candidates(&self, params: &SelectParams, exclude: &HashSet<String>) -> Vec<CandEval> {
         let has_week = params.provider != Provider::Kimi;
+        let is_balance_mode = params.provider == Provider::DeepSeek;
         let mut out = Vec::new();
         for km in params.keys_meta {
             if !km.enabled
@@ -563,7 +653,26 @@ impl KeyPoolState {
             if self.key_has_active_cooldown(params.entry_key, &km.id, params.now_ms) {
                 continue;
             }
-            let eff_windows: Vec<QuotaWindowState> = match self.snapshot(params.entry_key, &km.id) {
+            let snapshot = self.snapshot(params.entry_key, &km.id);
+            if is_balance_mode {
+                // 余额模式：只用结构化余额证据，不读 Plan 窗口；available=false 或余额 <=0 排除，
+                // 余额未知（None）不排除也不当作 0。
+                let balance = snapshot.and_then(|s| s.balance.clone());
+                if let Some(b) = &balance {
+                    if b.available == Some(false) || b.amount <= 0.0 {
+                        continue;
+                    }
+                }
+                out.push(CandEval {
+                    meta: km.clone(),
+                    month: WEval::default(),
+                    week: WEval::default(),
+                    five_h: WEval::default(),
+                    balance,
+                });
+                continue;
+            }
+            let eff_windows: Vec<QuotaWindowState> = match snapshot {
                 Some(snap) => effective_windows(snap, params.now_ms),
                 None => Vec::new(),
             };
@@ -596,19 +705,72 @@ impl KeyPoolState {
                 month,
                 week,
                 five_h,
+                balance: None,
             });
         }
         out
     }
 
+    /// 余额排序基准币种：当前映射 Key 的币种在合格候选中仍有可用项则优先沿用；
+    /// 否则（无当前币种或当前币种已无合格候选）回退到候选中 `priority` 最小（再按 `keyId`）
+    /// 且已知余额 Key 的币种；不做汇率换算。全部候选余额未知时返回 `None`。
+    fn balance_preferred_currency(
+        &self,
+        params: &SelectParams,
+        cands: &[CandEval],
+    ) -> Option<String> {
+        let has_cands_currency = |cur: &str| {
+            cands.iter().any(|c| {
+                c.balance
+                    .as_ref()
+                    .is_some_and(|b| b.currency.eq_ignore_ascii_case(cur))
+            })
+        };
+        let map_key = format!(
+            "{}\u{1f}{}",
+            params.entry_key,
+            scope_key_for(params.body, params.real_model)
+        );
+        if let Some(cur) = self
+            .mappings
+            .get(&map_key)
+            .and_then(|m| self.snapshot(params.entry_key, &m.key_id))
+            .and_then(|s| s.balance.as_ref())
+            .map(|b| b.currency.as_str())
+            .filter(|cur| has_cands_currency(cur))
+        {
+            return Some(cur.to_string());
+        }
+        let mut known: Vec<&CandEval> = cands.iter().filter(|c| c.balance.is_some()).collect();
+        known.sort_by(|a, b| {
+            a.meta
+                .priority
+                .cmp(&b.meta.priority)
+                .then_with(|| a.meta.id.cmp(&b.meta.id))
+        });
+        known
+            .first()
+            .and_then(|c| c.balance.as_ref())
+            .map(|b| b.currency.clone())
+    }
+
     fn ranked_ids(&self, params: &SelectParams, exclude: &HashSet<String>) -> Vec<String> {
         let has_week = params.provider != Provider::Kimi;
         let mut cands = self.eval_candidates(params, exclude);
-        cands.sort_by(|a, b| {
-            a.sort_key(has_week, a.meta.priority)
-                .cmp(&b.sort_key(has_week, b.meta.priority))
-                .then_with(|| a.meta.id.cmp(&b.meta.id))
-        });
+        if params.provider == Provider::DeepSeek {
+            let preferred_currency = self.balance_preferred_currency(params, &cands);
+            cands.sort_by(|a, b| {
+                a.balance_rank_key(preferred_currency.as_deref())
+                    .cmp(&b.balance_rank_key(preferred_currency.as_deref()))
+                    .then_with(|| a.meta.id.cmp(&b.meta.id))
+            });
+        } else {
+            cands.sort_by(|a, b| {
+                a.sort_key(has_week, a.meta.priority)
+                    .cmp(&b.sort_key(has_week, b.meta.priority))
+                    .then_with(|| a.meta.id.cmp(&b.meta.id))
+            });
+        }
         cands.into_iter().map(|c| c.meta.id).collect()
     }
 
@@ -617,12 +779,17 @@ impl KeyPoolState {
         let scope = scope_key_for(params.body, params.real_model);
         let map_key = format!("{}\u{1f}{}", params.entry_key, scope);
         let has_week = params.provider != Provider::Kimi;
+        let is_balance_mode = params.provider == Provider::DeepSeek;
         // 有效证据沿用 CandEval 有效窗口（pct 已知且 reset 未到），不看 seq/fetched_at_ms；
         // cands 已排除停用/未配置/冷却中/明确耗尽窗口的 Key。
         let cands = self.eval_candidates(params, &HashSet::new());
-        let any_valid_evidence = cands
-            .iter()
-            .any(|c| c.month.known || c.five_h.known || (has_week && c.week.known));
+        let any_valid_evidence = if is_balance_mode {
+            cands.iter().any(|c| c.balance.is_some())
+        } else {
+            cands
+                .iter()
+                .any(|c| c.month.known || c.five_h.known || (has_week && c.week.known))
+        };
 
         if let Some(existing) = self.mappings.get(&map_key).cloned() {
             let idle = params.now_ms.saturating_sub(existing.last_used_at) >= IDLE_RESELECT_MS;
@@ -792,6 +959,31 @@ pub fn is_quota_exhausted_error(status: u16, body: &[u8]) -> bool {
     ]
     .iter()
     .any(|pat| lower_text.contains(pat))
+}
+
+/// 明确余额不足错误判定（仅用于 DeepSeek 余额制路由）：
+/// HTTP 402（DeepSeek 官方余额不足状态码）或响应明确含 `insufficient balance` / `余额不足` 等字样。
+/// 非 DeepSeek 路由、普通 400/401/403、RPM 限流 429、5xx 一律 `false`。
+pub fn is_balance_insufficient_error(provider: Provider, status: u16, body: &[u8]) -> bool {
+    if provider != Provider::DeepSeek {
+        return false;
+    }
+    if status == 402 {
+        return true;
+    }
+    // 文本特征只在 400 / 429 上采纳，401/403 认证权限与 413/5xx 等绝不因文本巧合误切换。
+    if !matches!(status, 400 | 429) {
+        return false;
+    }
+    let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+    [
+        "insufficient balance",
+        "insufficient_balance",
+        "balance_insufficient",
+        "余额不足",
+    ]
+    .iter()
+    .any(|pat| lower.contains(pat))
 }
 
 /// 配额错误对应的窗口：优先看错误文案明确指出的窗口，否则用当前最低剩余窗口，最后回退主窗口。
@@ -2418,5 +2610,538 @@ mod tests {
             None,
             "全部已知耗尽时 select_key 必须返回 None"
         );
+    }
+    fn put_bal(
+        pool: &mut KeyPoolState,
+        kid: &str,
+        amount: f64,
+        currency: &str,
+        available: Option<bool>,
+        now: i64,
+    ) {
+        pool.put_snapshot(
+            "e",
+            kid,
+            Vec::new(),
+            "ok".to_string(),
+            Some(now),
+            Provider::DeepSeek,
+            now,
+        );
+        pool.set_snapshot_balance(
+            "e",
+            kid,
+            Some(BalanceInfo {
+                amount,
+                currency: currency.to_ascii_uppercase(),
+                available,
+            }),
+        );
+    }
+
+    fn ds_params<'a>(
+        keys: &'a [EntryKeyMeta],
+        configured: &'a HashSet<String>,
+        body: &'a Value,
+        now: i64,
+        quota_expected: bool,
+    ) -> SelectParams<'a> {
+        spq(
+            Provider::DeepSeek,
+            keys,
+            configured,
+            body,
+            now,
+            quota_expected,
+        )
+    }
+
+    #[test]
+    fn ds_balance_unknown_never_parsed_from_detail_and_failure_preserves() {
+        let mut pool = KeyPoolState::new();
+        let fake_row = QuotaRow {
+            label: "余额".to_string(),
+            pct: None,
+            reset: None,
+            reset_at_ms: None,
+            window_secs: None,
+            detail: Some("¥999.00".to_string()),
+        };
+        pool.put_snapshot(
+            "e",
+            "k1",
+            vec![fake_row],
+            "ok".to_string(),
+            Some(T0),
+            Provider::DeepSeek,
+            T0,
+        );
+        assert!(
+            pool.snapshot("e", "k1").unwrap().balance.is_none(),
+            "不得从 QuotaRow.detail 展示文本反推结构化余额"
+        );
+
+        assert!(pool.put_snapshot_if_generation(
+            "e",
+            "k1",
+            0,
+            Vec::new(),
+            "ok".to_string(),
+            Some(T0),
+            Provider::DeepSeek,
+            T0,
+            Some("ds-q"),
+        ));
+        pool.set_snapshot_balance(
+            "e",
+            "k1",
+            Some(BalanceInfo {
+                amount: 88.5,
+                currency: "CNY".to_string(),
+                available: Some(true),
+            }),
+        );
+        // 同查询失败：保留上次成功余额与观测时间。
+        assert!(pool.put_snapshot_if_generation(
+            "e",
+            "k1",
+            0,
+            Vec::new(),
+            "查询失败：timeout".to_string(),
+            None,
+            Provider::DeepSeek,
+            T0 + 1000,
+            Some("ds-q"),
+        ));
+        let snap = pool.snapshot("e", "k1").unwrap();
+        assert_eq!(snap.fetched_at_ms, Some(T0));
+        assert_eq!(snap.balance.as_ref().map(|b| b.amount), Some(88.5));
+
+        // 查询目标改变后失败：不沿用旧查询余额。
+        assert!(pool.put_snapshot_if_generation(
+            "e",
+            "k1",
+            0,
+            Vec::new(),
+            "查询失败：timeout".to_string(),
+            None,
+            Provider::DeepSeek,
+            T0 + 2000,
+            Some("ds-q2"),
+        ));
+        assert!(pool.snapshot("e", "k1").unwrap().balance.is_none());
+        // 非成功快照拒绝写入余额证据。
+        pool.set_snapshot_balance(
+            "e",
+            "k1",
+            Some(BalanceInfo {
+                amount: 12.0,
+                currency: "CNY".to_string(),
+                available: Some(true),
+            }),
+        );
+        assert!(pool.snapshot("e", "k1").unwrap().balance.is_none());
+    }
+
+    #[test]
+    fn ds_balance_new_selection_max_and_sticky_smaller_kept() {
+        let mut pool = KeyPoolState::new();
+        let keys = [km("k1", 0, true), km("k2", 1, true)];
+        let cfg = cfg_all(&["k1", "k2"]);
+        put_bal(&mut pool, "k1", 50.0, "CNY", Some(true), T0);
+        put_bal(&mut pool, "k2", 300.0, "CNY", Some(true), T0);
+
+        let b1 = json!({"prompt_cache_key": "ds-max-s1"});
+        assert_eq!(
+            pool.select_key(&ds_params(&keys, &cfg, &b1, T0, true)),
+            Some("k2".to_string()),
+            "新选择余额大者优先（即使 priority 数字更大）"
+        );
+        assert!(
+            !pool.mapping_is_provisional("e", &b1, "m"),
+            "已有有效余额证据应建正常映射"
+        );
+
+        // k1 变为更大余额，但健康 k2 粘性不变。
+        put_bal(&mut pool, "k1", 500.0, "CNY", Some(true), T0 + 100);
+        assert_eq!(
+            pool.select_key(&ds_params(&keys, &cfg, &b1, T0 + 200, true)),
+            Some("k2".to_string()),
+            "健康小余额映射不因另一把大余额 Key 切换"
+        );
+
+        // 新会话按当前最大余额选择。
+        let b2 = json!({"prompt_cache_key": "ds-max-s2"});
+        assert_eq!(
+            pool.select_key(&ds_params(&keys, &cfg, &b2, T0 + 300, true)),
+            Some("k1".to_string()),
+            "新会话选择当前最大余额 Key"
+        );
+    }
+
+    #[test]
+    fn ds_balance_eligibility_zero_unavailable_and_all_none() {
+        let mut pool = KeyPoolState::new();
+        let keys = [km("k1", 0, true), km("k2", 1, true), km("k3", 2, true)];
+        let cfg = cfg_all(&["k1", "k2", "k3"]);
+        put_bal(&mut pool, "k1", 80.0, "CNY", Some(true), T0);
+        put_bal(&mut pool, "k2", 200.0, "CNY", Some(true), T0);
+        put_bal(&mut pool, "k3", 120.0, "CNY", Some(true), T0);
+
+        let body = json!({"prompt_cache_key": "ds-elig-s"});
+        pool.commit_mapping("e", "m", &body, "k1", T0);
+        assert_eq!(
+            pool.select_key(&ds_params(&keys, &cfg, &body, T0 + 10, true)),
+            Some("k1".to_string())
+        );
+
+        // available=false（即使 amount>0）使当前映射失效 -> 选剩余最大余额 k2(200)。
+        put_bal(&mut pool, "k1", 80.0, "CNY", Some(false), T0 + 20);
+        assert_eq!(
+            pool.select_key(&ds_params(&keys, &cfg, &body, T0 + 30, true)),
+            Some("k2".to_string()),
+            "available=false 必须排除当前映射并选下一把最大可用余额"
+        );
+
+        // 余额 <=0 使 k2 失效 -> 选 k3(120)。
+        put_bal(&mut pool, "k2", 0.0, "CNY", Some(true), T0 + 40);
+        assert_eq!(
+            pool.select_key(&ds_params(&keys, &cfg, &body, T0 + 50, true)),
+            Some("k3".to_string()),
+            "余额为 0 必须排除并切到下一把可用余额"
+        );
+
+        // k3 负余额也不可用，全部不可用 -> None（select_key 与 select_backup 均 fail closed）。
+        put_bal(&mut pool, "k3", -1.0, "CNY", Some(true), T0 + 60);
+        assert_eq!(
+            pool.select_key(&ds_params(&keys, &cfg, &body, T0 + 70, true)),
+            None
+        );
+        assert_eq!(
+            pool.select_backup(
+                &ds_params(&keys, &cfg, &body, T0 + 70, true),
+                &HashSet::new()
+            ),
+            None
+        );
+
+        // available=None（字段缺失）不误判不可用；未知余额不当作 0。
+        let keys2 = [km("k1", 1, true), km("k2", 0, true)];
+        let cfg2 = cfg_all(&["k1", "k2"]);
+        put_bal(&mut pool, "k1", 50.0, "CNY", None, T0 + 80);
+        pool.set_snapshot_balance("e", "k2", None);
+        let body2 = json!({"prompt_cache_key": "ds-avail-none"});
+        assert_eq!(
+            pool.select_key(&ds_params(&keys2, &cfg2, &body2, T0 + 90, true)),
+            Some("k1".to_string()),
+            "available 缺失不视为不可用；已知正余额排在未知余额前"
+        );
+    }
+
+    #[test]
+    fn ds_balance_unknown_keeps_sticky_and_provisional_lifecycle_and_no_query() {
+        // A. 余额未知的健康映射不因另一把已知余额 Key 切换。
+        let mut pool = KeyPoolState::new();
+        let keys = [km("k1", 0, true), km("k2", 1, true)];
+        let cfg = cfg_all(&["k1", "k2"]);
+        pool.put_snapshot(
+            "e",
+            "k1",
+            Vec::new(),
+            "ok".to_string(),
+            Some(T0),
+            Provider::DeepSeek,
+            T0,
+        );
+        put_bal(&mut pool, "k2", 100.0, "CNY", Some(true), T0);
+        let body_a = json!({"prompt_cache_key": "ds-unk-sticky"});
+        pool.commit_mapping("e", "m", &body_a, "k1", T0);
+        assert_eq!(
+            pool.select_key(&ds_params(&keys, &cfg, &body_a, T0 + 10, true)),
+            Some("k1".to_string()),
+            "余额未知不等于 0，不能因此切换健康映射"
+        );
+
+        // B. 首次无快照 provisional -> 失败查询保持 provisional -> 成功快照后按余额纠正并转正。
+        let mut pool2 = KeyPoolState::new();
+        let body_b = json!({"prompt_cache_key": "ds-prov-lifecycle"});
+        assert_eq!(
+            pool2.select_key(&ds_params(&keys, &cfg, &body_b, T0, true)),
+            Some("k1".to_string())
+        );
+        assert!(pool2.mapping_is_provisional("e", &body_b, "m"));
+        pool2.put_snapshot(
+            "e",
+            "k1",
+            Vec::new(),
+            "查询失败".to_string(),
+            None,
+            Provider::DeepSeek,
+            T0 + 100,
+        );
+        pool2.put_snapshot(
+            "e",
+            "k2",
+            Vec::new(),
+            "查询失败".to_string(),
+            None,
+            Provider::DeepSeek,
+            T0 + 100,
+        );
+        assert_eq!(
+            pool2.select_key(&ds_params(&keys, &cfg, &body_b, T0 + 200, true)),
+            Some("k1".to_string())
+        );
+        assert!(
+            pool2.mapping_is_provisional("e", &body_b, "m"),
+            "失败查询不得解除 provisional"
+        );
+        put_bal(&mut pool2, "k1", 40.0, "CNY", Some(true), T0 + 300);
+        put_bal(&mut pool2, "k2", 250.0, "CNY", Some(true), T0 + 300);
+        assert_eq!(
+            pool2.select_key(&ds_params(&keys, &cfg, &body_b, T0 + 400, true)),
+            Some("k2".to_string()),
+            "首轮有效余额快照后临时映射按最大余额纠正"
+        );
+        assert!(!pool2.mapping_is_provisional("e", &body_b, "m"));
+        assert_eq!(
+            pool2.select_key(&ds_params(&keys, &cfg, &body_b, T0 + 500, true)),
+            Some("k2".to_string()),
+            "转正后保持稳定粘性"
+        );
+
+        // C. 未配置/关闭查询（quota_expected=false）：不标 provisional，后续出现余额也不重选健康映射。
+        let mut pool3 = KeyPoolState::new();
+        let body_c = json!({"prompt_cache_key": "ds-no-query"});
+        assert_eq!(
+            pool3.select_key(&ds_params(&keys, &cfg, &body_c, T0, false)),
+            Some("k1".to_string())
+        );
+        assert!(!pool3.mapping_is_provisional("e", &body_c, "m"));
+        put_bal(&mut pool3, "k2", 500.0, "CNY", Some(true), T0 + 10);
+        assert_eq!(
+            pool3.select_key(&ds_params(&keys, &cfg, &body_c, T0 + 20, false)),
+            Some("k1".to_string()),
+            "未查询入口不误判余额、不按出现余额重选"
+        );
+    }
+
+    #[test]
+    fn ds_balance_multi_currency_no_cross_compare_and_fallback() {
+        let mut pool = KeyPoolState::new();
+        let keys = [
+            km("k1", 0, true),
+            km("k2", 1, true),
+            km("k3", 2, true),
+            km("k4", 3, true),
+            km("k5", 4, true),
+        ];
+        let cfg = cfg_all(&["k1", "k2", "k3", "k4", "k5"]);
+        put_bal(&mut pool, "k1", 50.0, "USD", Some(true), T0);
+        put_bal(&mut pool, "k2", 500.0, "CNY", Some(true), T0);
+        put_bal(&mut pool, "k3", 200.0, "CNY", Some(true), T0);
+
+        // 1. 新选择用默认/优先 Key 币种作基准：k1(priority 0) 的 USD 为基准，CNY 500 不与 USD 50 直接比。
+        let b1 = json!({"prompt_cache_key": "ds-ccy-s1"});
+        assert_eq!(
+            pool.select_key(&ds_params(&keys, &cfg, &b1, T0, true)),
+            Some("k1".to_string()),
+            "不同币种不得按数值大小直接排名，优先基准币种"
+        );
+
+        // 2. 当前映射币种（USD）仍存在于候选时优先沿用该币种。
+        pool.commit_mapping("e", "m", &b1, "k1", T0);
+        put_bal(&mut pool, "k4", 20.0, "USD", Some(true), T0);
+        let excl_k1: HashSet<String> = ["k1".to_string()].into_iter().collect();
+        assert_eq!(
+            pool.select_backup(&ds_params(&keys, &cfg, &b1, T0 + 10, true), &excl_k1),
+            Some("k4".to_string()),
+            "当前映射币种 USD 仍有可用 Key 时优先沿用 USD，不选数值更大的 CNY"
+        );
+
+        // 3. 当前币种（USD）在候选中全部失效后：回退到剩余候选中优先 Key 的币种（CNY）再比余额。
+        put_bal(&mut pool, "k4", 0.0, "USD", Some(true), T0 + 20);
+        assert_eq!(
+            pool.select_backup(&ds_params(&keys, &cfg, &b1, T0 + 30, true), &excl_k1),
+            Some("k2".to_string()),
+            "当前币种无合格候选时回退剩余优先币种并在该币种内选最大余额"
+        );
+
+        // 4. 多种非当前币种并存且不直接跨币种比数值：k3(CNY 200) 与 k5(EUR 5) 时，
+        //    基准回退为 priority 更小者 k3 的 CNY（把 k3 priority 设为 1、EUR 设 priority 0 但 EUR 极小验证币种优先级）。
+        pool.put_snapshot(
+            "e",
+            "k5",
+            Vec::new(),
+            "ok".into(),
+            Some(T0),
+            Provider::DeepSeek,
+            T0,
+        );
+        pool.set_snapshot_balance(
+            "e",
+            "k5",
+            Some(BalanceInfo {
+                amount: 5.0,
+                currency: "EUR".to_string(),
+                available: Some(true),
+            }),
+        );
+        let keys_eur = [
+            km("k1", 0, true),
+            km("k2", 9, true),
+            km("k3", 2, true),
+            km("k4", 3, true),
+            km("k5", 1, true),
+        ];
+        let cfg_eur = cfg_all(&["k1", "k2", "k3", "k4", "k5"]);
+        put_bal(&mut pool, "k2", 0.0, "CNY", Some(true), T0 + 40);
+        // 剩余可用：k3(CNY 200, priority 2)、k5(EUR 5, priority 1)；当前 USD 不在候选。
+        // 回退基准为 priority 最小候选 k5 的 EUR -> k5 胜出，绝不把 EUR 5 与 CNY 200 比数值选 CNY。
+        assert_eq!(
+            pool.select_backup(
+                &ds_params(&keys_eur, &cfg_eur, &b1, T0 + 50, true),
+                &excl_k1
+            ),
+            Some("k5".to_string()),
+            "回退基准币种后不同币种不直接比数值"
+        );
+    }
+
+    #[test]
+    fn ds_balance_mode_separation_plan_and_deepseek_do_not_mix() {
+        // Plan 侧（Kimi）：即使写入了 balance 字段也仍按月窗口策略，不看余额。
+        let mut pool = KeyPoolState::new();
+        let keys = [km("k1", 0, true), km("k2", 1, true)];
+        let cfg = cfg_all(&["k1", "k2"]);
+        put(
+            &mut pool,
+            "k1",
+            vec![m_code(Some(10), Some(T0 + 900_000))],
+            Provider::Kimi,
+            T0,
+        );
+        put(
+            &mut pool,
+            "k2",
+            vec![m_code(Some(10), Some(T0 + 100_000))],
+            Provider::Kimi,
+            T0,
+        );
+        pool.set_snapshot_balance(
+            "e",
+            "k1",
+            Some(BalanceInfo {
+                amount: 9999.0,
+                currency: "CNY".to_string(),
+                available: Some(true),
+            }),
+        );
+        pool.set_snapshot_balance(
+            "e",
+            "k2",
+            Some(BalanceInfo {
+                amount: 1.0,
+                currency: "CNY".to_string(),
+                available: Some(true),
+            }),
+        );
+        let body = json!({"prompt_cache_key": "ds-mode-sep"});
+        assert_eq!(
+            pool.select_key(&sp(Provider::Kimi, &keys, &cfg, &body, T0)),
+            Some("k2".to_string()),
+            "Kimi 继续 Plan 月重置排序，忽略余额字段"
+        );
+
+        // DeepSeek 侧：即使快照带有 Plan 耗尽窗口，也只按余额模式判断资格。
+        let mut dpool = KeyPoolState::new();
+        put(
+            &mut dpool,
+            "k1",
+            vec![m_code(Some(100), Some(T0 + 900_000))],
+            Provider::DeepSeek,
+            T0,
+        );
+        dpool.set_snapshot_balance(
+            "e",
+            "k1",
+            Some(BalanceInfo {
+                amount: 10.0,
+                currency: "CNY".to_string(),
+                available: Some(true),
+            }),
+        );
+        assert_eq!(
+            dpool.select_key(&sp(
+                Provider::DeepSeek,
+                &keys[..1],
+                &cfg_all(&["k1"]),
+                &body,
+                T0
+            )),
+            Some("k1".to_string()),
+            "DeepSeek 余额模式不受 Plan 窗口耗尽标记影响"
+        );
+    }
+
+    #[test]
+    fn ds_balance_error_classifier_strict_boundaries() {
+        assert!(is_balance_insufficient_error(
+            Provider::DeepSeek,
+            402,
+            b"anything"
+        ));
+        assert!(is_balance_insufficient_error(
+            Provider::DeepSeek,
+            400,
+            br#"{"error":{"message":"Insufficient Balance"}}"#
+        ));
+        assert!(is_balance_insufficient_error(
+            Provider::DeepSeek,
+            429,
+            "账户余额不足".as_bytes()
+        ));
+        assert!(is_balance_insufficient_error(
+            Provider::DeepSeek,
+            400,
+            br#"{"error":{"code":"insufficient_balance"}}"#
+        ));
+
+        // 非 DeepSeek 路由 402 不命中。
+        for p in [Provider::Kimi, Provider::Glm, Provider::Unknown] {
+            assert!(!is_balance_insufficient_error(
+                p,
+                402,
+                br#"{"error":{"message":"Insufficient Balance"}}"#
+            ));
+        }
+        // 普通 400、RPM 429、401/403 即使文本含 balance 字样也不误判；5xx 不命中。
+        assert!(!is_balance_insufficient_error(
+            Provider::DeepSeek,
+            400,
+            br#"{"error":{"message":"invalid request"}}"#
+        ));
+        assert!(!is_balance_insufficient_error(
+            Provider::DeepSeek,
+            429,
+            br#"{"error":{"message":"rate limit reached"}}"#
+        ));
+        assert!(!is_balance_insufficient_error(
+            Provider::DeepSeek,
+            401,
+            b"insufficient balance"
+        ));
+        assert!(!is_balance_insufficient_error(
+            Provider::DeepSeek,
+            403,
+            b"insufficient balance"
+        ));
+        assert!(!is_balance_insufficient_error(
+            Provider::DeepSeek,
+            500,
+            b"insufficient balance"
+        ));
+        // 原套餐配额 429 判定本身不扩展 402。
+        assert!(!is_quota_exhausted_error(402, b"insufficient_quota"));
     }
 }

@@ -827,3 +827,64 @@ fn tray_row_text_quota_balance_and_label_only() {
         "已过期的重置时间不显示"
     );
 }
+#[test]
+fn ds_balance_parse_info_structured_fields_only() {
+    let spec = builtin_spec(Provider::DeepSeek);
+    let b1 = parse_balance_info(
+        &spec,
+        &json!({"is_available": true, "balance_infos": [{"currency": "cny", "total_balance": "110.25"}]}),
+        Provider::DeepSeek,
+    )
+    .unwrap();
+    assert_eq!(
+        b1,
+        BalanceInfo {
+            amount: 110.25,
+            currency: "CNY".to_string(),
+            available: Some(true)
+        }
+    );
+
+    // 数字型 total_balance 与 USD 币种
+    let b2 = parse_balance_info(
+        &spec,
+        &json!({"is_available": false, "balance_infos": [{"currency": "USD", "total_balance": 0.0}]}),
+        Provider::DeepSeek,
+    )
+    .unwrap();
+    assert_eq!(b2.amount, 0.0);
+    assert_eq!(b2.currency, "USD");
+    assert_eq!(b2.available, Some(false));
+
+    // is_available 缺失 -> None（不当作 false）
+    let b3 = parse_balance_info(
+        &spec,
+        &json!({"balance_infos": [{"currency": "CNY", "total_balance": "5"}]}),
+        Provider::DeepSeek,
+    )
+    .unwrap();
+    assert_eq!(b3.available, None);
+
+    // 非余额模式提供商不产出余额证据
+    assert!(parse_balance_info(
+        &builtin_spec(Provider::Kimi),
+        &json!({"is_available": true, "balance_infos": [{"currency": "CNY", "total_balance": "5"}]}),
+        Provider::Kimi,
+    )
+    .is_none());
+
+    // 缺关键字段或非法数值 -> None（余额未知）
+    for bad in [
+        json!({}),
+        json!({"balance_infos": []}),
+        json!({"balance_infos": [{"currency": "CNY"}]}),
+        json!({"balance_infos": [{"total_balance": "10"}]}),
+        json!({"balance_infos": [{"currency": "", "total_balance": "10"}]}),
+        json!({"balance_infos": [{"currency": "CNY", "total_balance": "abc"}]}),
+    ] {
+        assert!(
+            parse_balance_info(&spec, &bad, Provider::DeepSeek).is_none(),
+            "非法/缺字段不应产出余额证据：{bad}"
+        );
+    }
+}
