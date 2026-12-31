@@ -33,12 +33,20 @@ export default function RepairLogPage({
   setQuery,
   onDelete,
   onClear,
+  loadingMore = false,
+  total = null,
+  loadError = null,
+  onRetryLoad,
 }: {
   records: RepairRecord[] | null;
   query: string;
   setQuery: (v: string) => void;
   onDelete: (displayIndex: number) => void;
   onClear: () => void;
+  loadingMore?: boolean;
+  total?: number | null;
+  loadError?: string | null;
+  onRetryLoad?: () => void;
 }) {
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [currentTasks, setCurrentTasks] = useState<TaskSummary[] | null>(null);
@@ -58,7 +66,7 @@ export default function RepairLogPage({
     return () => {
       cancelled = true;
     };
-  }, [records]);
+  }, []);
 
   const q = query.trim().toLowerCase();
   const attributed = resolveHistoryAttribution(records, currentTasks)
@@ -95,9 +103,30 @@ export default function RepairLogPage({
           </button>
         )}
       </div>
-      {records === null && <p className="hint">读取中…</p>}
-      {records !== null && attributed.length === 0 && (
-        <p className="hint">{records.length === 0 ? "还没有修复记录。" : "没有匹配的记录。"}</p>
+      {records === null && !loadError && <p className="hint">读取中…</p>}
+      {records === null && loadError && (
+        <div className="msg err">
+          记录加载失败：{loadError}
+          {onRetryLoad && <button className="link-btn" onClick={onRetryLoad}>重试</button>}
+        </div>
+      )}
+      {records !== null && loadError && (
+        <div className="msg err">
+          后续记录加载失败：{loadError}（已保留当前已加载 {records.length} 条）
+          {onRetryLoad && <button className="link-btn" onClick={onRetryLoad}>重试加载</button>}
+        </div>
+      )}
+      {records !== null && records.length === 0 && !loadError && (
+        <p className="hint">{loadingMore ? "正在加载记录…" : "还没有修复记录。"}</p>
+      )}
+      {records !== null && records.length > 0 && attributed.length === 0 && (loadingMore || loadError) && (
+        <p className="hint">正在加载更多记录（已加载 {records.length}{total != null ? ` / ${total}` : ""} 条），完成后才能确认是否有匹配…</p>
+      )}
+      {records !== null && records.length > 0 && attributed.length === 0 && !loadingMore && !loadError && (
+        <p className="hint">没有匹配的记录。</p>
+      )}
+      {records !== null && records.length > 0 && loadingMore && attributed.length > 0 && (
+        <p className="hint">正在后台加载更多记录…（已加载 {records.length}{total != null ? ` / ${total}` : ""} 条）</p>
       )}
       <div className="project-log-groups">
         {orderedGroups.map((group) => (

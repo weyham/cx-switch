@@ -266,6 +266,12 @@ export default function App() {
   const [lastBatchThreadIds, setLastBatchThreadIds] = useState<string[]>([]);
   const pendingEnqueueSkipsRef = useRef<ProviderChangeSkip[]>([]);
   const [repairLog, setRepairLog] = useState<RepairRecord[] | null>(null);
+  const [repairLogLoadingMore, setRepairLogLoadingMore] = useState(false);
+  const [repairLogTotal, setRepairLogTotal] = useState<number | null>(null);
+  const [repairLogError, setRepairLogError] = useState<string | null>(null);
+  const repairLogSeqRef = useRef(0);
+  const repairLogViewIdRef = useRef<number | null>(null);
+  const repairLogNextStartRef = useRef<number | null>(null);
   const [repairLogQuery, setRepairLogQuery] = useState("");
   const [defaultModel, setDefaultModel] = useState<string | null>(null);
 
@@ -669,6 +675,7 @@ export default function App() {
     });
     const unlistenHidden = listen("panel-hidden", () => {
       scanSeqRef.current += 1;
+      repairLogSeqRef.current += 1;
       setUnifiedTasks(null);
       setUnifiedError(null);
       setUnifiedScannedAt(null);
@@ -734,17 +741,90 @@ export default function App() {
     void refreshAutoQueue();
   };
 
-  const loadRepairLog = useCallback(async () => {
-    try {
-      const res = await invoke<{ records: RepairRecord[] }>("get_repair_history");
-      setRepairLog(res.records);
-    } catch {
-      setRepairLog([]);
+  const continueRepairLogPages = useCallback(async (seq: number, viewId: number, startFrom: number) => {
+    let nextStart: number | null = startFrom;
+    while (nextStart !== null) {
+      if (repairLogSeqRef.current !== seq) return;
+      // 让出主线程，确保上一页先提交渲染且不阻塞输入
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      if (repairLogSeqRef.current !== seq) return;
+      const start = nextStart;
+      let pageRes: { records: RepairRecord[]; viewId: number; nextStart: number | null; total: number };
+      try {
+        pageRes = await invoke("get_repair_history_page", { viewId, start, limit: 30 });
+      } catch (e) {
+        if (repairLogSeqRef.current === seq) {
+          setRepairLogError(`${e}`);
+          setRepairLogLoadingMore(false);
+        }
+        return;
+      }
+      if (repairLogSeqRef.current !== seq) return;
+      if (pageRes.viewId !== viewId) {
+        setRepairLogError("记录列表视图已变化，请重新加载");
+        setRepairLogLoadingMore(false);
+        return;
+      }
+      const items = pageRes.records ?? [];
+      setRepairLog((prev) => [...(prev ?? []), ...items]);
+      setRepairLogTotal(pageRes.total ?? null);
+      nextStart = pageRes.nextStart;
+      repairLogNextStartRef.current = nextStart;
+      if (nextStart !== null && nextStart <= start) {
+        setRepairLogError("分页游标未前进，已停止后台加载");
+        setRepairLogLoadingMore(false);
+        return;
+      }
     }
+    if (repairLogSeqRef.current === seq) setRepairLogLoadingMore(false);
   }, []);
+
+  const loadRepairLog = useCallback(async () => {
+    const seq = ++repairLogSeqRef.current;
+    repairLogViewIdRef.current = null;
+    repairLogNextStartRef.current = null;
+    setRepairLogError(null);
+    setRepairLogLoadingMore(true);
+    let firstPage: { records: RepairRecord[]; viewId: number; nextStart: number | null; total: number };
+    try {
+      firstPage = await invoke("get_repair_history_page", { start: 0, limit: 30 });
+    } catch (e) {
+      if (repairLogSeqRef.current === seq) {
+        // 保留已有记录或 null 读取态，不伪造空列表；错误提示里提供重试
+        setRepairLogError(`${e}`);
+        setRepairLogLoadingMore(false);
+      }
+      return;
+    }
+    if (repairLogSeqRef.current !== seq) return;
+    setRepairLog(firstPage.records ?? []);
+    setRepairLogTotal(firstPage.total ?? firstPage.records?.length ?? 0);
+    repairLogViewIdRef.current = firstPage.viewId;
+    repairLogNextStartRef.current = firstPage.nextStart;
+    setRepairLogLoadingMore(firstPage.nextStart !== null);
+    if (firstPage.nextStart !== null) {
+      await continueRepairLogPages(seq, firstPage.viewId, firstPage.nextStart);
+    }
+  }, [continueRepairLogPages]);
+
+  const retryRepairLog = useCallback(() => {
+    const nextStart = repairLogNextStartRef.current;
+    const viewId = repairLogViewIdRef.current;
+    if (nextStart !== null && viewId !== null) {
+      // 后台分页失败：保留已显示页，沿原快照 viewId 与断点 nextStart 继续
+      const seq = ++repairLogSeqRef.current;
+      setRepairLogError(null);
+      setRepairLogLoadingMore(true);
+      void continueRepairLogPages(seq, viewId, nextStart);
+      return;
+    }
+    void loadRepairLog();
+  }, [continueRepairLogPages, loadRepairLog]);
 
   const deleteLogRecord = async (displayIndex: number) => {
     if (!window.confirm("删除这条修复记录？")) return;
+    repairLogSeqRef.current += 1;
+    setRepairLogLoadingMore(false);
     try {
       await invoke("delete_repair_history_record", { index: displayIndex });
     } catch (e) {
@@ -755,6 +835,8 @@ export default function App() {
 
   const clearLog = async () => {
     if (!window.confirm("清空全部修复记录？此操作不可恢复。")) return;
+    repairLogSeqRef.current += 1;
+    setRepairLogLoadingMore(false);
     try {
       await invoke("clear_repair_history");
     } catch (e) {
@@ -766,7 +848,13 @@ export default function App() {
   useEffect(() => {
     if (page !== "log") return;
     void loadRepairLog();
-  }, [page, loadRepairLog]);
+  }, [page, loadRepairLog, panelHiddenSeq]);
+
+  useEffect(() => {
+    return () => {
+      repairLogSeqRef.current += 1;
+    };
+  }, []);
 
   const running = !!status?.running;
 
@@ -975,6 +1063,10 @@ export default function App() {
               setQuery={setRepairLogQuery}
               onDelete={deleteLogRecord}
               onClear={clearLog}
+              loadingMore={repairLogLoadingMore}
+              total={repairLogTotal}
+              loadError={repairLogError}
+              onRetryLoad={retryRepairLog}
             />
           )}
           {page === "repair" && (
