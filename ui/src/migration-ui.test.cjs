@@ -623,7 +623,7 @@ test('独立修复解耦、单一选择模型、导出筛选、队列、预检�
     render();
     context.diagnostic('preview remains read-only');
     navigate('记录');
-    await tick();
+    await flushTimers(20);
     assert.match(html, /status-ok">本地迁移完成/);
     assert.match(html, /真实请求需在 Codex 中继续对话验证/);
     assert.match(html, /耗时 0 ms/);
@@ -5041,79 +5041,71 @@ async function flushTimers(ms = 15) {
 const textOf = (v) => [].concat(v ?? []).map(x => { if (x === null || x === undefined || typeof x === 'boolean') return ''; if (typeof x === 'object' && 'props' in x) return textOf(x.props.children); return String(x); }).join('');
 const logTitles = () => nodes.filter(e => e.type === 'div' && e.props.className === 'repair-task-name').map(e => textOf(e.props.children));
 
-test('渐进记录：首页先出立即渲染、后台严格逐页顺序追加且不重复，不再调旧全量接口', async () => {
+test('逐条记录：REPAIR_LOG_PAGE_SIZE=1，第1条先显示（下一项未返回时仅1条），严格按 0,1,2… 逐条出现不重复', async () => {
     resetAppHarness();
+    assert.match(fs.readFileSync(path.join(__dirname, 'App.tsx'), 'utf8'), /const REPAIR_LOG_PAGE_SIZE = 1\b/);
     const fmtTime = (i) => {
         const d = new Date(Date.UTC(2026, 0, 1, 12, 0, 0) - i * 1000);
         const p = (n) => String(n).padStart(2, '0');
         return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
     };
-    const mkRecs = (start, count) => Array.from({ length: count }, (_, k) => ({
-        threadId: `tid-${start + k}`,
-        title: `记录项${String(start + k).padStart(2, '0')}`,
+    const mkRec = (i) => ({
+        threadId: `tid-${i}`,
+        title: `逐条记录${i}`,
         project: '项目组P',
         projectSource: 'assignment',
         kinds: { model: true },
         outcome: 'done',
         details: [],
-        executedAt: fmtTime(start + k),
-    }));
-    const pagesByStart = {
-        0: { records: mkRecs(0, 30), viewId: 77, nextStart: 30, total: 75 },
-        30: { records: mkRecs(30, 30), viewId: 77, nextStart: 60, total: 75 },
-        60: { records: mkRecs(60, 15), viewId: 77, nextStart: null, total: 75 },
-    };
-    const deferredByStart = { 0: makeDeferred(), 30: makeDeferred(), 60: makeDeferred() };
+        executedAt: fmtTime(i),
+    });
+    const deferredByStart = {};
+    for (let i = 0; i < 5; i++) deferredByStart[i] = makeDeferred();
     const requests = [];
     repairHistoryPageMock = (args) => {
-        requests.push({ start: args?.start ?? 0, args });
-        return deferredByStart[args?.start ?? 0].promise;
+        const s = args?.start ?? 0;
+        requests.push({ start: s, args });
+        return deferredByStart[s].promise;
     };
 
     render();
     await tick();
     navigate('记录');
     render();
-    assert.equal(requests.length, 1, '首次只发首页请求');
-    assert.deepEqual(requests[0].args, { start: 0, limit: 30 });
-    assert.equal(callArgs('get_repair_history').length, 0, '不再调用旧 get_repair_history 全量接口');
+    assert.equal(requests.length, 1, '首次只发第 1 条请求');
+    assert.deepEqual(requests[0].args, { start: 0, limit: 1 }, '首屏 limit=1');
+    assert.equal(callArgs('get_repair_history').length, 0);
 
-    deferredByStart[0].resolve(pagesByStart[0]);
+    deferredByStart[0].resolve({ records: [mkRec(0)], viewId: 99, nextStart: 1, total: 5 });
     await flushTimers(20);
-    assert.deepEqual(logTitles().length, 30, '第二页未返回时首页 30 条已渲染');
-    assert.equal(logTitles()[0], '记录项00');
-    assert.equal(logTitles().at(-1), '记录项29');
-    assert.equal(requests.length, 2, '首页渲染后仅发起第二页（不并发第三页）');
-    assert.equal(requests[1].args.viewId, 77, '后续页复用首页 viewId');
-    assert.equal(requests[1].args.start, 30);
+    assert.deepEqual(logTitles(), ['逐条记录0'], '下一项未返回时页面恰有第 1 条');
+    assert.equal(requests.length, 2, '仅后台请求下一条 index=1，不并发其余');
+    assert.deepEqual(requests[1].args, { viewId: 99, start: 1, limit: 1 });
 
-    // 加载更多期间搜索无结果不得误显示「没有匹配的记录。」
+    // 加载中搜索无结果不误报最终“没有匹配”
     const searchInput = () => inMain('main', e => e.type === 'input' && typeof e.props.placeholder === 'string' && e.props.placeholder.includes('搜索任务名'));
-    searchInput().props.onChange({ target: { value: '绝不匹配的检索词xyz' } });
+    searchInput().props.onChange({ target: { value: '不存在检索词abc' } });
     render();
-    assert.doesNotMatch(html, /没有匹配的记录。/, '后台未加载完不显示最终无匹配文案');
+    assert.doesNotMatch(html, /没有匹配的记录。/);
     searchInput().props.onChange({ target: { value: '' } });
     render();
 
-    deferredByStart[30].resolve(pagesByStart[30]);
-    await flushTimers(20);
-    assert.equal(logTitles().length, 60, '第二页到达后追加为 60 条');
-    assert.equal(requests.length, 3);
-    assert.equal(requests[2].args.start, 60);
-    assert.equal(requests[2].args.viewId, 77);
-
-    deferredByStart[60].resolve(pagesByStart[60]);
-    await flushTimers(20);
-    assert.equal(logTitles().length, 75, '全部加载完共 75 条且无重复');
-    for (let i = 0; i < 75; i++) {
-        assert.equal(logTitles()[i], `记录项${String(i).padStart(2, '0')}`, `第 ${i} 条顺序正确且无串页`);
+    for (let start = 1; start <= 4; start++) {
+        const isLast = start === 4;
+        deferredByStart[start].resolve({ records: [mkRec(start)], viewId: 99, nextStart: isLast ? null : start + 1, total: 5 });
+        await flushTimers(20);
+        assert.deepEqual(logTitles(), Array.from({ length: start + 1 }, (_, k) => `逐条记录${k}`), `index=${start} 返回后严格按序逐条出现，未提前出现后续项`);
+        assert.equal(requests.length, isLast ? 5 : start + 2, '未结束每次仅多一个下一条请求');
+        if (!isLast) assert.deepEqual(requests[start + 1].args, { viewId: 99, start: start + 1, limit: 1 });
     }
-    assert.doesNotMatch(html, /正在后台加载/, '全部加载完成后轻提示消失');
+    assert.deepEqual(requests.map(r => r.args.start), [0, 1, 2, 3, 4]);
+    assert.ok(requests.every(r => r.args.limit === 1));
+    assert.doesNotMatch(html, /正在后台加载/);
     assert.equal(callArgs('get_repair_history').length, 0);
     resetAppHarness();
 });
 
-test('渐进记录：递增代次防旧响应覆盖新刷新与面板隐藏；后台失败保留已显示页并断点重试', async () => {
+test('逐条记录：旧代次迟到项不覆盖删除刷新/panel-hidden 后首屏；后台单条失败保留已显示项并断点重试', async () => {
     resetAppHarness();
     const calls = [];
     repairHistoryPageMock = (args) => {
@@ -5132,50 +5124,48 @@ test('渐进记录：递增代次防旧响应覆盖新刷新与面板隐藏；�
         await tick();
         navigate('记录');
         render();
-        assert.equal(calls.length, 1);
-        calls[0].d.resolve({ records: [rec('old-a', '旧记录A'), rec('old-b', '旧记录B')], viewId: 10, nextStart: 30, total: 50 });
+        calls[0].d.resolve({ records: [rec('old-a', '旧记录A')], viewId: 10, nextStart: 1, total: 5 });
         await flushTimers(20);
-        assert.ok(logTitles().includes('旧记录A'));
-        assert.equal(calls.length, 2, '旧后台第二页请求已发出并挂起');
-        const stalePage2 = calls[1];
+        assert.deepEqual(logTitles(), ['旧记录A']);
+        assert.equal(calls.length, 2, '第 2 条请求挂起');
+        const staleItemCall = calls[1];
 
-        // 触发删除后刷新（新代次 loadRepairLog）
-        const delBtn = nodes.find(e => e.type === 'button' && e.props.title === '删除这条记录');
-        delBtn.props.onClick();
-        await tick();
-        await flushTimers(10);
+        nodes.find(e => e.type === 'button' && e.props.title === '删除这条记录').props.onClick();
+        await flushTimers(20);
         const freshCall = calls.at(-1);
-        assert.notEqual(freshCall, stalePage2, '删除后触发新的首页请求');
-        assert.equal(freshCall.args.start, 0);
+        assert.notEqual(freshCall, staleItemCall);
+        assert.deepEqual(freshCall.args, { start: 0, limit: 1 });
         freshCall.d.resolve({ records: [rec('new-x', '新记录X')], viewId: 11, nextStart: null, total: 1 });
         await flushTimers(20);
         assert.deepEqual(logTitles(), ['新记录X']);
 
-        // 旧代次第二页迟到 → 不得覆盖也不得追加
-        stalePage2.d.resolve({ records: [rec('stale-p2', '陈旧分页Z')], viewId: 10, nextStart: null, total: 50 });
+        staleItemCall.d.resolve({ records: [rec('stale-item', '陈旧迟到项')], viewId: 10, nextStart: 2, total: 5 });
         await flushTimers(20);
-        assert.deepEqual(logTitles(), ['新记录X'], '旧代次后台追加不污染新列表');
+        assert.deepEqual(logTitles(), ['新记录X'], '旧代次迟到项不追加不覆盖');
 
-        // 模拟 panel-hidden：在途后台响应失效，且重新触发首屏
+        // panel-hidden 使在途第 2 条失效
+        repairHistoryPageMock = (args) => {
+            const d = makeDeferred();
+            calls.push({ args, d });
+            return d.promise;
+        };
         navigate('任务');
         navigate('记录');
         render();
-        const beforeHideCall = calls.at(-1);
-        beforeHideCall.d.resolve({ records: [rec('h0', '隐藏前首屏')], viewId: 20, nextStart: 30, total: 60 });
+        const hFirst = calls.at(-1);
+        hFirst.d.resolve({ records: [rec('h0', '隐藏首项')], viewId: 20, nextStart: 1, total: 4 });
         await flushTimers(20);
-        const hiddenPending = calls.at(-1);
+        const hPending = calls.at(-1);
         events['panel-hidden']?.();
         await flushTimers(20);
-        const afterHideLatest = calls.at(-1);
-        if (afterHideLatest !== hiddenPending) {
-            afterHideLatest.d.resolve({ records: [rec('h-new', '隐藏后新首屏')], viewId: 21, nextStart: null, total: 1 });
-            await flushTimers(20);
-        }
-        hiddenPending.d.resolve({ records: [rec('h-stale', '隐藏后迟到页')], viewId: 20, nextStart: null, total: 60 });
+        const hReload = calls.at(-1);
+        hReload.d.resolve({ records: [rec('h-new', '隐藏后首项')], viewId: 21, nextStart: null, total: 1 });
         await flushTimers(20);
-        assert.equal(logTitles().includes('隐藏后迟到页'), false, 'panel-hidden 后旧在途页不追加');
+        hPending.d.resolve({ records: [rec('h-stale', '隐藏后迟到项')], viewId: 20, nextStart: null, total: 4 });
+        await flushTimers(20);
+        assert.deepEqual(logTitles(), ['隐藏后首项']);
 
-        // 后台加载失败：保留已显示页、不清成假空态，重试从失败 nextStart 与 viewId 继续
+        // 后台单条失败：保留已显示 1 条，断点重试 start=1 & limit=1
         resetAppHarness();
         const calls2 = [];
         repairHistoryPageMock = (args) => {
@@ -5187,28 +5177,23 @@ test('渐进记录：递增代次防旧响应覆盖新刷新与面板隐藏；�
         await tick();
         navigate('记录');
         render();
-        calls2[0].d.resolve({ records: [rec('keep-1', '保留的第一页记录')], viewId: 5, nextStart: 30, total: 60 });
+        calls2[0].d.resolve({ records: [rec('keep-1', '保留首条')], viewId: 5, nextStart: 1, total: 2 });
         await flushTimers(20);
         assert.equal(calls2.length, 2);
-        calls2[1].d.reject(new Error('模拟后台页失败'));
+        assert.deepEqual(calls2[1].args, { viewId: 5, start: 1, limit: 1 });
+        calls2[1].d.reject(new Error('单条加载失败模拟'));
         await flushTimers(20);
-        assert.deepEqual(logTitles(), ['保留的第一页记录'], '后台页失败保留已显示页');
-        assert.doesNotMatch(html, /还没有修复记录。/, '不清空成假空态');
-        assert.match(html, /重试/, '提供重试入口');
-
+        assert.deepEqual(logTitles(), ['保留首条']);
+        assert.doesNotMatch(html, /还没有修复记录。/);
         const retryBtn = nodes.find(e => e.type === 'button' && textOf(e.props.children).includes('重试'));
-        const countBeforeRetry = calls2.length;
         retryBtn.props.onClick();
-        render();
         await flushTimers(10);
-        assert.ok(calls2.length > countBeforeRetry, '点击重试后发起新分页请求');
         const retryCall = calls2.at(-1);
-        assert.equal(retryCall.args.start, 30, '断点重试从失败页的 nextStart 继续而非重拉首页');
-        assert.equal(retryCall.args.viewId, 5, '断点重试复用原 viewId');
-        retryCall.d.resolve({ records: [rec('keep-2', '重试后第二页记录')], viewId: 5, nextStart: null, total: 60 });
+        assert.deepEqual(retryCall.args, { viewId: 5, start: 1, limit: 1 });
+        retryCall.d.resolve({ records: [rec('keep-2', '重试补齐第二条')], viewId: 5, nextStart: null, total: 2 });
         await flushTimers(20);
-        assert.deepEqual(logTitles(), ['保留的第一页记录', '重试后第二页记录'], '重试成功后按序追加且无重复');
-        assert.doesNotMatch(html, /重试加载后续|加载失败/, '重试成功后错误提示清除');
+        assert.deepEqual(logTitles(), ['保留首条', '重试补齐第二条']);
+        assert.doesNotMatch(html, /加载失败|重试加载/);
     } finally {
         if (prevWindow === undefined) delete globalThis.window;
         else globalThis.window = prevWindow;
@@ -5216,59 +5201,57 @@ test('渐进记录：递增代次防旧响应覆盖新刷新与面板隐藏；�
     }
 });
 
-test('渐进记录：空首屏与失败区分、加载完成后搜索无匹配、跨页删除传全量原始下标', async () => {
+test('逐条记录：空首屏与首屏失败区分、加载完成后无匹配、跨筛选删除传全量原始下标', async () => {
     resetAppHarness();
     const prevWindow = globalThis.window;
     globalThis.window = { addEventListener: () => {}, removeEventListener: () => {}, confirm: () => true, localStorage: { getItem: () => null, setItem: () => {} } };
     try {
-        // 1) 首屏 total=0 明确显示空态
         repairHistoryPageMock = async () => ({ records: [], viewId: 1, nextStart: null, total: 0 });
         render();
         await tick();
         navigate('记录');
         await tick();
         assert.match(html, /还没有修复记录。/);
-        assert.doesNotMatch(html, /加载失败/);
 
-        // 2) 首屏失败：显示错误与重试而不是假空态
-        repairHistoryPageMock = async () => { throw new Error('首页读取失败X'); };
+        repairHistoryPageMock = async () => { throw new Error('首条读取失败X'); };
         events['panel-hidden']?.();
         await flushTimers(20);
-        assert.doesNotMatch(html, /还没有修复记录。/, '首屏失败不显示空态');
-        assert.match(html, /首页读取失败X|重试/);
+        assert.doesNotMatch(html, /还没有修复记录。/, '首屏失败不显示假空态');
+        assert.match(html, /首条读取失败X/);
+        const firstRetryBtn = nodes.find(e => e.type === 'button' && textOf(e.props.children).includes('重试'));
+        firstRetryBtn.props.onClick();
+        await flushTimers(20);
+        assert.match(html, /首条读取失败X/);
 
-        // 3) 跨两页 45 条全部加载完成后搜索无匹配才显示「没有匹配」，且跨页删除 index=32 传全量下标
         resetAppHarness();
         globalThis.window = { addEventListener: () => {}, removeEventListener: () => {}, confirm: () => true, localStorage: { getItem: () => null, setItem: () => {} } };
-        const mk = (i) => ({
-            threadId: `idx-t-${i}`, title: i === 32 ? '唯一定位目标32号' : `普通记录${i}`,
+        const all = Array.from({ length: 6 }, (_, i) => ({
+            threadId: `idx-t-${i}`, title: i === 4 ? '唯一定位4号' : `普通项${i}`,
             project: null, projectSource: null, kinds: { model: true }, outcome: 'done', details: [],
             executedAt: '2026-01-01 10:00:00',
-        });
-        const all = Array.from({ length: 45 }, (_, i) => mk(i));
+        }));
         repairHistoryPageMock = async (args) => {
             const s = args?.start ?? 0;
-            const lim = args?.limit ?? 30;
+            const lim = args?.limit ?? 1;
             return { records: all.slice(s, s + lim), viewId: 9, nextStart: s + lim < all.length ? s + lim : null, total: all.length };
         };
         render();
         await tick();
         navigate('记录');
-        await flushTimers(30);
-        assert.equal(logTitles().length, 45, '两页共 45 条全部加载');
+        await flushTimers(60);
+        assert.equal(logTitles().length, 6, '6 条逐条全部加载完成');
 
         const searchInput = () => inMain('main', e => e.type === 'input' && typeof e.props.placeholder === 'string' && e.props.placeholder.includes('搜索任务名'));
-        searchInput().props.onChange({ target: { value: '不存在的关键词123' } });
+        searchInput().props.onChange({ target: { value: '不存在的关键词777' } });
         render();
-        assert.match(html, /没有匹配的记录。/, '全部加载完后搜索无匹配才显示无匹配');
+        assert.match(html, /没有匹配的记录。/);
 
-        searchInput().props.onChange({ target: { value: '唯一定位目标32号' } });
+        searchInput().props.onChange({ target: { value: '唯一定位4号' } });
         render();
-        assert.deepEqual(logTitles(), ['唯一定位目标32号']);
+        assert.deepEqual(logTitles(), ['唯一定位4号']);
         nodes.find(e => e.type === 'button' && e.props.title === '删除这条记录').props.onClick();
-        await tick();
         await flushTimers(20);
-        assert.deepEqual(callArgs('delete_repair_history_record'), [{ index: 32 }], '删除传全量最新在前原始下标 32 而非筛选后 0');
+        assert.deepEqual(callArgs('delete_repair_history_record'), [{ index: 4 }], '删除传全量最新在前原始下标 4');
     } finally {
         if (prevWindow === undefined) delete globalThis.window;
         else globalThis.window = prevWindow;

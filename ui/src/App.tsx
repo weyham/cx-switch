@@ -65,6 +65,7 @@ function readViewportWidth(): number {
 }
 
 const CHILD_DIALOG_SELECTOR = 'dialog[open], [role="dialog"], .modal-overlay';
+const REPAIR_LOG_PAGE_SIZE = 1;
 import "./App.css";
 
 interface UpdateBadge {
@@ -751,7 +752,7 @@ export default function App() {
       const start = nextStart;
       let pageRes: { records: RepairRecord[]; viewId: number; nextStart: number | null; total: number };
       try {
-        pageRes = await invoke("get_repair_history_page", { viewId, start, limit: 30 });
+        pageRes = await invoke("get_repair_history_page", { viewId, start, limit: REPAIR_LOG_PAGE_SIZE });
       } catch (e) {
         if (repairLogSeqRef.current === seq) {
           setRepairLogError(`${e}`);
@@ -787,7 +788,7 @@ export default function App() {
     setRepairLogLoadingMore(true);
     let firstPage: { records: RepairRecord[]; viewId: number; nextStart: number | null; total: number };
     try {
-      firstPage = await invoke("get_repair_history_page", { start: 0, limit: 30 });
+      firstPage = await invoke("get_repair_history_page", { start: 0, limit: REPAIR_LOG_PAGE_SIZE });
     } catch (e) {
       if (repairLogSeqRef.current === seq) {
         // 保留已有记录或 null 读取态，不伪造空列表；错误提示里提供重试
