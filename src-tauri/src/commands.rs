@@ -1635,20 +1635,43 @@ pub async fn get_migration_target_options(
         .filter(|(_, s)| s.configured)
         .map(|(k, _)| k)
         .collect();
-    let opts = tauri::async_runtime::spawn_blocking(move || match target_provider.as_deref() {
-        Some(tp) if !tp.trim().is_empty() => {
-            halcyon_core::migration::resolve_migration_target_options_for_provider(
+    let opts = tauri::async_runtime::spawn_blocking(move || {
+        let explicit_tp = target_provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let is_openai_target = match explicit_tp.as_deref() {
+            Some(tp) => tp == "openai",
+            None => halcyon_core::migration::active_target_provider(&home) == "openai",
+        };
+        if is_openai_target {
+            // 仅官方 openai 目标经隔离 CODEX_HOME 调 app-server model/list 后注入；失败/空列表由 core 回退。
+            let fetched = halcyon_core::migration::fetch_openai_model_list_options(&home);
+            let tp = explicit_tp.as_deref().unwrap_or("openai");
+            halcyon_core::migration::resolve_migration_target_options_for_provider_with_models(
                 &home,
                 tp,
                 &resolved,
                 &configured_keys,
+                fetched,
             )
+        } else {
+            // custom / halcyon 等其它目标完全走原解析函数，不启动 app-server、不改变原行为。
+            match explicit_tp.as_deref() {
+                Some(tp) => halcyon_core::migration::resolve_migration_target_options_for_provider(
+                    &home,
+                    tp,
+                    &resolved,
+                    &configured_keys,
+                ),
+                None => halcyon_core::migration::resolve_migration_target_options_with_keys(
+                    &home,
+                    &resolved,
+                    &configured_keys,
+                ),
+            }
         }
-        _ => halcyon_core::migration::resolve_migration_target_options_with_keys(
-            &home,
-            &resolved,
-            &configured_keys,
-        ),
     })
     .await
     .map_err(|e| format!("解析迁移目标失败：{e}"))?;

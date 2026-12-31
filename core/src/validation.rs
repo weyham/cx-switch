@@ -16,7 +16,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::appserver::AppServerClient;
+use crate::appserver::{AppServerClient, ISOLATED_DISABLE_ARGS};
 use crate::rewrite::ModelInfo;
 
 const VALIDATION_PROMPT: &str = "Please reply with OK only.";
@@ -25,21 +25,6 @@ const TURN_TIMEOUT: Duration = Duration::from_secs(90);
 const TOTAL_BUDGET: Duration = Duration::from_secs(240);
 const MAX_LINE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CHAIN_SHARDS: usize = 128;
-/// 隔离验收禁用插件/远端市场/工具推荐，避免 app-server 后台拉起 `git ls-remote` 等子进程
-/// 访问外部市场并因继承工作目录句柄而锁住待清理的临时目录。
-const ISOLATED_DISABLE_ARGS: &[&str] = &[
-    "--disable",
-    "plugins",
-    "--disable",
-    "plugin_discovery_prefetch",
-    "--disable",
-    "remote_plugin",
-    "--disable",
-    "apps",
-    "--disable",
-    "tool_suggest",
-];
-
 static VALIDATION_MUTEX: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

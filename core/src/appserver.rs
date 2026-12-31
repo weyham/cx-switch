@@ -25,6 +25,20 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const CLIENT_NAME: &str = "halcyon";
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// 隔离环境启动 app-server 时禁用插件/远端市场/工具推荐，避免后台拉起外部子进程与临时目录句柄占用。
+pub(crate) const ISOLATED_DISABLE_ARGS: &[&str] = &[
+    "--disable",
+    "plugins",
+    "--disable",
+    "plugin_discovery_prefetch",
+    "--disable",
+    "remote_plugin",
+    "--disable",
+    "apps",
+    "--disable",
+    "tool_suggest",
+];
+
 /// 在桌面安装目录下找最新的捆绑 `codex.exe`
 ///（`bin\<hash>\codex.exe`，按 mtime 取最新）。
 pub fn find_codex_exe(install_root: &Path) -> Option<PathBuf> {
@@ -101,7 +115,18 @@ impl AppServerClient {
         envs: &[(String, String)],
         extra_args: &[&str],
     ) -> Result<Self, String> {
-        Self::spawn_with_prefix_args(codex_exe, cwd, envs, &[], extra_args)
+        Self::spawn_with_prefix_args(codex_exe, cwd, envs, &[], extra_args, REQUEST_TIMEOUT)
+    }
+
+    /// 与 [`Self::spawn_with_args`] 相同，但为 `initialize` 握手指定有界超时（只读短请求场景避免长等待）。
+    pub fn spawn_with_args_timeout(
+        codex_exe: &Path,
+        cwd: &Path,
+        envs: &[(String, String)],
+        extra_args: &[&str],
+        init_timeout: Duration,
+    ) -> Result<Self, String> {
+        Self::spawn_with_prefix_args(codex_exe, cwd, envs, &[], extra_args, init_timeout)
     }
 
     /// 以指定 `model_provider` 启动 app-server：在 `app-server` 子命令前传 `-c model_provider="..."`。
@@ -124,7 +149,14 @@ impl AppServerClient {
             return Err("提供商标识不合法".to_string());
         }
         let cli_value = format!("model_provider=\"{provider}\"");
-        Self::spawn_with_prefix_args(codex_exe, cwd, envs, &["-c", cli_value.as_str()], &[])
+        Self::spawn_with_prefix_args(
+            codex_exe,
+            cwd,
+            envs,
+            &["-c", cli_value.as_str()],
+            &[],
+            REQUEST_TIMEOUT,
+        )
     }
 
     fn spawn_with_prefix_args(
@@ -133,6 +165,7 @@ impl AppServerClient {
         envs: &[(String, String)],
         prefix_args: &[&str],
         extra_args: &[&str],
+        init_timeout: Duration,
     ) -> Result<Self, String> {
         let mut cmd = Command::new(codex_exe);
         cmd.args(prefix_args)
@@ -174,12 +207,12 @@ impl AppServerClient {
             pending: VecDeque::new(),
             next_id: 0,
         };
-        client.initialize()?;
+        client.initialize_with_timeout(init_timeout)?;
         Ok(client)
     }
 
-    fn initialize(&mut self) -> Result<(), String> {
-        self.request(
+    fn initialize_with_timeout(&mut self, timeout: Duration) -> Result<(), String> {
+        self.request_with_timeout(
             "initialize",
             json!({
                 "clientInfo": {
@@ -188,6 +221,7 @@ impl AppServerClient {
                     "version": CLIENT_VERSION,
                 }
             }),
+            timeout,
         )
         .map(|_| ())?;
         self.write(&json!({ "method": "initialized" }))

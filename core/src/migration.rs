@@ -587,37 +587,7 @@ pub fn resolve_migration_target_options_for_provider(
     }
 
     if target_provider == "openai" {
-        let mut candidate_models = read_models_cache_candidates(codex_home, "openai");
-        let default_model = config_model
-            .filter(|m| crate::config::is_provider_model_compatible("openai", m))
-            .or_else(|| candidate_models.first().cloned());
-        if let Some(ref model) = default_model {
-            if !candidate_models.iter().any(|c| c == model) {
-                candidate_models.insert(0, model.clone());
-            }
-        }
-        let candidate_model_options = candidate_models
-            .iter()
-            .map(|m| MigrationModelOption {
-                id: m.clone(),
-                display_name: m.clone(),
-                group: None,
-                real_model: m.clone(),
-            })
-            .collect();
-        let source_note = if default_model.is_some() {
-            "默认沿用兼容的官方模型（优先 config.toml，回退 models_cache.json）".to_string()
-        } else {
-            "未检测到官方候选模型，请手动输入目标模型".to_string()
-        };
-        return MigrationTargetOptions {
-            target_provider,
-            default_model,
-            candidate_models,
-            candidate_model_options,
-            missing_key_warning: None,
-            source_note,
-        };
+        return build_openai_target_options(codex_home, config_model, None);
     }
 
     let default_model = if active_provider == target_provider {
@@ -648,6 +618,245 @@ pub fn resolve_migration_target_options_for_provider(
         missing_key_warning: None,
         source_note,
     }
+}
+
+/// 把 Codex app-server `model/list` 响应 `result.data` 映射为 `MigrationModelOption`：
+/// 仅保留 picker 可见（`hidden != true`），映射 `id` / `displayName` / `real_model(model)` / `group(None)`；
+/// 绝不把 `default` 别名当 `id` 或真实模型（缺 `id` 回退 `model`，反之亦然，两者皆不可用则跳过），按 `id` 去重。
+pub(crate) fn openai_model_options_from_list_response(result: &Value) -> Vec<MigrationModelOption> {
+    let Some(items) = result.get("data").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let clean_slug = |v: Option<&Value>| -> Option<String> {
+        v.and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "default")
+            .map(str::to_string)
+    };
+    let mut out: Vec<MigrationModelOption> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in items {
+        if item.get("hidden").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let id_opt = clean_slug(item.get("id"));
+        let model_opt = clean_slug(item.get("model"));
+        let Some(real_model) = model_opt.or_else(|| id_opt.clone()) else {
+            continue;
+        };
+        let id = id_opt.unwrap_or_else(|| real_model.clone());
+        if !crate::config::is_provider_model_compatible("openai", &id) {
+            continue;
+        }
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let display_name = item
+            .get("displayName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id.as_str())
+            .to_string();
+        out.push(MigrationModelOption {
+            id,
+            display_name,
+            group: None,
+            real_model,
+        });
+    }
+    out
+}
+
+/// 组装官方 openai 目标选项：`model/list` 非空列表优先，失败/空列表回退 `models_cache`；
+/// 兼容的 `config_model` 优先置顶并默认选中（接口空列表时同样插入），绝不把 `default` 当真实模型。
+pub(crate) fn build_openai_target_options(
+    codex_home: &Path,
+    config_model: Option<String>,
+    openai_models: Option<Vec<MigrationModelOption>>,
+) -> MigrationTargetOptions {
+    let config_candidate = config_model
+        .map(|m| m.trim().to_string())
+        .filter(|m| m != "default" && crate::config::is_provider_model_compatible("openai", m));
+
+    let mut seen_ids = std::collections::HashSet::new();
+    let server_opts: Vec<MigrationModelOption> = openai_models
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|o| !o.id.is_empty() && o.id != "default" && o.real_model != "default")
+        .filter(|o| seen_ids.insert(o.id.clone()))
+        .collect();
+
+    if !server_opts.is_empty() {
+        let mut options = server_opts;
+        let default_model: String;
+        let source_note: String;
+        if let Some(ref cm) = config_candidate {
+            let existing_disp = options
+                .iter()
+                .find(|o| &o.id == cm)
+                .map(|o| o.display_name.clone());
+            options.retain(|o| &o.id != cm);
+            options.insert(
+                0,
+                MigrationModelOption {
+                    id: cm.clone(),
+                    display_name: existing_disp.unwrap_or_else(|| cm.clone()),
+                    group: None,
+                    real_model: cm.clone(),
+                },
+            );
+            default_model = cm.clone();
+            source_note =
+                "默认沿用 config.toml 兼容模型，候选来自 Codex app-server model/list".to_string();
+        } else {
+            default_model = options[0].id.clone();
+            source_note = "默认取 Codex app-server model/list 首个模型".to_string();
+        }
+        let candidate_models = options.iter().map(|o| o.id.clone()).collect();
+        return MigrationTargetOptions {
+            target_provider: "openai".to_string(),
+            default_model: Some(default_model),
+            candidate_models,
+            candidate_model_options: options,
+            missing_key_warning: None,
+            source_note,
+        };
+    }
+
+    // 回退：model/list 失败或空列表时沿用现有 models_cache + config_model 规则（排除 default 别名）。
+    let mut candidate_models: Vec<String> = read_models_cache_candidates(codex_home, "openai")
+        .into_iter()
+        .filter(|m| m != "default")
+        .collect();
+    let default_model = config_candidate.or_else(|| candidate_models.first().cloned());
+    if let Some(ref model) = default_model {
+        candidate_models.retain(|m| m != model);
+        candidate_models.insert(0, model.clone());
+    }
+    let candidate_model_options = candidate_models
+        .iter()
+        .map(|m| MigrationModelOption {
+            id: m.clone(),
+            display_name: m.clone(),
+            group: None,
+            real_model: m.clone(),
+        })
+        .collect();
+    let source_note = if default_model.is_some() {
+        "默认沿用兼容的官方模型（优先 config.toml，回退 models_cache.json）".to_string()
+    } else {
+        "未检测到官方候选模型，请手动输入目标模型".to_string()
+    };
+    MigrationTargetOptions {
+        target_provider: "openai".to_string(),
+        default_model,
+        candidate_models,
+        candidate_model_options,
+        missing_key_warning: None,
+        source_note,
+    }
+}
+
+/// 显式按目标提供商解析候选；openai 分支可注入上层已拉取的 `model/list` 选项（非 openai 分支原样委托）。
+pub fn resolve_migration_target_options_for_provider_with_models(
+    codex_home: &Path,
+    target_provider: &str,
+    resolved: &crate::config::ResolvedConfig,
+    configured_keys: &std::collections::HashSet<String>,
+    openai_models: Option<Vec<MigrationModelOption>>,
+) -> MigrationTargetOptions {
+    if target_provider.trim() == "openai" {
+        let (_, config_model) = read_codex_target_config(codex_home);
+        build_openai_target_options(codex_home, config_model, openai_models)
+    } else {
+        resolve_migration_target_options_for_provider(
+            codex_home,
+            target_provider,
+            resolved,
+            configured_keys,
+        )
+    }
+}
+
+const OPENAI_MODEL_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// 生产入口：定位本机捆绑 `codex.exe`，在系统临时目录隔离 `CODEX_HOME` 中只读调用 `model/list`。
+/// 找不到可执行文件、启动失败、超时或 RPC 错误均返回 `None`（由上层回退），绝不启动推理 turn。
+pub fn fetch_openai_model_list_options(codex_home: &Path) -> Option<Vec<MigrationModelOption>> {
+    let codex_exe = crate::appserver::default_install_root()
+        .and_then(|root| crate::appserver::find_codex_exe(&root))?;
+    fetch_openai_model_list_with(codex_home, &codex_exe, &std::env::temp_dir())
+}
+
+/// 隔离 `model/list` 拉取（可注入 mock 可执行文件与临时根目录用于测试）。
+/// 隔离目录只放入文件级复制的 `auth.json`（不读取/打印凭据内容）且不复制 `config.toml`，
+/// 使 app-server 使用官方默认 OpenAI 提供商标识与当前登录会话；子进程先关闭退出、再清理临时目录。
+pub(crate) fn fetch_openai_model_list_with(
+    codex_home: &Path,
+    codex_exe: &Path,
+    temp_root: &Path,
+) -> Option<Vec<MigrationModelOption>> {
+    struct IsoHomeGuard(std::path::PathBuf);
+    impl Drop for IsoHomeGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    std::fs::create_dir_all(temp_root).ok()?;
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let iso_path = temp_root.join(format!(
+        "halcyon-mlist-{}-{nanos}-{seq}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&iso_path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&iso_path, std::fs::Permissions::from_mode(0o700));
+    }
+    let _guard = IsoHomeGuard(iso_path.clone());
+
+    // 纯文件复制 auth.json（我们的进程不读取其字节、不记录内容），源文件只读不改。
+    let src_auth = codex_home.join("auth.json");
+    if src_auth.is_file() {
+        let _ = std::fs::copy(&src_auth, iso_path.join("auth.json"));
+    }
+    let envs = vec![(
+        "CODEX_HOME".to_string(),
+        iso_path.to_string_lossy().into_owned(),
+    )];
+    // 立即执行闭包结束即 drop client（内部 kill + wait 子进程并关闭 stdout 读线程），
+    // 随后外层 `_guard` 才删除隔离目录，保证 Windows 上无子进程 cwd 句柄占用。
+    (|| {
+        let mut client = crate::appserver::AppServerClient::spawn_with_args_timeout(
+            codex_exe,
+            &iso_path,
+            &envs,
+            crate::appserver::ISOLATED_DISABLE_ARGS,
+            OPENAI_MODEL_LIST_TIMEOUT,
+        )
+        .ok()?;
+        let res = client
+            .request_with_timeout(
+                "model/list",
+                serde_json::json!({ "limit": 100 }),
+                OPENAI_MODEL_LIST_TIMEOUT,
+            )
+            .ok()?;
+        Some(openai_model_options_from_list_response(&res))
+    })()
+}
+
+/// 读取 Codex 当前活跃目标 provider（供上层缺省目标参数时判断是否走官方 openai model/list）。
+pub fn active_target_provider(codex_home: &Path) -> String {
+    read_codex_target_config(codex_home).0
 }
 
 /// 按当前 Codex 活跃提供商解析默认迁移目标模型与候选列表（仅接受已配置 API Key 的入口 key 集合，不传递明文密钥）。
@@ -988,5 +1197,488 @@ base_url = "https://relay.example.invalid/v1"
             .err()
             .expect("已归档任务应被拦截");
         assert!(err.contains("已归档"), "unexpected error: {err}");
+    }
+    fn ml_opt(id: &str, disp: &str, real: &str) -> MigrationModelOption {
+        MigrationModelOption {
+            id: id.to_string(),
+            display_name: disp.to_string(),
+            group: None,
+            real_model: real.to_string(),
+        }
+    }
+
+    #[test]
+    fn openai_injected_model_list_primary_and_config_priority() {
+        let dir = TempWorkDir::new("mig-ml-inject");
+        std::fs::create_dir_all(&*dir).unwrap();
+        std::fs::write(
+            dir.join("models_cache.json"),
+            r#"{"models":[{"slug":"gpt-cache"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "model_provider = \"openai\"\nmodel = \"gpt-cfg\"\n",
+        )
+        .unwrap();
+        let resolved = sample_resolved(&[]);
+        let keys = std::collections::HashSet::new();
+        let server_list = vec![
+            ml_opt("gpt-a", "GPT A", "gpt-a"),
+            ml_opt("gpt-cfg", "GPT Cfg Nice", "gpt-cfg"),
+            ml_opt("gpt-b", "GPT B", "gpt-b"),
+        ];
+        let opts = resolve_migration_target_options_for_provider_with_models(
+            &dir,
+            "openai",
+            &resolved,
+            &keys,
+            Some(server_list.clone()),
+        );
+        assert_eq!(opts.default_model.as_deref(), Some("gpt-cfg"));
+        assert_eq!(
+            opts.candidate_models,
+            vec!["gpt-cfg", "gpt-a", "gpt-b"],
+            "openai 候选优先使用 model/list 注入结果，不再优先 models_cache"
+        );
+        assert_eq!(opts.candidate_model_options[0].display_name, "GPT Cfg Nice");
+        assert_eq!(opts.candidate_model_options[0].real_model, "gpt-cfg");
+
+        std::fs::write(dir.join("config.toml"), "model_provider = \"openai\"\n").unwrap();
+        let opts_no_cfg = resolve_migration_target_options_for_provider_with_models(
+            &dir,
+            "openai",
+            &resolved,
+            &keys,
+            Some(server_list.clone()),
+        );
+        assert_eq!(
+            opts_no_cfg.default_model.as_deref(),
+            Some("gpt-a"),
+            "无 config_model 取 model/list 首个"
+        );
+        assert_eq!(
+            opts_no_cfg.candidate_models,
+            vec!["gpt-a", "gpt-cfg", "gpt-b"]
+        );
+
+        std::fs::write(
+            dir.join("config.toml"),
+            "model_provider = \"openai\"\nmodel = \"default\"\n",
+        )
+        .unwrap();
+        let opts_default_cfg = resolve_migration_target_options_for_provider_with_models(
+            &dir,
+            "openai",
+            &resolved,
+            &keys,
+            Some(server_list),
+        );
+        assert_eq!(
+            opts_default_cfg.default_model.as_deref(),
+            Some("gpt-a"),
+            "default 字符串不得作为默认模型"
+        );
+        assert!(!opts_default_cfg
+            .candidate_models
+            .iter()
+            .any(|m| m == "default"));
+    }
+
+    #[test]
+    fn openai_fallback_excludes_default_and_inserts_config_when_empty() {
+        let dir = TempWorkDir::new("mig-ml-fallback");
+        std::fs::create_dir_all(&*dir).unwrap();
+        std::fs::write(
+            dir.join("models_cache.json"),
+            r#"{"models":[{"slug":"default"},{"slug":"gpt-5"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "model_provider = \"openai\"\nmodel = \"default\"\n",
+        )
+        .unwrap();
+        for injected in [None, Some(Vec::new())] {
+            let opts = build_openai_target_options(&dir, Some("default".to_string()), injected);
+            assert_eq!(opts.default_model.as_deref(), Some("gpt-5"));
+            assert_eq!(
+                opts.candidate_models,
+                vec!["gpt-5"],
+                "回退候选也不得含 default 别名"
+            );
+        }
+
+        let dir2 = TempWorkDir::new("mig-ml-empty-cfg");
+        std::fs::create_dir_all(&*dir2).unwrap();
+        let empty_injected =
+            build_openai_target_options(&dir2, Some("gpt-cfg-x".to_string()), Some(Vec::new()));
+        assert_eq!(
+            empty_injected.default_model.as_deref(),
+            Some("gpt-cfg-x"),
+            "接口空列表但有 config_model 时仍插入为默认候选"
+        );
+        assert_eq!(empty_injected.candidate_models, vec!["gpt-cfg-x"]);
+    }
+
+    #[test]
+    fn custom_and_halcyon_with_models_zero_change() {
+        let dir = TempWorkDir::new("mig-custom-unchanged");
+        std::fs::create_dir_all(&*dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "model_provider = \"relay_x\"\nmodel = \"relay-m\"\n",
+        )
+        .unwrap();
+        let resolved = sample_resolved(&[("demo", true, &["m1"])]);
+        let keys = std::collections::HashSet::new();
+        for tp in ["relay_x", "halcyon"] {
+            let orig = resolve_migration_target_options_for_provider(&dir, tp, &resolved, &keys);
+            let with_models = resolve_migration_target_options_for_provider_with_models(
+                &dir,
+                tp,
+                &resolved,
+                &keys,
+                Some(vec![ml_opt("gpt-srv", "GPT Srv", "gpt-srv")]),
+            );
+            assert_eq!(
+                orig, with_models,
+                "非 openai 目标分支与 openai 注入互不干扰"
+            );
+        }
+    }
+    fn compile_ml_mock_app_server(build_dir: &Path) -> PathBuf {
+        let src = r##"use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+
+fn str_field(line: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\":\"");
+    let start = line.find(&pat)? + pat.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn id_field(line: &str) -> u64 {
+    if let Some(idx) = line.rfind("\"id\":") {
+        let rest = &line[idx + 5..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(v) = digits.parse() { return v; }
+    }
+    1
+}
+
+fn log_event(dir: &Path, text: &str) {
+    let p = dir.join("mock-events.log");
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
+        let _ = writeln!(f, "{text}");
+        let _ = f.flush();
+    }
+}
+
+fn main() {
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap().to_path_buf();
+    let home = std::env::var("CODEX_HOME").unwrap_or_default();
+    let auth_exists = PathBuf::from(&home).join("auth.json").is_file();
+    let stdin = io::stdin();
+    let mut out = io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() { continue; }
+        let method = str_field(&line, "method").unwrap_or_default();
+        let id = id_field(&line);
+        match method.as_str() {
+            "initialize" => {
+                log_event(&dir, &format!("init pid={} codex_home={} auth_exists={}", std::process::id(), home, auth_exists));
+                let _ = writeln!(out, "{{\"id\":{id},\"result\":{{}}}}");
+                let _ = out.flush();
+            }
+            "model/list" => {
+                log_event(&dir, &format!("model/list pid={} codex_home={} auth_exists={} req={}", std::process::id(), home, auth_exists, line));
+                let mode = fs::read_to_string(dir.join("mode.txt")).unwrap_or_default();
+                let mode = mode.trim();
+                match mode {
+                    "ok" => {
+                        let _ = writeln!(out, "{{\"id\":{id},\"result\":{{\"data\":[{{\"id\":\"m-alpha\",\"model\":\"m-alpha\",\"displayName\":\"Model Alpha\",\"isDefault\":true,\"hidden\":false}},{{\"id\":\"m-hidden\",\"model\":\"m-hidden\",\"displayName\":\"Hidden Model\",\"hidden\":true}},{{\"id\":\"default\",\"model\":\"m-beta\",\"displayName\":\"Model Beta Alias\",\"hidden\":false}}],\"nextCursor\":null}}}}");
+                    }
+                    "empty" => {
+                        let _ = writeln!(out, "{{\"id\":{id},\"result\":{{\"data\":[],\"nextCursor\":null}}}}");
+                    }
+                    "error" => {
+                        let _ = writeln!(out, "{{\"id\":{id},\"error\":{{\"code\":-32000,\"message\":\"mock model/list failure\"}}}}");
+                    }
+                    "exit" => {
+                        std::process::exit(7);
+                    }
+                    _ => {
+                        let _ = writeln!(out, "{{\"id\":{id},\"result\":{{\"data\":[]}}}}");
+                    }
+                }
+                let _ = out.flush();
+            }
+            _ => {
+                if line.contains("\"id\":") {
+                    let _ = writeln!(out, "{{\"id\":{id},\"result\":{{}}}}");
+                    let _ = out.flush();
+                }
+            }
+        }
+    }
+}
+"##;
+        let src_path = build_dir.join("mock_ml_as.rs");
+        std::fs::write(&src_path, src).unwrap();
+        let exe_path = build_dir.join(format!("mock-ml-codex{}", std::env::consts::EXE_SUFFIX));
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let out = std::process::Command::new(rustc)
+            .args(["--edition=2021"])
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&exe_path)
+            .output()
+            .expect("启动 rustc 编译本地 mock app-server 失败");
+        assert!(
+            out.status.success(),
+            "编译 mock app-server 失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        exe_path
+    }
+
+    #[test]
+    fn openai_appserver_stdio_mock_fetch_cleanup_and_fallback_modes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mock_dir = tmp.path().join("mock");
+        std::fs::create_dir_all(&mock_dir).unwrap();
+        let mock_exe = compile_ml_mock_app_server(&mock_dir);
+
+        let user_home = tmp.path().join("user_home");
+        std::fs::create_dir_all(&user_home).unwrap();
+        std::fs::write(
+            user_home.join("auth.json"),
+            b"{\"dummy\":\"synthetic-auth\"}",
+        )
+        .unwrap();
+        std::fs::write(
+            user_home.join("config.toml"),
+            "model_provider = \"openai\"\nmodel = \"m-beta\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            user_home.join("models_cache.json"),
+            r#"{"models":[{"slug":"gpt-cache-fallback"}]}"#,
+        )
+        .unwrap();
+        let iso_root = tmp.path().join("iso_root");
+        std::fs::create_dir_all(&iso_root).unwrap();
+
+        let assert_iso_clean = |label: &str| {
+            let n = std::fs::read_dir(&iso_root).unwrap().count();
+            assert_eq!(
+                n, 0,
+                "{label}: 隔离 CODEX_HOME 用毕必须清理且无子进程残留占用"
+            );
+        };
+
+        // 1) 正常 model/list：验证方法/参数、元数据映射、隔离 CODEX_HOME、auth.json 复制与清理、默认选中。
+        std::fs::write(mock_dir.join("mode.txt"), "ok").unwrap();
+        let fetched_ok = fetch_openai_model_list_with(&user_home, &mock_exe, &iso_root);
+        assert!(fetched_ok.is_some(), "mock model/list 正常响应应返回候选");
+        let list_opts = fetched_ok.unwrap();
+        assert_iso_clean("ok");
+        let ids: Vec<&str> = list_opts.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["m-alpha", "m-beta"],
+            "映射 id 且排除 hidden 与 default 别名"
+        );
+        assert_eq!(list_opts[0].display_name, "Model Alpha");
+        assert_eq!(list_opts[1].display_name, "Model Beta Alias");
+        assert_eq!(list_opts[1].real_model, "m-beta");
+        assert!(list_opts
+            .iter()
+            .all(|o| o.real_model != "default" && o.id != "default"));
+
+        let log1 = std::fs::read_to_string(mock_dir.join("mock-events.log")).unwrap();
+        let list_lines: Vec<&str> = log1
+            .lines()
+            .filter(|l| l.starts_with("model/list "))
+            .collect();
+        assert_eq!(list_lines.len(), 1, "成功拉取只调用一次 model/list");
+        let l0 = list_lines[0];
+        assert!(
+            l0.contains("\"method\":\"model/list\""),
+            "方法名为 model/list：{l0}"
+        );
+        assert!(l0.contains("\"limit\":100"), "params 带 limit=100：{l0}");
+        assert!(
+            l0.contains("auth_exists=true"),
+            "隔离目录内应有复制的 auth.json 供官方登录环境使用"
+        );
+        let logged_home = l0
+            .split(" codex_home=")
+            .nth(1)
+            .unwrap()
+            .split(" auth_exists=")
+            .next()
+            .unwrap();
+        assert_ne!(
+            logged_home,
+            user_home.to_string_lossy(),
+            "子进程 CODEX_HOME 必须是隔离目录而非用户真实目录"
+        );
+        assert!(
+            user_home.join("auth.json").is_file(),
+            "原 auth.json 不被改动"
+        );
+
+        let resolved = sample_resolved(&[]);
+        let keys = std::collections::HashSet::new();
+        let injected_opts = resolve_migration_target_options_for_provider_with_models(
+            &user_home,
+            "openai",
+            &resolved,
+            &keys,
+            Some(list_opts),
+        );
+        assert_eq!(
+            injected_opts.default_model.as_deref(),
+            Some("m-beta"),
+            "config_model m-beta 优先且默认选中"
+        );
+        assert_eq!(injected_opts.candidate_models, vec!["m-beta", "m-alpha"]);
+        assert_eq!(
+            injected_opts.candidate_model_options[0].display_name,
+            "Model Beta Alias"
+        );
+
+        // 2) 空列表：回退 models_cache + config_model。
+        std::fs::write(mock_dir.join("mode.txt"), "empty").unwrap();
+        let fetched_empty = fetch_openai_model_list_with(&user_home, &mock_exe, &iso_root);
+        assert_eq!(fetched_empty, Some(Vec::new()));
+        assert_iso_clean("empty");
+        let empty_opts = resolve_migration_target_options_for_provider_with_models(
+            &user_home,
+            "openai",
+            &resolved,
+            &keys,
+            fetched_empty,
+        );
+        assert_eq!(empty_opts.default_model.as_deref(), Some("m-beta"));
+        assert_eq!(
+            empty_opts.candidate_models,
+            vec!["m-beta", "gpt-cache-fallback"]
+        );
+
+        // 3) RPC 错误与 4) 进程立即退出：有界返回 None、隔离目录清理并回退。
+        for mode in ["error", "exit"] {
+            std::fs::write(mock_dir.join("mode.txt"), mode).unwrap();
+            let fetched_err = fetch_openai_model_list_with(&user_home, &mock_exe, &iso_root);
+            assert_eq!(
+                fetched_err, None,
+                "{mode} 模式接口失败应返回 None 供上层回退"
+            );
+            assert_iso_clean(mode);
+            let fb = resolve_migration_target_options_for_provider_with_models(
+                &user_home,
+                "openai",
+                &resolved,
+                &keys,
+                fetched_err,
+            );
+            assert_eq!(
+                fb.candidate_models,
+                vec!["m-beta", "gpt-cache-fallback"],
+                "{mode} 失败回退不丢模型"
+            );
+        }
+    }
+    #[test]
+    fn openai_model_list_parser_maps_and_rejects_default_alias() {
+        let result = serde_json::json!({
+            "data": [
+                {"id": "m1", "model": "real-m1", "displayName": "M One", "hidden": false},
+                {"id": "m-h", "model": "m-h", "displayName": "Hidden", "hidden": true},
+                {"id": "default", "model": "real-d", "displayName": "Default", "isDefault": true},
+                {"id": "m2", "model": "default", "displayName": "Model Default"},
+                {"id": "default", "model": "default", "displayName": "Both"},
+                {"id": "m4", "model": "m4"},
+                {"model": "m5", "displayName": "Only Model"},
+                {"id": "m1", "model": "m1-dup", "displayName": "Dup"}
+            ],
+            "nextCursor": null
+        });
+        let opts = openai_model_options_from_list_response(&result);
+        assert_eq!(
+            opts,
+            vec![
+                ml_opt("m1", "M One", "real-m1"),
+                ml_opt("real-d", "Default", "real-d"),
+                ml_opt("m2", "Model Default", "m2"),
+                ml_opt("m4", "m4", "m4"),
+                ml_opt("m5", "Only Model", "m5"),
+            ]
+        );
+        assert!(opts.iter().all(|o| o.group.is_none()));
+        assert_eq!(
+            openai_model_options_from_list_response(&serde_json::json!({})),
+            Vec::new()
+        );
+        assert_eq!(
+            openai_model_options_from_list_response(&serde_json::json!({"data": "bad"})),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    #[ignore = "需要本机捆绑 codex.exe；仅隔离 CODEX_HOME 只读 model/list，不访问推理或真实任务"]
+    fn real_bundled_appserver_model_list_isolated_readonly() {
+        let Some(codex_exe) = crate::appserver::default_install_root()
+            .and_then(|root| crate::appserver::find_codex_exe(&root))
+        else {
+            eprintln!("skip: bundled codex.exe not found");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let source_home = tmp.path().join("source_home");
+        std::fs::create_dir_all(&source_home).unwrap();
+        let iso_root = tmp.path().join("iso_root");
+        std::fs::create_dir_all(&iso_root).unwrap();
+
+        let opts = fetch_openai_model_list_with(&source_home, &codex_exe, &iso_root);
+        assert!(opts.is_some(), "真实捆绑 codex.exe 的 model/list 应成功");
+        let opts = opts.unwrap();
+        assert!(!opts.is_empty(), "model/list 返回非空 picker 模型列表");
+        for o in &opts {
+            assert!(!o.id.is_empty() && o.id != "default");
+            assert!(!o.real_model.is_empty() && o.real_model != "default");
+            assert!(!o.display_name.is_empty());
+            assert!(o.group.is_none());
+        }
+        assert_eq!(
+            std::fs::read_dir(&iso_root).unwrap().count(),
+            0,
+            "真实子进程关闭后隔离 CODEX_HOME 完全清理"
+        );
+        assert_eq!(
+            std::fs::read_dir(&source_home).unwrap().count(),
+            0,
+            "源目录完全不写入"
+        );
+        let via_prod_entry = fetch_openai_model_list_options(&source_home);
+        assert!(
+            via_prod_entry.as_ref().is_some_and(|v| !v.is_empty()),
+            "生产公开入口 fetch_openai_model_list_options 定位捆绑 exe 并拉取成功"
+        );
+        eprintln!(
+            "real model/list ok: count={}, first_ids={:?}",
+            opts.len(),
+            opts.iter()
+                .take(3)
+                .map(|o| o.id.as_str())
+                .collect::<Vec<_>>()
+        );
     }
 }
