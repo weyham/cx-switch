@@ -888,3 +888,97 @@ fn ds_balance_parse_info_structured_fields_only() {
         );
     }
 }
+#[test]
+fn refresh_opt_fetch_agent_reused_not_rebuilt_per_request() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let server = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let body = br#"{"ok":true}"#;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    if stream.write_all(head.as_bytes()).is_ok() {
+                        let _ = stream.write_all(body);
+                        let _ = stream.flush();
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let url = format!("http://{addr}/user/balance");
+    let warm = fetch_json(&url, "Bearer warm").unwrap();
+    assert_eq!(warm["ok"], true);
+    let before = AGENT_BUILD_COUNT.load(Ordering::SeqCst);
+
+    let results: Arc<Mutex<Vec<Result<serde_json::Value, String>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let mut handles = Vec::new();
+    for _ in 0..10 {
+        let url_c = url.clone();
+        let res_c = results.clone();
+        let done_c = done_tx.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut local = Vec::new();
+            for _ in 0..4 {
+                local.push(fetch_json(&url_c, "Bearer k"));
+            }
+            res_c.lock().unwrap().extend(local);
+            let _ = done_c.send(());
+        }));
+    }
+    drop(done_tx);
+    for _ in 0..10 {
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("并发 fetch_json 有界完成");
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+
+    let all = results.lock().unwrap();
+    assert_eq!(all.len(), 40);
+    assert!(all
+        .iter()
+        .all(|r| r.as_ref().map(|v| v["ok"] == true).unwrap_or(false)));
+    let builds = AGENT_BUILD_COUNT.load(Ordering::SeqCst) - before;
+    assert_eq!(
+        builds, 0,
+        "预热后 40 次 fetch_json（10 线程并发）不得再新建 ureq::Agent，实际新建 {builds} 次"
+    );
+}

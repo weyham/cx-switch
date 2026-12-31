@@ -165,13 +165,27 @@ pub fn resolve_query(route: &Route) -> Option<ResolvedQuery> {
     })
 }
 
+#[cfg(test)]
+pub(crate) static AGENT_BUILD_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+static FETCH_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+
+/// 进程级复用的 `ureq::Agent`（内部连接池复用，线程安全可并发共享）；保留 10s 全局超时与状态码处理策略。
+fn fetch_agent() -> &'static ureq::Agent {
+    FETCH_AGENT.get_or_init(|| {
+        #[cfg(test)]
+        AGENT_BUILD_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ureq::Agent::config_builder()
+            .timeout_global(Some(std::time::Duration::from_secs(10)))
+            .http_status_as_error(false)
+            .build()
+            .into()
+    })
+}
+
 /// GET JSON（10s 超时，4xx/5xx 不当异常）；Authorization 头原样带上（仅此用途，绝不记录）。
 pub fn fetch_json(url: &str, auth: &str) -> Result<Value, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(10)))
-        .http_status_as_error(false)
-        .build()
-        .into();
     let req = ureq::http::Request::builder()
         .method("GET")
         .uri(url)
@@ -179,7 +193,7 @@ pub fn fetch_json(url: &str, auth: &str) -> Result<Value, String> {
         .header("Accept", "application/json")
         .body(())
         .map_err(|e| e.to_string())?;
-    let mut resp = agent.run(req).map_err(|e| e.to_string())?;
+    let mut resp = fetch_agent().run(req).map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
     let mut text = String::new();
     use std::io::Read;

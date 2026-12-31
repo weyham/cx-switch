@@ -818,6 +818,10 @@ apply 三个入口都是 async，不阻塞 UI 线程。
   进程内共享快照池。`get_balances` 在每个路由原有字段（含旧 `rows`）之外新增 `keys` 数组：
   `[{ keyId, label, enabled, priority, configured, masked, rows, status, fetchedAtMs, cooldownUntilMs, windows }]`。
   旧无 `keys` 单 Key 路由的顶层 `rows` / `status` 与原先完全一致；代理路由只读同一共享快照做选择，绝不自行发起额度请求。
+  刷新并发与去重只减少等待与重复请求，不改 5 分钟轮询节奏、单入口单次池锁原子提交或选择/冷却/轮次/代次语义：单入口内并发查询 Key worker ≤2（按原索引回填保持配置顺序），
+  后台多入口并行 lane ≤2；后台与手动所有额度 HTTP 查询共享全局并发上限 ≤4，并进程级复用同一 `ureq::Agent`（保留 10s 超时），网络与 JSON 解析均在锁外完成。
+  同入口后台与手动刷新按 single-flight 复用同一在途任务（仅入口相同且查询/启用 Key 配置与逐槽凭据代次签名一致时复用）：领先者完成一次提交、写一次 UI 缓存并在实际更新后 emit 一次，
+  等待者共享结果不重复 emit；换凭据或查询配置变化另起独立 flight，旧 flight 写回仍由 `round_id` 与 `generation` 拒绝；不同入口独立推进，flight 收尾即从内存表移除槽位不残留。
   凭据实际增改删（有代理句柄经 `ServerHandle::set_entry_key_secret`，无句柄 IPC 直接对共享池对应槽位）失效该槽位旧快照与冷却；
   同一凭据重复设置不失效。新 handle 首次 `configure_pool` 绑定已有共享池（含重启原样配置）不清空代次/快照/冷却，同 handle 二次重配置只失效实际变化槽位。
   其它 Key 的快照/冷却、粘性映射与历史 Key 备注不受影响；轮询发起前捕获代次并在写回时条件校验，在途旧轮询结果在代次不符时丢弃；
