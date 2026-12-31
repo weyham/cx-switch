@@ -1365,7 +1365,7 @@ pub(crate) fn repair_history_page_in_cache(
         // viewId 不存在或已被替换：guard 随本块结束释放，下面对快照的重建在锁外执行。
     }
 
-    // 快照构建（load_history + reproject_history + reverse）在缓存锁外执行，不持锁做文件/盘点 IO。
+    // 快照构建（仅 load_history + reverse，不做归属重投影）在缓存锁外执行，不持锁做文件/盘点 IO。
     let records = build();
     let total = records.len();
     let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1397,6 +1397,16 @@ pub(crate) fn invalidate_repair_history_view_in_cache(
     cache.lock().unwrap_or_else(|e| e.into_inner()).current = None;
 }
 
+/// 分页快照构建：只读取历史并反转为最新在前，保留历史原 `project`/`projectSource` 字段；
+/// 不做 `reproject_history` / `list_tasks_meta` 归属盘点（当前归属由前端按当前任务索引覆盖）。
+pub(crate) fn build_history_page_snapshot(
+    data_dir: &std::path::Path,
+) -> Vec<halcyon_core::auto_repair::RepairRecord> {
+    let mut records = halcyon_core::auto_repair::AutoRepair::load_history(data_dir);
+    records.reverse();
+    records
+}
+
 /// 修复历史分页（「记录」页渐进展示）：最新在前；viewId 缺省或 start=0 建新快照，后续页复用快照。
 #[tauri::command]
 pub async fn get_repair_history_page(
@@ -1408,14 +1418,7 @@ pub async fn get_repair_history_page(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ShimState>();
         repair_history_page_in_cache(&state.repair_history_view, view_id, start, limit, || {
-            let mut records = halcyon_core::auto_repair::AutoRepair::load_history(
-                &crate::auto_repair_loop::data_dir(),
-            );
-            if let Some(home) = crate::auto_repair_loop::codex_home() {
-                records = halcyon_core::auto_repair::AutoRepair::reproject_history(&home, records);
-            }
-            records.reverse();
-            records
+            build_history_page_snapshot(&crate::auto_repair_loop::data_dir())
         })
     })
     .await
@@ -2676,18 +2679,10 @@ mod repair_history_page_tests {
     fn make_build(
         dir: std::path::PathBuf,
         build_calls: Arc<AtomicUsize>,
-        reproject_calls: Arc<AtomicUsize>,
     ) -> impl FnOnce() -> Vec<RepairRecord> {
         move || {
             build_calls.fetch_add(1, Ordering::SeqCst);
-            let mut records = AutoRepair::load_history(&dir);
-            reproject_calls.fetch_add(1, Ordering::SeqCst);
-            for r in &mut records {
-                r.project = Some("重投影项目".to_string());
-                r.project_source = Some("state_db".to_string());
-            }
-            records.reverse();
-            records
+            build_history_page_snapshot(&dir)
         }
     }
 
@@ -2698,25 +2693,24 @@ mod repair_history_page_tests {
         write_history_file(tmp.path(), &items);
         let cache = Mutex::new(crate::RepairHistoryViewCache::default());
         let build_calls = Arc::new(AtomicUsize::new(0));
-        let reproject_calls = Arc::new(AtomicUsize::new(0));
 
         let p1 = repair_history_page_in_cache(
             &cache,
             None,
             None,
             None,
-            make_build(
-                tmp.path().to_path_buf(),
-                build_calls.clone(),
-                reproject_calls.clone(),
-            ),
+            make_build(tmp.path().to_path_buf(), build_calls.clone()),
         );
         assert_eq!(p1.total, 75);
         assert_eq!(p1.records.len(), 30, "默认 limit 为 30");
         assert_eq!(p1.next_start, Some(30));
         assert!(p1.view_id >= 1);
         assert_eq!(p1.records[0].thread_id, "synthetic-thread-0074");
-        assert_eq!(p1.records[0].project.as_deref(), Some("重投影项目"));
+        assert_eq!(
+            p1.records[0].project.as_deref(),
+            Some("原始项目"),
+            "分页保留历史原 project 字段"
+        );
 
         let vid = p1.view_id;
         let p2 = repair_history_page_in_cache(
@@ -2724,24 +2718,16 @@ mod repair_history_page_tests {
             Some(vid),
             p1.next_start,
             None,
-            make_build(
-                tmp.path().to_path_buf(),
-                build_calls.clone(),
-                reproject_calls.clone(),
-            ),
+            make_build(tmp.path().to_path_buf(), build_calls.clone()),
         );
         assert_eq!(p2.view_id, vid, "后续页复用同一 viewId");
         assert_eq!(p2.records.len(), 30);
+        assert_eq!(p2.records[0].project_source.as_deref(), Some("assignment"));
         assert_eq!(p2.next_start, Some(60));
         assert_eq!(
             build_calls.load(Ordering::SeqCst),
             1,
             "翻页不再 load_history"
-        );
-        assert_eq!(
-            reproject_calls.load(Ordering::SeqCst),
-            1,
-            "翻页不再 list_tasks_meta/重投影归属"
         );
 
         let p3 = repair_history_page_in_cache(
@@ -2749,11 +2735,7 @@ mod repair_history_page_tests {
             Some(vid),
             p2.next_start,
             Some(30),
-            make_build(
-                tmp.path().to_path_buf(),
-                build_calls.clone(),
-                reproject_calls.clone(),
-            ),
+            make_build(tmp.path().to_path_buf(), build_calls.clone()),
         );
         assert_eq!(p3.view_id, vid);
         assert_eq!(p3.records.len(), 15);
@@ -2780,11 +2762,7 @@ mod repair_history_page_tests {
             Some(vid),
             Some(75),
             Some(30),
-            make_build(
-                tmp.path().to_path_buf(),
-                build_calls.clone(),
-                reproject_calls.clone(),
-            ),
+            make_build(tmp.path().to_path_buf(), build_calls.clone()),
         );
         assert_ne!(after_release.view_id, vid);
         assert_eq!(after_release.records[0].thread_id, "synthetic-thread-0074");
@@ -2852,18 +2830,13 @@ mod repair_history_page_tests {
         write_history_file(tmp.path(), &(0..40).map(rec).collect::<Vec<_>>());
         let cache = Mutex::new(crate::RepairHistoryViewCache::default());
         let build_calls = Arc::new(AtomicUsize::new(0));
-        let reproject_calls = Arc::new(AtomicUsize::new(0));
 
         let pa = repair_history_page_in_cache(
             &cache,
             None,
             None,
             Some(10),
-            make_build(
-                tmp.path().to_path_buf(),
-                build_calls.clone(),
-                reproject_calls.clone(),
-            ),
+            make_build(tmp.path().to_path_buf(), build_calls.clone()),
         );
         let vid_a = pa.view_id;
         assert_eq!(pa.total, 40);
@@ -2878,11 +2851,7 @@ mod repair_history_page_tests {
             Some(vid_a),
             Some(10),
             Some(10),
-            make_build(
-                tmp.path().to_path_buf(),
-                build_calls.clone(),
-                reproject_calls.clone(),
-            ),
+            make_build(tmp.path().to_path_buf(), build_calls.clone()),
         );
         assert_eq!(pa_next.view_id, vid_a);
         assert_eq!(
@@ -2902,17 +2871,12 @@ mod repair_history_page_tests {
             Some(vid_a),
             Some(0),
             Some(10),
-            make_build(
-                tmp.path().to_path_buf(),
-                build_calls.clone(),
-                reproject_calls.clone(),
-            ),
+            make_build(tmp.path().to_path_buf(), build_calls.clone()),
         );
         assert!(p_re.view_id > vid_a, "start=0 新快照 viewId 单调递增");
         assert_eq!(p_re.total, 45);
         assert_eq!(p_re.records[0].thread_id, "synthetic-thread-0104");
         assert_eq!(build_calls.load(Ordering::SeqCst), 2);
-        assert_eq!(reproject_calls.load(Ordering::SeqCst), 2);
         {
             let g = cache.lock().unwrap();
             let slot = g.current.as_ref().unwrap();
@@ -2928,11 +2892,7 @@ mod repair_history_page_tests {
                 None,
                 Some(0),
                 Some(10),
-                make_build(
-                    tmp.path().to_path_buf(),
-                    build_calls.clone(),
-                    reproject_calls.clone(),
-                ),
+                make_build(tmp.path().to_path_buf(), build_calls.clone()),
             );
             assert!(pn.view_id > last_vid);
             last_vid = pn.view_id;
@@ -2949,18 +2909,13 @@ mod repair_history_page_tests {
         write_history_file(tmp.path(), &(0..45).map(rec).collect::<Vec<_>>());
         let cache = Mutex::new(crate::RepairHistoryViewCache::default());
         let build_calls = Arc::new(AtomicUsize::new(0));
-        let reproject_calls = Arc::new(AtomicUsize::new(0));
 
         let p1 = repair_history_page_in_cache(
             &cache,
             None,
             None,
             Some(10),
-            make_build(
-                tmp.path().to_path_buf(),
-                build_calls.clone(),
-                reproject_calls.clone(),
-            ),
+            make_build(tmp.path().to_path_buf(), build_calls.clone()),
         );
         // viewId 匹配且 start>0 时复用原快照后续页（不重新 build、viewId 不变）。
         let p1_again = repair_history_page_in_cache(
@@ -2968,11 +2923,7 @@ mod repair_history_page_tests {
             Some(p1.view_id),
             Some(10),
             Some(10),
-            make_build(
-                tmp.path().to_path_buf(),
-                build_calls.clone(),
-                reproject_calls.clone(),
-            ),
+            make_build(tmp.path().to_path_buf(), build_calls.clone()),
         );
         assert_eq!(p1_again.view_id, p1.view_id);
         assert_eq!(p1_again.records[0].thread_id, "synthetic-thread-0034");
@@ -2988,11 +2939,7 @@ mod repair_history_page_tests {
             Some(999_999),
             Some(20),
             Some(10),
-            make_build(
-                tmp.path().to_path_buf(),
-                build_calls.clone(),
-                reproject_calls.clone(),
-            ),
+            make_build(tmp.path().to_path_buf(), build_calls.clone()),
         );
         assert_ne!(unknown.view_id, 999_999);
         assert!(unknown.view_id > p1.view_id);
@@ -3008,11 +2955,7 @@ mod repair_history_page_tests {
             Some(p1.view_id),
             Some(30),
             Some(10),
-            make_build(
-                tmp.path().to_path_buf(),
-                build_calls.clone(),
-                reproject_calls.clone(),
-            ),
+            make_build(tmp.path().to_path_buf(), build_calls.clone()),
         );
         assert_ne!(stale_old.view_id, p1.view_id);
         assert_eq!(stale_old.records[0].thread_id, "synthetic-thread-0044");
@@ -3041,29 +2984,20 @@ mod repair_history_page_tests {
 
         let cache = Mutex::new(crate::RepairHistoryViewCache::default());
         let build_calls = Arc::new(AtomicUsize::new(0));
-        let reproject_calls = Arc::new(AtomicUsize::new(0));
 
         let p1 = repair_history_page_in_cache(
             &cache,
             None,
             None,
             Some(7),
-            make_build(
-                tmp.path().to_path_buf(),
-                build_calls.clone(),
-                reproject_calls.clone(),
-            ),
+            make_build(tmp.path().to_path_buf(), build_calls.clone()),
         );
         let p2 = repair_history_page_in_cache(
             &cache,
             Some(p1.view_id),
             p1.next_start,
             Some(7),
-            make_build(
-                tmp.path().to_path_buf(),
-                build_calls.clone(),
-                reproject_calls.clone(),
-            ),
+            make_build(tmp.path().to_path_buf(), build_calls.clone()),
         );
         assert_eq!(p2.view_id, p1.view_id, "删除前分页复用同一 viewId");
 
@@ -3104,11 +3038,7 @@ mod repair_history_page_tests {
             Some(p1.view_id),
             Some(7),
             Some(7),
-            make_build(
-                tmp.path().to_path_buf(),
-                build_calls.clone(),
-                reproject_calls.clone(),
-            ),
+            make_build(tmp.path().to_path_buf(), build_calls.clone()),
         );
         assert_ne!(after_delete_old_vid.view_id, p1.view_id);
         assert_eq!(after_delete_old_vid.total, 39, "删除后重建读取最新总数");
@@ -3125,11 +3055,7 @@ mod repair_history_page_tests {
             Some(after_delete_old_vid.view_id),
             Some(7),
             Some(7),
-            make_build(
-                tmp.path().to_path_buf(),
-                build_calls.clone(),
-                reproject_calls.clone(),
-            ),
+            make_build(tmp.path().to_path_buf(), build_calls.clone()),
         );
         assert_eq!(after_clear_old_vid.total, 0);
         assert!(after_clear_old_vid.records.is_empty());
@@ -3140,14 +3066,43 @@ mod repair_history_page_tests {
             None,
             Some(0),
             None,
-            make_build(
-                tmp.path().to_path_buf(),
-                build_calls.clone(),
-                reproject_calls.clone(),
-            ),
+            make_build(tmp.path().to_path_buf(), build_calls.clone()),
         );
         assert_eq!(fresh_home.total, 0);
         assert!(fresh_home.records.is_empty());
         assert!(cache.lock().unwrap().current.is_none());
+    }
+
+    #[test]
+    fn production_page_snapshot_preserves_original_project_fields_and_order() {
+        let tmp = HistTmpDir::new();
+        let mut items: Vec<RepairRecord> = (0..12).map(rec).collect();
+        for (i, r) in items.iter_mut().enumerate() {
+            r.project = Some(format!("历史原项目-{i}"));
+            r.project_source = Some("assignment".to_string());
+        }
+        write_history_file(tmp.path(), &items);
+        let before_bytes = std::fs::read(tmp.path().join("repair-history.jsonl")).unwrap();
+
+        let snap = build_history_page_snapshot(tmp.path());
+        assert_eq!(snap.len(), items.len());
+        for (idx, r) in snap.iter().enumerate() {
+            let expected_idx = items.len() - 1 - idx;
+            assert_eq!(r.thread_id, format!("synthetic-thread-{expected_idx:04}"));
+            assert_eq!(
+                r.project.as_deref(),
+                Some(format!("历史原项目-{expected_idx}").as_str())
+            );
+            assert_eq!(
+                r.project_source.as_deref(),
+                Some("assignment"),
+                "保留历史原 projectSource 不重投影"
+            );
+        }
+        assert_eq!(
+            std::fs::read(tmp.path().join("repair-history.jsonl")).unwrap(),
+            before_bytes,
+            "分页快照不改写历史文件"
+        );
     }
 }
