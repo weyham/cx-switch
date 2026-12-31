@@ -85,6 +85,29 @@ pub struct UpdateBadge {
     pub manual_only: bool,
 }
 
+/// 「记录」页分页单视图快照槽（仅存最新在前且已归属重投影的记录）。
+pub struct RepairHistoryViewSlot {
+    pub view_id: u64,
+    pub records: Vec<halcyon_core::auto_repair::RepairRecord>,
+}
+
+/// 「记录」页进程内最多一份的分页视图缓存（新首屏替换旧视图；末页后释放）。
+#[derive(Default)]
+pub struct RepairHistoryViewCache {
+    pub next_view_id: u64,
+    pub current: Option<RepairHistoryViewSlot>,
+}
+
+/// `get_repair_history_page` 返回结构（camelCase 序列化）。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairHistoryPage {
+    pub records: Vec<halcyon_core::auto_repair::RepairRecord>,
+    pub view_id: u64,
+    pub next_start: Option<usize>,
+    pub total: usize,
+}
+
 /// 应用全局状态。
 pub struct ShimState {
     pub update: update_runtime::UpdateRuntime,
@@ -124,6 +147,8 @@ pub struct ShimState {
     pub compat_report: Mutex<Option<halcyon_core::codex_compat_check::CompatReport>>,
     /// 全局用量展示口径（"used" / "left"）。
     pub usage_display: Mutex<config::UsageDisplay>,
+    /// 「记录」页渐进展示单视图快照缓存（与旧 `get_repair_history` 全量接口并存）。
+    pub repair_history_view: Mutex<RepairHistoryViewCache>,
 }
 
 impl Default for ShimState {
@@ -154,6 +179,7 @@ impl Default for ShimState {
             update_badge: Mutex::new(None),
             compat_report: Mutex::new(None),
             usage_display: Mutex::new(config::UsageDisplay::Used),
+            repair_history_view: Mutex::new(RepairHistoryViewCache::default()),
         }
     }
 }
@@ -420,6 +446,7 @@ pub fn run() {
             commands::list_thread_images,
             commands::enqueue_image_slim_selection,
             commands::get_repair_history,
+            commands::get_repair_history_page,
             commands::delete_repair_history_record,
             commands::clear_repair_history,
             commands::get_compat_report,

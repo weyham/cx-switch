@@ -1323,14 +1323,120 @@ fn repair_history_blocking() -> Value {
     json!({ "records": records })
 }
 
+/// 「记录」页分页读取：在缓存锁内仅做取/替换/释放视图与 clone 当前页切片；快照构建由 `build` 在锁外完成。
+/// `build` 返回「最新在前」的快照记录（生产闭包内含 load_history → reproject_history → reverse）。
+pub(crate) fn repair_history_page_in_cache(
+    cache: &std::sync::Mutex<crate::RepairHistoryViewCache>,
+    view_id: Option<u64>,
+    start: Option<usize>,
+    limit: Option<usize>,
+    build: impl FnOnce() -> Vec<halcyon_core::auto_repair::RepairRecord>,
+) -> crate::RepairHistoryPage {
+    let limit = limit.unwrap_or(30).clamp(1, 50);
+    let need_new = view_id.is_none() || start.unwrap_or(0) == 0;
+
+    if !need_new {
+        let req_vid = view_id.unwrap_or_default();
+        let offset = start.unwrap_or(0);
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let page_slice = guard.current.as_ref().and_then(|slot| {
+            if slot.view_id != req_vid {
+                return None;
+            }
+            let total = slot.records.len();
+            let start_idx = offset.min(total);
+            let end_idx = start_idx.saturating_add(limit).min(total);
+            let page = slot.records[start_idx..end_idx].to_vec();
+            let next_start = if end_idx < total { Some(end_idx) } else { None };
+            Some((page, next_start, total))
+        });
+        if let Some((records, next_start, total)) = page_slice {
+            // 末页（或越界空页）交付后立即释放快照；后续旧 viewId 请求会安全重建。
+            if next_start.is_none() {
+                guard.current = None;
+            }
+            return crate::RepairHistoryPage {
+                records,
+                view_id: req_vid,
+                next_start,
+                total,
+            };
+        }
+        // viewId 不存在或已被替换：guard 随本块结束释放，下面对快照的重建在锁外执行。
+    }
+
+    // 快照构建（load_history + reproject_history + reverse）在缓存锁外执行，不持锁做文件/盘点 IO。
+    let records = build();
+    let total = records.len();
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    g.next_view_id = g.next_view_id.saturating_add(1).max(1);
+    let vid = g.next_view_id;
+    let end_idx = limit.min(total);
+    let page = records[..end_idx].to_vec();
+    let next_start = if end_idx < total { Some(end_idx) } else { None };
+    g.current = if next_start.is_some() {
+        Some(crate::RepairHistoryViewSlot {
+            view_id: vid,
+            records,
+        })
+    } else {
+        None
+    };
+    crate::RepairHistoryPage {
+        records: page,
+        view_id: vid,
+        next_start,
+        total,
+    }
+}
+
+/// 删除/清空成功后释放旧分页快照，使后续旧 `viewId` 请求安全重建而不读旧快照。
+pub(crate) fn invalidate_repair_history_view_in_cache(
+    cache: &std::sync::Mutex<crate::RepairHistoryViewCache>,
+) {
+    cache.lock().unwrap_or_else(|e| e.into_inner()).current = None;
+}
+
+/// 修复历史分页（「记录」页渐进展示）：最新在前；viewId 缺省或 start=0 建新快照，后续页复用快照。
+#[tauri::command]
+pub async fn get_repair_history_page(
+    app: AppHandle,
+    view_id: Option<u64>,
+    start: Option<usize>,
+    limit: Option<usize>,
+) -> crate::RepairHistoryPage {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ShimState>();
+        repair_history_page_in_cache(&state.repair_history_view, view_id, start, limit, || {
+            let mut records = halcyon_core::auto_repair::AutoRepair::load_history(
+                &crate::auto_repair_loop::data_dir(),
+            );
+            if let Some(home) = crate::auto_repair_loop::codex_home() {
+                records = halcyon_core::auto_repair::AutoRepair::reproject_history(&home, records);
+            }
+            records.reverse();
+            records
+        })
+    })
+    .await
+    .unwrap_or_else(|_| crate::RepairHistoryPage {
+        records: Vec::new(),
+        view_id: 0,
+        next_start: None,
+        total: 0,
+    })
+}
+
 /// 删除一条修复历史（index 为「最新在前」展示顺序的下标）。
 #[tauri::command]
-pub async fn delete_repair_history_record(index: usize) -> Result<Value, String> {
+pub async fn delete_repair_history_record(app: AppHandle, index: usize) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         halcyon_core::auto_repair::AutoRepair::delete_history_at(
             &crate::auto_repair_loop::data_dir(),
             index,
         )?;
+        let state = app.state::<ShimState>();
+        invalidate_repair_history_view_in_cache(&state.repair_history_view);
         Ok::<Value, String>(json!({ "deleted": true }))
     })
     .await
@@ -1339,11 +1445,13 @@ pub async fn delete_repair_history_record(index: usize) -> Result<Value, String>
 
 /// 清空全部修复历史。
 #[tauri::command]
-pub async fn clear_repair_history() -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(|| {
+pub async fn clear_repair_history(app: AppHandle) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
         let cleared = halcyon_core::auto_repair::AutoRepair::clear_history(
             &crate::auto_repair_loop::data_dir(),
         )?;
+        let state = app.state::<ShimState>();
+        invalidate_repair_history_view_in_cache(&state.repair_history_view);
         Ok::<Value, String>(json!({ "cleared": cleared }))
     })
     .await
@@ -2502,5 +2610,544 @@ mod key_pool_ipc_tests {
         if let Some(h) = taken {
             h.shutdown();
         }
+    }
+}
+#[cfg(test)]
+mod repair_history_page_tests {
+    use super::*;
+    use halcyon_core::auto_repair::{AutoRepair, RepairKinds, RepairRecord};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct HistTmpDir(std::path::PathBuf);
+    impl HistTmpDir {
+        fn new() -> Self {
+            let p = std::env::temp_dir().join(format!("cxs-histpage-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl Drop for HistTmpDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn rec(i: usize) -> RepairRecord {
+        RepairRecord {
+            thread_id: format!("synthetic-thread-{i:04}"),
+            title: Some(format!("任务 {i}")),
+            project: Some("原始项目".to_string()),
+            project_source: Some("assignment".to_string()),
+            target_cwd: None,
+            kinds: RepairKinds::model_only(),
+            outcome: "done".to_string(),
+            details: vec!["已更新模型".to_string()],
+            executed_at: format!("2026-01-01 00:{:02}:{:02}", i / 60, i % 60),
+            elapsed_ms: Some(10 + i as u64),
+        }
+    }
+
+    fn write_history_file(dir: &std::path::Path, items: &[RepairRecord]) {
+        let mut text = String::new();
+        for r in items {
+            text.push_str(&serde_json::to_string(r).unwrap());
+            text.push('\n');
+        }
+        std::fs::write(dir.join("repair-history.jsonl"), text).unwrap();
+    }
+
+    fn append_history_file(dir: &std::path::Path, items: &[RepairRecord]) {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("repair-history.jsonl"))
+            .unwrap();
+        for r in items {
+            let mut line = serde_json::to_string(r).unwrap();
+            line.push('\n');
+            f.write_all(line.as_bytes()).unwrap();
+        }
+    }
+
+    fn make_build(
+        dir: std::path::PathBuf,
+        build_calls: Arc<AtomicUsize>,
+        reproject_calls: Arc<AtomicUsize>,
+    ) -> impl FnOnce() -> Vec<RepairRecord> {
+        move || {
+            build_calls.fetch_add(1, Ordering::SeqCst);
+            let mut records = AutoRepair::load_history(&dir);
+            reproject_calls.fetch_add(1, Ordering::SeqCst);
+            for r in &mut records {
+                r.project = Some("重投影项目".to_string());
+                r.project_source = Some("state_db".to_string());
+            }
+            records.reverse();
+            records
+        }
+    }
+
+    #[test]
+    fn pages_reuse_single_snapshot_preserve_order_and_release_after_last_page() {
+        let tmp = HistTmpDir::new();
+        let items: Vec<RepairRecord> = (0..75).map(rec).collect();
+        write_history_file(tmp.path(), &items);
+        let cache = Mutex::new(crate::RepairHistoryViewCache::default());
+        let build_calls = Arc::new(AtomicUsize::new(0));
+        let reproject_calls = Arc::new(AtomicUsize::new(0));
+
+        let p1 = repair_history_page_in_cache(
+            &cache,
+            None,
+            None,
+            None,
+            make_build(
+                tmp.path().to_path_buf(),
+                build_calls.clone(),
+                reproject_calls.clone(),
+            ),
+        );
+        assert_eq!(p1.total, 75);
+        assert_eq!(p1.records.len(), 30, "默认 limit 为 30");
+        assert_eq!(p1.next_start, Some(30));
+        assert!(p1.view_id >= 1);
+        assert_eq!(p1.records[0].thread_id, "synthetic-thread-0074");
+        assert_eq!(p1.records[0].project.as_deref(), Some("重投影项目"));
+
+        let vid = p1.view_id;
+        let p2 = repair_history_page_in_cache(
+            &cache,
+            Some(vid),
+            p1.next_start,
+            None,
+            make_build(
+                tmp.path().to_path_buf(),
+                build_calls.clone(),
+                reproject_calls.clone(),
+            ),
+        );
+        assert_eq!(p2.view_id, vid, "后续页复用同一 viewId");
+        assert_eq!(p2.records.len(), 30);
+        assert_eq!(p2.next_start, Some(60));
+        assert_eq!(
+            build_calls.load(Ordering::SeqCst),
+            1,
+            "翻页不再 load_history"
+        );
+        assert_eq!(
+            reproject_calls.load(Ordering::SeqCst),
+            1,
+            "翻页不再 list_tasks_meta/重投影归属"
+        );
+
+        let p3 = repair_history_page_in_cache(
+            &cache,
+            Some(vid),
+            p2.next_start,
+            Some(30),
+            make_build(
+                tmp.path().to_path_buf(),
+                build_calls.clone(),
+                reproject_calls.clone(),
+            ),
+        );
+        assert_eq!(p3.view_id, vid);
+        assert_eq!(p3.records.len(), 15);
+        assert_eq!(p3.total, 75);
+        assert_eq!(p3.next_start, None, "末页 nextStart 为 null");
+        assert!(
+            cache.lock().unwrap().current.is_none(),
+            "末页交付后释放快照缓存"
+        );
+        assert_eq!(build_calls.load(Ordering::SeqCst), 1);
+
+        let mut joined: Vec<String> = Vec::new();
+        for p in [&p1, &p2, &p3] {
+            for r in &p.records {
+                joined.push(r.thread_id.clone());
+            }
+        }
+        let mut expected: Vec<String> = items.iter().map(|r| r.thread_id.clone()).collect();
+        expected.reverse();
+        assert_eq!(joined, expected, "拼接分页必须等于原最新在前全量顺序");
+
+        let after_release = repair_history_page_in_cache(
+            &cache,
+            Some(vid),
+            Some(75),
+            Some(30),
+            make_build(
+                tmp.path().to_path_buf(),
+                build_calls.clone(),
+                reproject_calls.clone(),
+            ),
+        );
+        assert_ne!(after_release.view_id, vid);
+        assert_eq!(after_release.records[0].thread_id, "synthetic-thread-0074");
+    }
+
+    #[test]
+    fn limit_clamped_and_exact_next_start_boundaries() {
+        let tmp = HistTmpDir::new();
+        write_history_file(tmp.path(), &(0..130).map(rec).collect::<Vec<_>>());
+        let cache = Mutex::new(crate::RepairHistoryViewCache::default());
+        let mk = || {
+            let dir = tmp.path().to_path_buf();
+            move || {
+                let mut r = AutoRepair::load_history(&dir);
+                r.reverse();
+                r
+            }
+        };
+        let p1 = repair_history_page_in_cache(&cache, None, None, Some(100), mk());
+        assert_eq!(p1.records.len(), 50, "limit 上限 50");
+        assert_eq!(p1.next_start, Some(50));
+        let vid = p1.view_id;
+        let p2 = repair_history_page_in_cache(&cache, Some(vid), Some(50), Some(100), mk());
+        assert_eq!(p2.records.len(), 50);
+        assert_eq!(p2.next_start, Some(100));
+        let p3 = repair_history_page_in_cache(&cache, Some(vid), p2.next_start, Some(100), mk());
+        assert_eq!(p3.records.len(), 30);
+        assert_eq!(p3.next_start, None);
+
+        let p_zero = repair_history_page_in_cache(&cache, None, Some(0), Some(0), mk());
+        assert_eq!(p_zero.records.len(), 1, "limit=0 收敛到 >=1 防死循环");
+        assert_eq!(p_zero.next_start, Some(1));
+
+        let tmp50 = HistTmpDir::new();
+        write_history_file(tmp50.path(), &(0..50).map(rec).collect::<Vec<_>>());
+        let cache50 = Mutex::new(crate::RepairHistoryViewCache::default());
+        let exact = repair_history_page_in_cache(&cache50, None, Some(0), Some(50), {
+            let d = tmp50.path().to_path_buf();
+            move || {
+                let mut r = AutoRepair::load_history(&d);
+                r.reverse();
+                r
+            }
+        });
+        assert_eq!(
+            exact.next_start, None,
+            "首页即整页满且到末尾时 nextStart 直接 null"
+        );
+        assert!(cache50.lock().unwrap().current.is_none());
+
+        let tmp0 = HistTmpDir::new();
+        write_history_file(tmp0.path(), &[]);
+        let cache0 = Mutex::new(crate::RepairHistoryViewCache::default());
+        let empty = repair_history_page_in_cache(&cache0, None, None, None, {
+            let d = tmp0.path().to_path_buf();
+            move || AutoRepair::load_history(&d)
+        });
+        assert_eq!(empty.total, 0);
+        assert!(empty.records.is_empty());
+        assert_eq!(empty.next_start, None);
+    }
+    #[test]
+    fn new_home_or_start_zero_rebuilds_snapshot_isolated_and_bounded_single_view() {
+        let tmp = HistTmpDir::new();
+        write_history_file(tmp.path(), &(0..40).map(rec).collect::<Vec<_>>());
+        let cache = Mutex::new(crate::RepairHistoryViewCache::default());
+        let build_calls = Arc::new(AtomicUsize::new(0));
+        let reproject_calls = Arc::new(AtomicUsize::new(0));
+
+        let pa = repair_history_page_in_cache(
+            &cache,
+            None,
+            None,
+            Some(10),
+            make_build(
+                tmp.path().to_path_buf(),
+                build_calls.clone(),
+                reproject_calls.clone(),
+            ),
+        );
+        let vid_a = pa.view_id;
+        assert_eq!(pa.total, 40);
+
+        // 快照建立后磁盘新增记录：旧 view 后续页仍来自同一快照（total 不变、不重新 build）。
+        append_history_file(
+            tmp.path(),
+            &[rec(100), rec(101), rec(102), rec(103), rec(104)],
+        );
+        let pa_next = repair_history_page_in_cache(
+            &cache,
+            Some(vid_a),
+            Some(10),
+            Some(10),
+            make_build(
+                tmp.path().to_path_buf(),
+                build_calls.clone(),
+                reproject_calls.clone(),
+            ),
+        );
+        assert_eq!(pa_next.view_id, vid_a);
+        assert_eq!(
+            pa_next.total, 40,
+            "旧 view 快照隔离：新落盘记录不混入在途快照"
+        );
+        assert_eq!(pa_next.records[0].thread_id, "synthetic-thread-0029");
+        assert_eq!(
+            build_calls.load(Ordering::SeqCst),
+            1,
+            "后续页不重算归属/不重读历史"
+        );
+
+        // 即使带 viewId，只要 start=0 也必须创建新快照。
+        let p_re = repair_history_page_in_cache(
+            &cache,
+            Some(vid_a),
+            Some(0),
+            Some(10),
+            make_build(
+                tmp.path().to_path_buf(),
+                build_calls.clone(),
+                reproject_calls.clone(),
+            ),
+        );
+        assert!(p_re.view_id > vid_a, "start=0 新快照 viewId 单调递增");
+        assert_eq!(p_re.total, 45);
+        assert_eq!(p_re.records[0].thread_id, "synthetic-thread-0104");
+        assert_eq!(build_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(reproject_calls.load(Ordering::SeqCst), 2);
+        {
+            let g = cache.lock().unwrap();
+            let slot = g.current.as_ref().unwrap();
+            assert_eq!(slot.view_id, p_re.view_id, "单视图容器只保留最新一个 view");
+            assert_eq!(slot.records.len(), 45);
+        }
+
+        // 连续多次新首屏：viewId 严格单调、始终只有一份视图（有界不增长）。
+        let mut last_vid = p_re.view_id;
+        for _ in 0..6 {
+            let pn = repair_history_page_in_cache(
+                &cache,
+                None,
+                Some(0),
+                Some(10),
+                make_build(
+                    tmp.path().to_path_buf(),
+                    build_calls.clone(),
+                    reproject_calls.clone(),
+                ),
+            );
+            assert!(pn.view_id > last_vid);
+            last_vid = pn.view_id;
+            assert_eq!(
+                cache.lock().unwrap().current.as_ref().unwrap().view_id,
+                last_vid
+            );
+        }
+    }
+
+    #[test]
+    fn view_id_mismatch_safely_rebuilds_and_contract_has_no_paths() {
+        let tmp = HistTmpDir::new();
+        write_history_file(tmp.path(), &(0..45).map(rec).collect::<Vec<_>>());
+        let cache = Mutex::new(crate::RepairHistoryViewCache::default());
+        let build_calls = Arc::new(AtomicUsize::new(0));
+        let reproject_calls = Arc::new(AtomicUsize::new(0));
+
+        let p1 = repair_history_page_in_cache(
+            &cache,
+            None,
+            None,
+            Some(10),
+            make_build(
+                tmp.path().to_path_buf(),
+                build_calls.clone(),
+                reproject_calls.clone(),
+            ),
+        );
+        // viewId 匹配且 start>0 时复用原快照后续页（不重新 build、viewId 不变）。
+        let p1_again = repair_history_page_in_cache(
+            &cache,
+            Some(p1.view_id),
+            Some(10),
+            Some(10),
+            make_build(
+                tmp.path().to_path_buf(),
+                build_calls.clone(),
+                reproject_calls.clone(),
+            ),
+        );
+        assert_eq!(p1_again.view_id, p1.view_id);
+        assert_eq!(p1_again.records[0].thread_id, "synthetic-thread-0034");
+        assert_eq!(
+            build_calls.load(Ordering::SeqCst),
+            1,
+            "viewId 匹配时不重新构建快照"
+        );
+
+        // 不存在的 viewId：安全新建新快照并返回新快照的第 0 偏移首页。
+        let unknown = repair_history_page_in_cache(
+            &cache,
+            Some(999_999),
+            Some(20),
+            Some(10),
+            make_build(
+                tmp.path().to_path_buf(),
+                build_calls.clone(),
+                reproject_calls.clone(),
+            ),
+        );
+        assert_ne!(unknown.view_id, 999_999);
+        assert!(unknown.view_id > p1.view_id);
+        assert_eq!(unknown.total, 45);
+        assert_eq!(unknown.records.len(), 10);
+        assert_eq!(unknown.records[0].thread_id, "synthetic-thread-0044");
+        assert_eq!(unknown.next_start, Some(10));
+        assert_eq!(build_calls.load(Ordering::SeqCst), 2);
+
+        // 已被替换的旧 viewId：同样安全新建，不报错、不混旧数据，且序列化无本机路径。
+        let stale_old = repair_history_page_in_cache(
+            &cache,
+            Some(p1.view_id),
+            Some(30),
+            Some(10),
+            make_build(
+                tmp.path().to_path_buf(),
+                build_calls.clone(),
+                reproject_calls.clone(),
+            ),
+        );
+        assert_ne!(stale_old.view_id, p1.view_id);
+        assert_eq!(stale_old.records[0].thread_id, "synthetic-thread-0044");
+        let val = serde_json::to_value(&stale_old).unwrap();
+        let mut keys: Vec<&str> = val
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort();
+        assert_eq!(keys, vec!["nextStart", "records", "total", "viewId"]);
+        assert_eq!(val["viewId"].as_u64(), Some(stale_old.view_id));
+        assert_eq!(val["total"].as_u64(), Some(45));
+        let s = serde_json::to_string(&val).unwrap();
+        assert!(!s.contains(&tmp.path().to_string_lossy().to_string()));
+        assert!(cache.lock().unwrap().current.is_some());
+    }
+
+    #[test]
+    fn display_index_alignment_and_delete_or_clear_invalidation_rebuilds() {
+        let tmp = HistTmpDir::new();
+        let items: Vec<RepairRecord> = (0..40).map(rec).collect();
+        write_history_file(tmp.path(), &items);
+        let original_bytes = std::fs::read(tmp.path().join("repair-history.jsonl")).unwrap();
+
+        let cache = Mutex::new(crate::RepairHistoryViewCache::default());
+        let build_calls = Arc::new(AtomicUsize::new(0));
+        let reproject_calls = Arc::new(AtomicUsize::new(0));
+
+        let p1 = repair_history_page_in_cache(
+            &cache,
+            None,
+            None,
+            Some(7),
+            make_build(
+                tmp.path().to_path_buf(),
+                build_calls.clone(),
+                reproject_calls.clone(),
+            ),
+        );
+        let p2 = repair_history_page_in_cache(
+            &cache,
+            Some(p1.view_id),
+            p1.next_start,
+            Some(7),
+            make_build(
+                tmp.path().to_path_buf(),
+                build_calls.clone(),
+                reproject_calls.clone(),
+            ),
+        );
+        assert_eq!(p2.view_id, p1.view_id, "删除前分页复用同一 viewId");
+
+        // 跨页拼接下标与 delete_history_at 的 displayIndex（最新在前）完全对齐。
+        let mut joined: Vec<&RepairRecord> = Vec::new();
+        for r in p1.records.iter().chain(p2.records.iter()) {
+            joined.push(r);
+        }
+        let g = 7 + 3; // p2 第 4 条对应全局 displayIndex = 10
+        let target_tid = joined[g].thread_id.clone();
+        let tmp_copy = HistTmpDir::new();
+        std::fs::copy(
+            tmp.path().join("repair-history.jsonl"),
+            tmp_copy.path().join("repair-history.jsonl"),
+        )
+        .unwrap();
+        AutoRepair::delete_history_at(tmp_copy.path(), g).unwrap();
+        let mut after_del = AutoRepair::load_history(tmp_copy.path());
+        after_del.reverse();
+        assert!(
+            !after_del.iter().any(|r| r.thread_id == target_tid),
+            "displayIndex 删除的正是分页中该下标记录"
+        );
+        assert_eq!(after_del.len(), items.len() - 1);
+
+        // 原文件在分页/重投影过程中未被改写。
+        assert_eq!(
+            std::fs::read(tmp.path().join("repair-history.jsonl")).unwrap(),
+            original_bytes
+        );
+
+        // 删除成功后失效旧 view：旧 viewId 请求安全重建为新数据，新首屏也必为新数据。
+        AutoRepair::delete_history_at(tmp.path(), 3).unwrap();
+        invalidate_repair_history_view_in_cache(&cache);
+        assert!(cache.lock().unwrap().current.is_none());
+        let after_delete_old_vid = repair_history_page_in_cache(
+            &cache,
+            Some(p1.view_id),
+            Some(7),
+            Some(7),
+            make_build(
+                tmp.path().to_path_buf(),
+                build_calls.clone(),
+                reproject_calls.clone(),
+            ),
+        );
+        assert_ne!(after_delete_old_vid.view_id, p1.view_id);
+        assert_eq!(after_delete_old_vid.total, 39, "删除后重建读取最新总数");
+        assert_eq!(
+            after_delete_old_vid.records[0].thread_id,
+            "synthetic-thread-0039"
+        );
+
+        // 清空成功后失效旧 view：旧 viewId 与新首屏都得到空历史且不残留快照。
+        AutoRepair::clear_history(tmp.path()).unwrap();
+        invalidate_repair_history_view_in_cache(&cache);
+        let after_clear_old_vid = repair_history_page_in_cache(
+            &cache,
+            Some(after_delete_old_vid.view_id),
+            Some(7),
+            Some(7),
+            make_build(
+                tmp.path().to_path_buf(),
+                build_calls.clone(),
+                reproject_calls.clone(),
+            ),
+        );
+        assert_eq!(after_clear_old_vid.total, 0);
+        assert!(after_clear_old_vid.records.is_empty());
+        assert_eq!(after_clear_old_vid.next_start, None);
+        assert!(cache.lock().unwrap().current.is_none());
+        let fresh_home = repair_history_page_in_cache(
+            &cache,
+            None,
+            Some(0),
+            None,
+            make_build(
+                tmp.path().to_path_buf(),
+                build_calls.clone(),
+                reproject_calls.clone(),
+            ),
+        );
+        assert_eq!(fresh_home.total, 0);
+        assert!(fresh_home.records.is_empty());
+        assert!(cache.lock().unwrap().current.is_none());
     }
 }
