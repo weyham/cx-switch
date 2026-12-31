@@ -5040,72 +5040,108 @@ async function flushTimers(ms = 15) {
 }
 const textOf = (v) => [].concat(v ?? []).map(x => { if (x === null || x === undefined || typeof x === 'boolean') return ''; if (typeof x === 'object' && 'props' in x) return textOf(x.props.children); return String(x); }).join('');
 const logTitles = () => nodes.filter(e => e.type === 'div' && e.props.className === 'repair-task-name').map(e => textOf(e.props.children));
+const logRec = (i, over = {}) => ({
+    threadId: `tid-${i}`,
+    title: `记录${String(i).padStart(2, '0')}`,
+    project: '项目组P',
+    projectSource: 'assignment',
+    kinds: { model: true },
+    outcome: 'done',
+    details: [],
+    executedAt: `2026-01-01 12:00:${String(59 - i).padStart(2, '0')}`,
+    ...over,
+});
+const findLoadMoreBtn = () => nodes.find(e => e.type === 'button' && [].concat(e.props.children).join('').includes('加载更多'));
 
-test('逐条记录：REPAIR_LOG_PAGE_SIZE=1，第1条先显示（下一项未返回时仅1条），严格按 0,1,2… 逐条出现不重复', async () => {
+test('列表驱动无限滚动：首屏仅一批立即显示且不自动拉后续；onLoadMore 单批在飞去重、viewId 复用、顺序无重复', async () => {
     resetAppHarness();
-    assert.match(fs.readFileSync(path.join(__dirname, 'App.tsx'), 'utf8'), /const REPAIR_LOG_PAGE_SIZE = 1\b/);
-    const fmtTime = (i) => {
-        const d = new Date(Date.UTC(2026, 0, 1, 12, 0, 0) - i * 1000);
-        const p = (n) => String(n).padStart(2, '0');
-        return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
-    };
-    const mkRec = (i) => ({
-        threadId: `tid-${i}`,
-        title: `逐条记录${i}`,
-        project: '项目组P',
-        projectSource: 'assignment',
-        kinds: { model: true },
-        outcome: 'done',
-        details: [],
-        executedAt: fmtTime(i),
-    });
-    const deferredByStart = {};
-    for (let i = 0; i < 5; i++) deferredByStart[i] = makeDeferred();
+    const all = Array.from({ length: 21 }, (_, i) => logRec(i));
     const requests = [];
+    const byStart = {};
     repairHistoryPageMock = (args) => {
-        const s = args?.start ?? 0;
-        requests.push({ start: s, args });
-        return deferredByStart[s].promise;
+        requests.push({ ...args });
+        byStart[args.start] = makeDeferred();
+        return byStart[args.start].promise;
     };
-
     render();
     await tick();
     navigate('记录');
     render();
-    assert.equal(requests.length, 1, '首次只发第 1 条请求');
-    assert.deepEqual(requests[0].args, { start: 0, limit: 1 }, '首屏 limit=1');
-    assert.equal(callArgs('get_repair_history').length, 0);
+    assert.equal(requests.length, 1, '首屏只发一次首批请求');
+    assert.deepEqual(requests[0], { start: 0, limit: 8 }, '首屏小批量 8 条');
 
-    deferredByStart[0].resolve({ records: [mkRec(0)], viewId: 99, nextStart: 1, total: 5 });
+    byStart[0].resolve({ records: all.slice(0, 8), viewId: 42, nextStart: 8, total: 21 });
+    await flushTimers(40);
+    assert.equal(logTitles().length, 8, '首批 8 条立即显示');
+    assert.equal(requests.length, 1, '未触发哨兵/加载更多时绝不自动拉完后续历史');
+    assert.ok(findLoadMoreBtn(), '无 IntersectionObserver 环境提供显式加载更多兜底按钮');
+
+    // 连续触发两次加载更多：只允许 1 个在途请求
+    findLoadMoreBtn().props.onClick();
+    render();
+    findLoadMoreBtn().props.onClick();
+    await flushTimers(15);
+    assert.equal(requests.length, 2, '重复触发加载更多被单在途门禁去重');
+    assert.deepEqual(requests[1], { viewId: 42, start: 8, limit: 8 }, '复用 viewId 与游标 start=8');
+    byStart[8].resolve({ records: all.slice(8, 16), viewId: 42, nextStart: 16, total: 21 });
     await flushTimers(20);
-    assert.deepEqual(logTitles(), ['逐条记录0'], '下一项未返回时页面恰有第 1 条');
-    assert.equal(requests.length, 2, '仅后台请求下一条 index=1，不并发其余');
-    assert.deepEqual(requests[1].args, { viewId: 99, start: 1, limit: 1 });
+    assert.equal(logTitles().length, 16, '第二批自然追加到现有列表');
 
-    // 加载中搜索无结果不误报最终“没有匹配”
-    const searchInput = () => inMain('main', e => e.type === 'input' && typeof e.props.placeholder === 'string' && e.props.placeholder.includes('搜索任务名'));
-    searchInput().props.onChange({ target: { value: '不存在检索词abc' } });
-    render();
-    assert.doesNotMatch(html, /没有匹配的记录。/);
-    searchInput().props.onChange({ target: { value: '' } });
-    render();
-
-    for (let start = 1; start <= 4; start++) {
-        const isLast = start === 4;
-        deferredByStart[start].resolve({ records: [mkRec(start)], viewId: 99, nextStart: isLast ? null : start + 1, total: 5 });
-        await flushTimers(20);
-        assert.deepEqual(logTitles(), Array.from({ length: start + 1 }, (_, k) => `逐条记录${k}`), `index=${start} 返回后严格按序逐条出现，未提前出现后续项`);
-        assert.equal(requests.length, isLast ? 5 : start + 2, '未结束每次仅多一个下一条请求');
-        if (!isLast) assert.deepEqual(requests[start + 1].args, { viewId: 99, start: start + 1, limit: 1 });
-    }
-    assert.deepEqual(requests.map(r => r.args.start), [0, 1, 2, 3, 4]);
-    assert.ok(requests.every(r => r.args.limit === 1));
-    assert.doesNotMatch(html, /正在后台加载/);
-    assert.equal(callArgs('get_repair_history').length, 0);
+    findLoadMoreBtn().props.onClick();
+    await flushTimers(15);
+    assert.equal(requests.length, 3);
+    assert.deepEqual(requests[2], { viewId: 42, start: 16, limit: 8 });
+    byStart[16].resolve({ records: all.slice(16, 21), viewId: 42, nextStart: null, total: 21 });
+    await flushTimers(20);
+    assert.deepEqual(logTitles(), all.map(r => r.title), '全部加载后顺序无重复');
+    assert.equal(findLoadMoreBtn(), undefined, 'hasMore=false 后加载更多消失');
+    assert.equal(callArgs('get_repair_history').length, 0, '旧全量接口零调用');
     resetAppHarness();
 });
 
-test('逐条记录：旧代次迟到项不覆盖删除刷新/panel-hidden 后首屏；后台单条失败保留已显示项并断点重试', async () => {
+test('列表驱动无限滚动：搜索激活后台顺序补齐快照且不阻塞输入，未补齐不报最终无匹配，命中末批记录', async () => {
+    resetAppHarness();
+    const all = Array.from({ length: 21 }, (_, i) => logRec(i, i === 20 ? { title: '末批特殊目标' } : {}));
+    const requests = [];
+    let holdSecondBatch = null;
+    repairHistoryPageMock = (args) => {
+        requests.push({ ...args });
+        if (args.start === 0) return Promise.resolve({ records: all.slice(0, 8), viewId: 43, nextStart: 8, total: 21 });
+        if (args.start === 8) {
+            holdSecondBatch = makeDeferred();
+            return holdSecondBatch.promise;
+        }
+        return Promise.resolve({ records: all.slice(args.start, args.start + 8), viewId: 43, nextStart: args.start + 8 < all.length ? args.start + 8 : null, total: 21 });
+    };
+    render();
+    await tick();
+    navigate('记录');
+    await flushTimers(30);
+    assert.equal(logTitles().length, 8);
+    assert.equal(requests.length, 1, '未搜索前不自动拉后续');
+
+    const searchInput = () => inMain('main', e => e.type === 'input' && typeof e.props.placeholder === 'string' && e.props.placeholder.includes('搜索任务名'));
+    searchInput().props.onChange({ target: { value: '末批特殊目标' } });
+    render();
+    await flushTimers(15);
+    assert.ok(holdSecondBatch, '搜索自动触发后台顺序补齐第 2 批');
+    assert.doesNotMatch(html, /没有匹配的记录。/, '后台未补齐快照时不显示最终无匹配');
+    assert.equal(searchInput().props.value, '末批特殊目标', '搜索输入值保持不被阻塞或清空');
+
+    holdSecondBatch.resolve({ records: all.slice(8, 16), viewId: 43, nextStart: 16, total: 21 });
+    await flushTimers(40);
+    assert.deepEqual(requests.map(r => r.start), [0, 8, 16], '后台顺序补齐剩余批次 [0,8,16]');
+    assert.ok(requests.slice(1).every(r => r.viewId === 43), '补齐过程复用 viewId');
+    assert.deepEqual(logTitles(), ['末批特殊目标'], '补齐后按完整快照搜到末批 index=20 的记录');
+
+    // 全部加载后搜索无结果才显示最终无匹配
+    searchInput().props.onChange({ target: { value: '真的不存在xyz' } });
+    render();
+    assert.match(html, /没有匹配的记录。/);
+    resetAppHarness();
+});
+
+test('列表驱动无限滚动：旧代次追加不覆盖删除刷新与 panel-hidden；加载更多失败保留列表并断点重试、删除下标正确', async () => {
     resetAppHarness();
     const calls = [];
     repairHistoryPageMock = (args) => {
@@ -5113,10 +5149,6 @@ test('逐条记录：旧代次迟到项不覆盖删除刷新/panel-hidden 后首
         calls.push({ args, d });
         return d.promise;
     };
-    const rec = (id, title) => ({
-        threadId: id, title, project: null, projectSource: null,
-        kinds: { model: true }, outcome: 'done', details: [], executedAt: '2026-01-01 10:00:00',
-    });
     const prevWindow = globalThis.window;
     globalThis.window = { addEventListener: () => {}, removeEventListener: () => {}, confirm: () => true, localStorage: { getItem: () => null, setItem: () => {} } };
     try {
@@ -5124,76 +5156,88 @@ test('逐条记录：旧代次迟到项不覆盖删除刷新/panel-hidden 后首
         await tick();
         navigate('记录');
         render();
-        calls[0].d.resolve({ records: [rec('old-a', '旧记录A')], viewId: 10, nextStart: 1, total: 5 });
-        await flushTimers(20);
-        assert.deepEqual(logTitles(), ['旧记录A']);
-        assert.equal(calls.length, 2, '第 2 条请求挂起');
-        const staleItemCall = calls[1];
+        const batch0 = Array.from({ length: 8 }, (_, i) => logRec(i));
+        calls[0].d.resolve({ records: batch0, viewId: 10, nextStart: 8, total: 20 });
+        await flushTimers(15);
+        findLoadMoreBtn().props.onClick();
+        await flushTimers(10);
+        assert.equal(calls.length, 2);
+        const pendingOldMore = calls[1];
+        assert.equal(pendingOldMore.args.start, 8);
 
+        // 删除触发新首屏代次，随后旧 loadMore 迟到不得追加
         nodes.find(e => e.type === 'button' && e.props.title === '删除这条记录').props.onClick();
-        await flushTimers(20);
+        await flushTimers(15);
         const freshCall = calls.at(-1);
-        assert.notEqual(freshCall, staleItemCall);
-        assert.deepEqual(freshCall.args, { start: 0, limit: 1 });
-        freshCall.d.resolve({ records: [rec('new-x', '新记录X')], viewId: 11, nextStart: null, total: 1 });
+        assert.notEqual(freshCall, pendingOldMore);
+        freshCall.d.resolve({ records: [logRec(99, { title: '删除后新首项' })], viewId: 11, nextStart: null, total: 1 });
         await flushTimers(20);
-        assert.deepEqual(logTitles(), ['新记录X']);
-
-        staleItemCall.d.resolve({ records: [rec('stale-item', '陈旧迟到项')], viewId: 10, nextStart: 2, total: 5 });
+        pendingOldMore.d.resolve({ records: [logRec(8, { title: '旧代次迟到批次' })], viewId: 10, nextStart: 16, total: 20 });
         await flushTimers(20);
-        assert.deepEqual(logTitles(), ['新记录X'], '旧代次迟到项不追加不覆盖');
+        assert.deepEqual(logTitles(), ['删除后新首项'], '旧代次批量追加不污染新列表');
 
-        // panel-hidden 使在途第 2 条失效
-        repairHistoryPageMock = (args) => {
-            const d = makeDeferred();
-            calls.push({ args, d });
-            return d.promise;
-        };
+        // panel-hidden 清理在途加载更多
+        calls.length = 0;
         navigate('任务');
         navigate('记录');
         render();
-        const hFirst = calls.at(-1);
-        hFirst.d.resolve({ records: [rec('h0', '隐藏首项')], viewId: 20, nextStart: 1, total: 4 });
-        await flushTimers(20);
-        const hPending = calls.at(-1);
+        calls[0].d.resolve({ records: batch0, viewId: 20, nextStart: 8, total: 20 });
+        await flushTimers(15);
+        findLoadMoreBtn().props.onClick();
+        await flushTimers(10);
+        const beforeHideMore = calls.at(-1);
         events['panel-hidden']?.();
         await flushTimers(20);
-        const hReload = calls.at(-1);
-        hReload.d.resolve({ records: [rec('h-new', '隐藏后首项')], viewId: 21, nextStart: null, total: 1 });
+        const afterHideFresh = calls.at(-1);
+        afterHideFresh.d.resolve({ records: [logRec(50, { title: '面板重开首项' })], viewId: 21, nextStart: null, total: 1 });
         await flushTimers(20);
-        hPending.d.resolve({ records: [rec('h-stale', '隐藏后迟到项')], viewId: 20, nextStart: null, total: 4 });
+        beforeHideMore.d.resolve({ records: [logRec(8, { title: '隐藏后迟到批次' })], viewId: 20, nextStart: 16, total: 20 });
         await flushTimers(20);
-        assert.deepEqual(logTitles(), ['隐藏后首项']);
+        assert.deepEqual(logTitles(), ['面板重开首项']);
 
-        // 后台单条失败：保留已显示 1 条，断点重试 start=1 & limit=1
+        // 加载更多失败保留 8 条并可断点重试；成功后筛选第 12 项删除传原始 index=12
         resetAppHarness();
-        const calls2 = [];
+        globalThis.window = { addEventListener: () => {}, removeEventListener: () => {}, confirm: () => true, localStorage: { getItem: () => null, setItem: () => {} } };
+        const c2 = [];
+        const mkPage = (s) => ({ records: Array.from({ length: 8 }, (_, k) => logRec(s + k, { title: '项目甲-条目' + (s + k) })), viewId: 5, nextStart: s + 8 < 20 ? s + 8 : null, total: 20 });
+        let failNext = true;
         repairHistoryPageMock = (args) => {
+            if (args.start === 0) return Promise.resolve(mkPage(0));
             const d = makeDeferred();
-            calls2.push({ args, d });
+            c2.push({ args, d });
+            if (failNext) { failNext = false; setTimeout(() => d.reject(new Error('加载批次失败模拟')), 2); }
             return d.promise;
         };
         render();
         await tick();
         navigate('记录');
-        render();
-        calls2[0].d.resolve({ records: [rec('keep-1', '保留首条')], viewId: 5, nextStart: 1, total: 2 });
         await flushTimers(20);
-        assert.equal(calls2.length, 2);
-        assert.deepEqual(calls2[1].args, { viewId: 5, start: 1, limit: 1 });
-        calls2[1].d.reject(new Error('单条加载失败模拟'));
-        await flushTimers(20);
-        assert.deepEqual(logTitles(), ['保留首条']);
-        assert.doesNotMatch(html, /还没有修复记录。/);
-        const retryBtn = nodes.find(e => e.type === 'button' && textOf(e.props.children).includes('重试'));
+        findLoadMoreBtn().props.onClick();
+        await flushTimers(30);
+        assert.equal(logTitles().length, 8, '失败保留已加载首批 8 条');
+        assert.match(html, /加载批次失败模拟/);
+        // 重试加载
+        const retryBtn = nodes.find(e => e.type === 'button' && textOf(e.props.children).includes('重试加载'));
         retryBtn.props.onClick();
         await flushTimers(10);
-        const retryCall = calls2.at(-1);
-        assert.deepEqual(retryCall.args, { viewId: 5, start: 1, limit: 1 });
-        retryCall.d.resolve({ records: [rec('keep-2', '重试补齐第二条')], viewId: 5, nextStart: null, total: 2 });
+        assert.deepEqual(c2.at(-1).args, { viewId: 5, start: 8, limit: 8 }, '断点重试从失败游标继续');
+        c2.at(-1).d.resolve(mkPage(8));
         await flushTimers(20);
-        assert.deepEqual(logTitles(), ['保留首条', '重试补齐第二条']);
-        assert.doesNotMatch(html, /加载失败|重试加载/);
+        assert.equal(logTitles().length, 16);
+
+        // 再触发剩余加载（直接自动 resolve 后续）
+        repairHistoryPageMock = async (args) => ({ ...mkPage(args.start), records: Array.from({ length: args.start + 8 < 20 ? 8 : 20 - args.start }, (_, k) => logRec(args.start + k, { title: '项目甲-条目' + (args.start + k) })) });
+        findLoadMoreBtn().props.onClick();
+        await flushTimers(20);
+        assert.equal(logTitles().length, 20);
+
+        const searchInput = () => inMain('main', e => e.type === 'input' && typeof e.props.placeholder === 'string' && e.props.placeholder.includes('搜索任务名'));
+        searchInput().props.onChange({ target: { value: '项目甲-条目12' } });
+        render();
+        assert.deepEqual(logTitles(), ['项目甲-条目12']);
+        nodes.find(e => e.type === 'button' && e.props.title === '删除这条记录').props.onClick();
+        await flushTimers(20);
+        assert.deepEqual(callArgs('delete_repair_history_record').at(-1), { index: 12 }, '跨批筛选删除传全量原始下标 12');
     } finally {
         if (prevWindow === undefined) delete globalThis.window;
         else globalThis.window = prevWindow;
@@ -5201,60 +5245,58 @@ test('逐条记录：旧代次迟到项不覆盖删除刷新/panel-hidden 后首
     }
 });
 
-test('逐条记录：空首屏与首屏失败区分、加载完成后无匹配、跨筛选删除传全量原始下标', async () => {
+test('列表驱动无限滚动：IntersectionObserver 哨兵接近触发 onLoadMore、非接近不触发、清理函数断开；无 IO 环境按钮兜底', async () => {
     resetAppHarness();
-    const prevWindow = globalThis.window;
-    globalThis.window = { addEventListener: () => {}, removeEventListener: () => {}, confirm: () => true, localStorage: { getItem: () => null, setItem: () => {} } };
+    const mod = loadTsModule(path.join(__dirname, 'pages/RepairLogPage.tsx'));
+    const Page = mod.default;
+    const { createLogSentinelObserver } = loadTsModule(path.join(__dirname, 'repairLogSentinel.ts'));
+    const instances = [];
+    class FakeIO {
+        constructor(cb, options) {
+            this.cb = cb;
+            this.options = options;
+            this.observed = [];
+            this.disconnected = false;
+            instances.push(this);
+        }
+        observe(el) { this.observed.push(el); }
+        disconnect() { this.disconnected = true; this.observed = []; }
+    }
+    const prevIO = globalThis.IntersectionObserver;
+    const onLoadMoreCalls = [];
+    const stableLoadMore = () => onLoadMoreCalls.push(1);
     try {
-        repairHistoryPageMock = async () => ({ records: [], viewId: 1, nextStart: null, total: 0 });
-        render();
-        await tick();
-        navigate('记录');
-        await tick();
-        assert.match(html, /还没有修复记录。/);
+        globalThis.IntersectionObserver = FakeIO;
+        const fakeEl = { tagName: 'DIV' };
+        const cleanup = createLogSentinelObserver(fakeEl, stableLoadMore);
+        assert.equal(typeof cleanup, 'function');
+        assert.equal(instances.length, 1);
+        assert.deepEqual(instances[0].observed, [fakeEl], '观察传入哨兵元素');
+        assert.ok(String(instances[0].options?.rootMargin || '').includes('px'), '预取 rootMargin 配置存在');
 
-        repairHistoryPageMock = async () => { throw new Error('首条读取失败X'); };
-        events['panel-hidden']?.();
-        await flushTimers(20);
-        assert.doesNotMatch(html, /还没有修复记录。/, '首屏失败不显示假空态');
-        assert.match(html, /首条读取失败X/);
-        const firstRetryBtn = nodes.find(e => e.type === 'button' && textOf(e.props.children).includes('重试'));
-        firstRetryBtn.props.onClick();
-        await flushTimers(20);
-        assert.match(html, /首条读取失败X/);
+        instances[0].cb([{ isIntersecting: false }]);
+        assert.equal(onLoadMoreCalls.length, 0, '哨兵未接近视口不触发');
+        instances[0].cb([{ isIntersecting: true }]);
+        assert.equal(onLoadMoreCalls.length, 1, '哨兵接近视口触发 onLoadMore');
 
-        resetAppHarness();
-        globalThis.window = { addEventListener: () => {}, removeEventListener: () => {}, confirm: () => true, localStorage: { getItem: () => null, setItem: () => {} } };
-        const all = Array.from({ length: 6 }, (_, i) => ({
-            threadId: `idx-t-${i}`, title: i === 4 ? '唯一定位4号' : `普通项${i}`,
-            project: null, projectSource: null, kinds: { model: true }, outcome: 'done', details: [],
-            executedAt: '2026-01-01 10:00:00',
+        cleanup();
+        assert.equal(instances[0].disconnected, true, 'effect cleanup 调用 observer.disconnect');
+        assert.equal(createLogSentinelObserver(null, stableLoadMore), null, '无元素返回 null');
+
+        // 无 IO 环境渲染兜底按钮且点击触发 onLoadMore
+        globalThis.IntersectionObserver = undefined;
+        const rows = Array.from({ length: 8 }, (_, i) => logRec(i));
+        await renderElement(() => react.createElement(Page, {
+            records: rows, query: '', setQuery: () => {}, onDelete: () => {}, onClear: () => {},
+            hasMore: true, loadingMore: false, onLoadMore: stableLoadMore,
         }));
-        repairHistoryPageMock = async (args) => {
-            const s = args?.start ?? 0;
-            const lim = args?.limit ?? 1;
-            return { records: all.slice(s, s + lim), viewId: 9, nextStart: s + lim < all.length ? s + lim : null, total: all.length };
-        };
-        render();
-        await tick();
-        navigate('记录');
-        await flushTimers(60);
-        assert.equal(logTitles().length, 6, '6 条逐条全部加载完成');
-
-        const searchInput = () => inMain('main', e => e.type === 'input' && typeof e.props.placeholder === 'string' && e.props.placeholder.includes('搜索任务名'));
-        searchInput().props.onChange({ target: { value: '不存在的关键词777' } });
-        render();
-        assert.match(html, /没有匹配的记录。/);
-
-        searchInput().props.onChange({ target: { value: '唯一定位4号' } });
-        render();
-        assert.deepEqual(logTitles(), ['唯一定位4号']);
-        nodes.find(e => e.type === 'button' && e.props.title === '删除这条记录').props.onClick();
-        await flushTimers(20);
-        assert.deepEqual(callArgs('delete_repair_history_record'), [{ index: 4 }], '删除传全量最新在前原始下标 4');
+        const btn = nodes.find(e => e.type === 'button' && textOf(e.props.children).includes('加载更多'));
+        assert.ok(btn, '无 IO 环境渲染加载更多按钮');
+        btn.props.onClick();
+        assert.equal(onLoadMoreCalls.length, 2);
     } finally {
-        if (prevWindow === undefined) delete globalThis.window;
-        else globalThis.window = prevWindow;
+        if (prevIO === undefined) delete globalThis.IntersectionObserver;
+        else globalThis.IntersectionObserver = prevIO;
         resetAppHarness();
     }
 });

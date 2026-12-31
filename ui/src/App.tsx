@@ -65,7 +65,7 @@ function readViewportWidth(): number {
 }
 
 const CHILD_DIALOG_SELECTOR = 'dialog[open], [role="dialog"], .modal-overlay';
-const REPAIR_LOG_PAGE_SIZE = 1;
+const REPAIR_LOG_PAGE_SIZE = 8;
 import "./App.css";
 
 interface UpdateBadge {
@@ -268,11 +268,13 @@ export default function App() {
   const pendingEnqueueSkipsRef = useRef<ProviderChangeSkip[]>([]);
   const [repairLog, setRepairLog] = useState<RepairRecord[] | null>(null);
   const [repairLogLoadingMore, setRepairLogLoadingMore] = useState(false);
+  const [repairLogHasMore, setRepairLogHasMore] = useState(false);
   const [repairLogTotal, setRepairLogTotal] = useState<number | null>(null);
   const [repairLogError, setRepairLogError] = useState<string | null>(null);
   const repairLogSeqRef = useRef(0);
   const repairLogViewIdRef = useRef<number | null>(null);
   const repairLogNextStartRef = useRef<number | null>(null);
+  const repairLogInFlightRef = useRef<Promise<boolean> | null>(null);
   const [repairLogQuery, setRepairLogQuery] = useState("");
   const [defaultModel, setDefaultModel] = useState<string | null>(null);
 
@@ -742,48 +744,61 @@ export default function App() {
     void refreshAutoQueue();
   };
 
-  const continueRepairLogPages = useCallback(async (seq: number, viewId: number, startFrom: number) => {
-    let nextStart: number | null = startFrom;
-    while (nextStart !== null) {
-      if (repairLogSeqRef.current !== seq) return;
-      // 让出主线程，确保上一页先提交渲染且不阻塞输入
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
-      if (repairLogSeqRef.current !== seq) return;
-      const start = nextStart;
-      let pageRes: { records: RepairRecord[]; viewId: number; nextStart: number | null; total: number };
+  const fetchNextRepairLogBatch = useCallback((): Promise<boolean> => {
+    if (repairLogInFlightRef.current) return repairLogInFlightRef.current;
+    const start = repairLogNextStartRef.current;
+    const viewId = repairLogViewIdRef.current;
+    if (start === null || viewId === null) return Promise.resolve(false);
+    const seq = repairLogSeqRef.current;
+
+    const task = (async (): Promise<boolean> => {
+      setRepairLogError(null);
+      setRepairLogLoadingMore(true);
       try {
-        pageRes = await invoke("get_repair_history_page", { viewId, start, limit: REPAIR_LOG_PAGE_SIZE });
-      } catch (e) {
-        if (repairLogSeqRef.current === seq) {
-          setRepairLogError(`${e}`);
-          setRepairLogLoadingMore(false);
+        const pageRes: { records: RepairRecord[]; viewId: number; nextStart: number | null; total: number } =
+          await invoke("get_repair_history_page", { viewId, start, limit: REPAIR_LOG_PAGE_SIZE });
+        if (repairLogSeqRef.current !== seq) return false;
+        if (pageRes.viewId !== viewId) {
+          setRepairLogError("记录列表视图已变化，请重新加载");
+          return false;
         }
-        return;
+        const items = pageRes.records ?? [];
+        const nextStart = pageRes.nextStart;
+        if (nextStart !== null && nextStart <= start) {
+          setRepairLogError("记录游标未前进，已停止加载");
+          return false;
+        }
+        setRepairLog((prev) => [...(prev ?? []), ...items]);
+        setRepairLogTotal(pageRes.total ?? null);
+        repairLogNextStartRef.current = nextStart;
+        setRepairLogHasMore(nextStart !== null);
+        return true;
+      } catch (e) {
+        if (repairLogSeqRef.current === seq) setRepairLogError(`${e}`);
+        return false;
+      } finally {
+        if (repairLogSeqRef.current === seq) setRepairLogLoadingMore(false);
       }
-      if (repairLogSeqRef.current !== seq) return;
-      if (pageRes.viewId !== viewId) {
-        setRepairLogError("记录列表视图已变化，请重新加载");
-        setRepairLogLoadingMore(false);
-        return;
-      }
-      const items = pageRes.records ?? [];
-      setRepairLog((prev) => [...(prev ?? []), ...items]);
-      setRepairLogTotal(pageRes.total ?? null);
-      nextStart = pageRes.nextStart;
-      repairLogNextStartRef.current = nextStart;
-      if (nextStart !== null && nextStart <= start) {
-        setRepairLogError("分页游标未前进，已停止后台加载");
-        setRepairLogLoadingMore(false);
-        return;
-      }
-    }
-    if (repairLogSeqRef.current === seq) setRepairLogLoadingMore(false);
+    })();
+
+    repairLogInFlightRef.current = task;
+    void task.finally(() => {
+      if (repairLogInFlightRef.current === task) repairLogInFlightRef.current = null;
+    });
+    return task;
   }, []);
+
+  const handleLoadMoreLog = useCallback(() => {
+    void fetchNextRepairLogBatch();
+  }, [fetchNextRepairLogBatch]);
 
   const loadRepairLog = useCallback(async () => {
     const seq = ++repairLogSeqRef.current;
+    // 新首屏代次不等待旧代次挂起请求；旧请求完成后因代次不符自行丢弃
+    repairLogInFlightRef.current = null;
     repairLogViewIdRef.current = null;
     repairLogNextStartRef.current = null;
+    setRepairLogHasMore(false);
     setRepairLogError(null);
     setRepairLogLoadingMore(true);
     let firstPage: { records: RepairRecord[]; viewId: number; nextStart: number | null; total: number };
@@ -791,7 +806,6 @@ export default function App() {
       firstPage = await invoke("get_repair_history_page", { start: 0, limit: REPAIR_LOG_PAGE_SIZE });
     } catch (e) {
       if (repairLogSeqRef.current === seq) {
-        // 保留已有记录或 null 读取态，不伪造空列表；错误提示里提供重试
         setRepairLogError(`${e}`);
         setRepairLogLoadingMore(false);
       }
@@ -802,30 +816,41 @@ export default function App() {
     setRepairLogTotal(firstPage.total ?? firstPage.records?.length ?? 0);
     repairLogViewIdRef.current = firstPage.viewId;
     repairLogNextStartRef.current = firstPage.nextStart;
-    setRepairLogLoadingMore(firstPage.nextStart !== null);
-    if (firstPage.nextStart !== null) {
-      await continueRepairLogPages(seq, firstPage.viewId, firstPage.nextStart);
-    }
-  }, [continueRepairLogPages]);
+    setRepairLogHasMore(firstPage.nextStart !== null);
+    setRepairLogLoadingMore(false);
+  }, []);
 
   const retryRepairLog = useCallback(() => {
-    const nextStart = repairLogNextStartRef.current;
-    const viewId = repairLogViewIdRef.current;
-    if (nextStart !== null && viewId !== null) {
-      // 后台分页失败：保留已显示页，沿原快照 viewId 与断点 nextStart 继续
-      const seq = ++repairLogSeqRef.current;
-      setRepairLogError(null);
-      setRepairLogLoadingMore(true);
-      void continueRepairLogPages(seq, viewId, nextStart);
+    if (repairLogViewIdRef.current !== null && repairLogNextStartRef.current !== null) {
+      // 追加失败：保留已显示记录，从断点游标继续下一批（单在途由 fetchNext 去重）
+      void fetchNextRepairLogBatch();
       return;
     }
     void loadRepairLog();
-  }, [continueRepairLogPages, loadRepairLog]);
+  }, [fetchNextRepairLogBatch, loadRepairLog]);
+
+  // 搜索激活时按完整快照过滤：后台顺序单批补齐（不阻塞输入、不清空已显示列表），未补齐前不展示最终无匹配
+  useEffect(() => {
+    if (page !== "log" || !repairLogQuery.trim() || !repairLogHasMore) return;
+    let cancelled = false;
+    const seq = repairLogSeqRef.current;
+    void (async () => {
+      while (!cancelled && repairLogSeqRef.current === seq && repairLogNextStartRef.current !== null) {
+        const ok = await fetchNextRepairLogBatch();
+        if (!ok || cancelled || repairLogSeqRef.current !== seq) break;
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [page, repairLogQuery, repairLogHasMore, fetchNextRepairLogBatch]);
 
   const deleteLogRecord = async (displayIndex: number) => {
     if (!window.confirm("删除这条修复记录？")) return;
     repairLogSeqRef.current += 1;
     setRepairLogLoadingMore(false);
+    setRepairLogHasMore(false);
     try {
       await invoke("delete_repair_history_record", { index: displayIndex });
     } catch (e) {
@@ -838,6 +863,7 @@ export default function App() {
     if (!window.confirm("清空全部修复记录？此操作不可恢复。")) return;
     repairLogSeqRef.current += 1;
     setRepairLogLoadingMore(false);
+    setRepairLogHasMore(false);
     try {
       await invoke("clear_repair_history");
     } catch (e) {
@@ -1068,6 +1094,8 @@ export default function App() {
               total={repairLogTotal}
               loadError={repairLogError}
               onRetryLoad={retryRepairLog}
+              hasMore={repairLogHasMore}
+              onLoadMore={handleLoadMoreLog}
             />
           )}
           {page === "repair" && (

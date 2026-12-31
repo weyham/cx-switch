@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import ProjectGroup from "../components/ProjectGroups";
+import { createLogSentinelObserver } from "../repairLogSentinel";
 import { groupByProject, resolveHistoryAttribution } from "../projectGrouping";
 import type { RepairRecord, TaskSummary } from "../types";
 
@@ -37,6 +38,8 @@ export default function RepairLogPage({
   total = null,
   loadError = null,
   onRetryLoad,
+  hasMore = false,
+  onLoadMore,
 }: {
   records: RepairRecord[] | null;
   query: string;
@@ -47,8 +50,18 @@ export default function RepairLogPage({
   total?: number | null;
   loadError?: string | null;
   onRetryLoad?: () => void;
+  hasMore?: boolean;
+  onLoadMore?: () => void;
 }) {
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const sentinelRef = useRef<HTMLDivElement>(null);
+  const supportsIO = typeof IntersectionObserver === "function";
+
+  // 列表底部哨兵接近可视区时预取下一批；回调由 App 单在途去重，hasMore 变 false 或卸载时断开观察
+  useEffect(() => {
+    if (!hasMore) return;
+    return createLogSentinelObserver(sentinelRef.current, onLoadMore) ?? undefined;
+  }, [hasMore, onLoadMore]);
   const [currentTasks, setCurrentTasks] = useState<TaskSummary[] | null>(null);
 
   // 历史文件保持原样；项目归属每次展示时按当前任务索引重新解析。
@@ -117,16 +130,15 @@ export default function RepairLogPage({
         </div>
       )}
       {records !== null && records.length === 0 && !loadError && (
-        <p className="hint">{loadingMore ? "正在加载记录…" : "还没有修复记录。"}</p>
+        <p className="hint">{hasMore || loadingMore ? "正在加载记录…" : "还没有修复记录。"}</p>
       )}
-      {records !== null && records.length > 0 && attributed.length === 0 && (loadingMore || loadError) && (
-        <p className="hint">正在加载更多记录（已加载 {records.length}{total != null ? ` / ${total}` : ""} 条），完成后才能确认是否有匹配…</p>
+      {records !== null && records.length > 0 && attributed.length === 0 && (hasMore || loadingMore) && !loadError && (
+        <p className="hint">
+          {q ? "正在后台加载剩余记录以完成全量搜索…" : "正在加载更多记录…"}（已加载 {records.length}{total != null ? ` / ${total}` : ""} 条）
+        </p>
       )}
-      {records !== null && records.length > 0 && attributed.length === 0 && !loadingMore && !loadError && (
+      {records !== null && records.length > 0 && attributed.length === 0 && !hasMore && !loadingMore && !loadError && (
         <p className="hint">没有匹配的记录。</p>
-      )}
-      {records !== null && records.length > 0 && loadingMore && attributed.length > 0 && (
-        <p className="hint">正在后台加载更多记录…（已加载 {records.length}{total != null ? ` / ${total}` : ""} 条）</p>
       )}
       <div className="project-log-groups">
         {orderedGroups.map((group) => (
@@ -176,6 +188,17 @@ export default function RepairLogPage({
           />
         ))}
       </div>
+      {records !== null && hasMore && (
+        <div className="repair-row">
+          <div ref={sentinelRef} style={{ height: 1, flex: 1 }} />
+          {!supportsIO && !loadError && onLoadMore && (
+            <button onClick={onLoadMore} disabled={loadingMore}>
+              加载更多
+            </button>
+          )}
+          {loadingMore && <span className="hint">正在加载…</span>}
+        </div>
+      )}
     </div>
   );
 }
